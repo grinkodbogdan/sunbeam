@@ -4,12 +4,14 @@ use core::cell::UnsafeCell;
 
 /// A `static`-friendly cell for data the CPU or boot code writes, such as
 /// descriptor tables. Every user documents why its access is exclusive.
+#[allow(dead_code)] // used by the x86-64 backend's descriptor tables
 pub(crate) struct SyncCell<T>(UnsafeCell<T>);
 
 // SAFETY: SyncCell hands out only raw pointers; each dereference site is
 // itself an `unsafe` block that justifies exclusivity (boot-time, single CPU).
 unsafe impl<T> Sync for SyncCell<T> {}
 
+#[allow(dead_code)]
 impl<T> SyncCell<T> {
     pub(crate) const fn new(v: T) -> Self {
         SyncCell(UnsafeCell::new(v))

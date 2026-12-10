@@ -66,9 +66,9 @@ for name, d, manifest in crates():
             window = "\n".join(lines[max(0, i - LOOKBACK): i + 1])
             if "SAFETY:" not in window and "# Safety" not in window:
                 errors.append(f"FW-2: {f.relative_to(ROOT)}:{i+1}: unsafe without SAFETY comment")
-    asm = sum(1 for _ in (d / "src").rglob("*.s"))
+    asm = sum(1 for p in (d / "src").rglob("*") if p.suffix in (".s", ".inc"))
     loc = sum(len(p.read_text().splitlines()) for p in sources) + \
-          sum(len(p.read_text().splitlines()) for p in (d / "src").rglob("*.s"))
+          sum(len(p.read_text().splitlines()) for p in (d / "src").rglob("*") if p.suffix in (".s", ".inc"))
     tcb[name] = (count, loc, asm)
 
 print("TCB register (trusted crates):")
