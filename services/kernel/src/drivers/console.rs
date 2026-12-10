@@ -87,11 +87,13 @@ pub fn init() -> Result<&'static str, InitError> {
 /// Interrupt context: drain the FIFO, wake readers. Never blocks.
 fn on_irq() {
     if let Some(u) = UART.lock().as_ref() {
+        // Acknowledge first, then drain: a byte arriving after the drain
+        // raises a fresh interrupt instead of being acknowledged unseen.
+        u.ack();
         let mut rx = RX.lock();
         while let Some(b) = u.get() {
             rx.push(b);
         }
-        u.ack();
     }
     RX_WAIT.wake_all();
 }

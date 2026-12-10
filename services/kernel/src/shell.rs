@@ -103,15 +103,16 @@ fn mem() {
     let f = frame::stats();
     let h = heap::stats();
     let (ks, ke) = oxf::mem::kernel_image();
-    let used = f.managed - f.free;
+    let used = f.managed - f.free - f.firmware;
     kprintln!("RAM managed by OXF: {} KiB", kib(f.managed));
     kprintln!("  kernel image  {:>6} KiB  ({:#x}-{:#x}, incl. boot stacks)", kib(f.kernel_image), ks, ke);
-    kprintln!("  bitmap+fw     {:>6} KiB", kib(f.metadata));
+    kprintln!("  frame bitmap  {:>6} KiB", kib(f.metadata));
+    kprintln!("  firmware      {:>6} KiB  (reserved by boot firmware)", kib(f.firmware));
     kprintln!("  kernel heap   {:>6} KiB  ({} B used, peak {} B, {} region(s))", kib(f.heap), h.used, h.peak, h.regions);
     kprintln!("  task stacks   {:>6} KiB", kib(f.stacks));
     kprintln!("  other         {:>6} KiB", kib(f.other));
     kprintln!("  free          {:>6} KiB", kib(f.free));
-    kprintln!("In use: {} KiB of {} KiB ({}%)", kib(used), kib(f.managed), used * 100 / f.managed.max(1));
+    kprintln!("Kernel uses {} KiB of {} KiB ({}%)", kib(used), kib(f.managed), used * 100 / f.managed.max(1));
 }
 
 fn ps() {

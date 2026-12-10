@@ -70,8 +70,10 @@ pub struct FrameStats {
     pub managed: usize,
     pub free: usize,
     pub kernel_image: usize,
-    /// Bitmap plus firmware-reserved frames inside usable RAM.
+    /// The frame bitmap itself.
     pub metadata: usize,
+    /// Usable RAM the firmware asked us to keep out of (e.g. OpenSBI).
+    pub firmware: usize,
     pub heap: usize,
     pub stacks: usize,
     pub other: usize,
@@ -246,7 +248,7 @@ pub(crate) fn init() {
         bm.stats.kernel_image = bm.reserve(kernel.0, kernel.1);
         bm.stats.metadata = bm.reserve(map as u64, map as u64 + map_len);
         for &(s, e) in reserved {
-            bm.stats.metadata += bm.reserve(s, e);
+            bm.stats.firmware += bm.reserve(s, e);
         }
         bm
     });

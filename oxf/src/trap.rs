@@ -44,6 +44,7 @@ pub(crate) fn preempt_point() {
 }
 
 /// Inline preemption, for backends whose trap frames live on task stacks.
+#[allow(dead_code)] // Cortex-M preempts via PendSV instead
 pub(crate) fn preempt_now() {
     task::preempt();
 }

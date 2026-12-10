@@ -19,7 +19,7 @@ extern crate alloc;
 pub(crate) mod arch;
 mod cell;
 mod entry;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "aarch64"))]
 mod fdt;
 mod panic;
 pub(crate) mod trap;

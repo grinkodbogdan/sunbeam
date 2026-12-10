@@ -251,6 +251,7 @@ pub(crate) fn started() -> bool {
 
 /// Preemption from the tail of an interrupt (interrupts disabled, trap
 /// depth already back to zero).
+#[allow(dead_code)] // Cortex-M preempts via PendSV instead
 pub(crate) fn preempt() {
     reschedule(TaskState::Ready);
 }
