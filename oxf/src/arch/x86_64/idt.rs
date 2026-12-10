@@ -1,6 +1,6 @@
 //! Interrupt descriptor table (TRUSTED).
 
-use super::gdt::{IST_DOUBLE_FAULT, IST_NMI, IST_TRAP};
+use super::gdt::{IST_DOUBLE_FAULT, IST_NMI};
 use crate::cell::SyncCell;
 use core::arch::asm;
 
@@ -54,7 +54,7 @@ pub(crate) fn init() {
             let ist = match v {
                 2 => IST_NMI,
                 8 => IST_DOUBLE_FAULT,
-                _ => IST_TRAP,
+                _ => 0, // current (task) stack
             };
             idt[v] = Gate::interrupt(h, ist);
         }

@@ -14,7 +14,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KERNEL = os.path.join(ROOT, "build", "oxide.mb")
+KERNEL = os.path.join(ROOT, "build", "x86_64", "oxide.mb")
 PROMPT = "oxide> "
 
 
@@ -105,6 +105,13 @@ def main():
     out = vm.cmd("mem")
     stacks = int(re.search(r"task stacks\s+(\d+) KiB", out).group(1))
     check(stacks == 16, f"only the shell stack remains ({stacks} KiB)", out)
+
+    vm.cmd("hog 1500")
+    out = vm.cmd("echo alive")
+    check("alive" in out and "[hog] done" not in vm.buf + out,
+          "shell answers while a never-yielding task runs (preemption)", out)
+    vm.read_until(r"\[hog\] done", 10)
+    check(True, "busy task finished after its time slice share")
 
     out = vm.cmd("int3")
     check("breakpoint at rip=" in out and "back from breakpoint" in out, "exception taken and resumed", out)

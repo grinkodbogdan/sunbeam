@@ -1,41 +1,97 @@
-//! x86-64 arch backend (TRUSTED).
-//!
-//! Nothing in here is visible outside OXF: the generic core wraps it in
-//! architecture-neutral safe APIs (FW-3).
+//! x86-64 arch backend (TRUSTED). PCs: Multiboot entry, legacy PIC/PIT.
+//! (x2APIC/IOAPIC and ACPI device discovery replace PIC and the fixed
+//! COM1 entry when the platform layer grows ACPI support.)
 
+pub(crate) mod console;
 pub(crate) mod cpu;
-pub(crate) mod gdt;
-pub(crate) mod idt;
-pub(crate) mod multiboot;
-pub(crate) mod pic;
-pub(crate) mod pit;
+mod gdt;
+mod idt;
+mod multiboot;
+mod pic;
+mod pit;
 pub(crate) mod power;
-pub(crate) mod serial;
-pub(crate) mod trap;
+mod trap;
+
+use crate::platform::{DeviceDesc, DeviceKind, RegSpace};
 
 core::arch::global_asm!(include_str!("boot.s"));
 core::arch::global_asm!(include_str!("trap.s"));
 core::arch::global_asm!(include_str!("switch.s"));
 
 pub(crate) const NAME: &str = "x86-64";
+/// boot.s identity-maps the first 1 GiB.
+pub(crate) const MAX_PHYS: u64 = 1 << 30;
 
 unsafe extern "C" {
-    /// Saves the current context to `*save_sp` and resumes `load_sp`.
-    pub(crate) fn oxf_switch(save_sp: *mut usize, load_sp: usize);
-    /// First code run by every new task (see switch.s).
-    pub(crate) fn oxf_task_trampoline();
+    fn oxf_switch(save_sp: *mut usize, load_sp: usize);
+    fn oxf_task_trampoline();
+}
+
+// SAFETY: unique symbol name, called once by boot.s with the Multiboot
+// registers and the entry TSC.
+#[unsafe(no_mangle)]
+extern "C" fn oxf_entry(magic: u32, info: usize, entry_tsc: u64) -> ! {
+    console::early_init();
+    let mut boot = multiboot::parse(magic, info);
+    boot.board = "PC (Multiboot)";
+    // Legacy COM1. ACPI/SPCR discovery replaces this fixed entry later.
+    boot.early_console = boot.add_device(DeviceDesc {
+        kind: DeviceKind::Uart16550,
+        regs: RegSpace::Port { base: 0x3F8, len: 8 },
+        irq: Some(4),
+        reg_shift: 0,
+    });
+    crate::entry::start(boot, entry_tsc)
+}
+
+pub(crate) fn init_cpu() {
+    gdt::init();
+    idt::init();
+    pic::init();
+}
+
+pub(crate) mod intc {
+    /// PIC lines; 0 (timer) and 2 (cascade) belong to OXF.
+    pub(crate) fn claimable(irq: u32) -> bool {
+        irq < 16 && irq != 0 && irq != 2
+    }
+    pub(crate) fn enable(irq: u32) {
+        super::pic::unmask(irq as u8)
+    }
+    pub(crate) fn disable(irq: u32) {
+        super::pic::mask(irq as u8)
+    }
+}
+
+pub(crate) mod timer {
+    /// Calibrates the TSC against the PIT, then starts the PIT tick.
+    pub(crate) fn init(tick_hz: u64) -> u64 {
+        let hz = super::pit::calibrate_tsc();
+        super::pit::start_periodic(tick_hz);
+        hz
+    }
+}
+
+/// # Safety
+/// See `crate::task::reschedule`.
+pub(crate) unsafe fn switch(save: *mut usize, load: usize) {
+    // SAFETY: forwarded to caller.
+    unsafe { oxf_switch(save, load) }
+}
+
+/// Trap frames live on task stacks, so we can switch right here.
+pub(crate) fn request_switch() {
+    crate::trap::preempt_now();
 }
 
 /// Builds the initial stack of a new task so that `oxf_switch` into it
 /// lands in `oxf_task_trampoline` with `arg` in r15.
-/// Returns the saved stack pointer.
 ///
 /// # Safety
-/// `[bottom, top)` must be writable memory owned exclusively by the new
-/// task, at least 128 bytes long.
+/// `[top - 128, top)` must be writable memory owned by the new task.
 pub(crate) unsafe fn init_task_stack(top: usize, arg: usize) -> usize {
     let top = top & !0xF;
-    // r15 r14 r13 r12 rbx rbp rflags ret  (+1 pad word for alignment)
+    // r15 r14 r13 r12 rbx rbp rflags ret  (+1 pad word)
     let sp = top - 9 * 8;
     let words: [u64; 8] = [
         arg as u64,

@@ -29,4 +29,5 @@ SECTIONS
     __kernel_end = .;
 
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) *(.gcc_except_table*) }
+    /* .bss holds the boot page tables and the boot/IST stacks */
 }

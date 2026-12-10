@@ -1,34 +1,15 @@
-//! 16550 UART console driver, written against OXF capabilities only:
-//! an `IoPortRange` for the registers and an `IrqLine` for receive.
+//! Console service: picks the first UART in the platform description,
+//! claims it (registers + IRQ) and becomes the kernel console.
 
+use super::uart::Uart;
 use oxf::console::{self, ConsoleSink};
-use oxf::io::{ClaimError, IoPortRange};
+use oxf::io::ClaimError;
 use oxf::irq::IrqLine;
+use oxf::platform::{self, DeviceKind};
 use oxf::sync::SpinLock;
 use oxf::task::WaitQueue;
 
-const DATA: u16 = 0;
-const IER: u16 = 1;
-const FCR: u16 = 2;
-const LCR: u16 = 3;
-const MCR: u16 = 4;
-const LSR: u16 = 5;
-
 const RX_CAP: usize = 256;
-
-struct Uart {
-    ports: IoPortRange,
-}
-
-impl Uart {
-    fn put(&self, b: u8) {
-        let mut spins = 0;
-        while self.ports.read8(LSR) & 0x20 == 0 && spins < 100_000 {
-            spins += 1;
-        }
-        self.ports.write8(DATA, b);
-    }
-}
 
 struct RxRing {
     buf: [u8; RX_CAP],
@@ -80,37 +61,37 @@ static SINK: Sink = Sink;
 
 #[derive(Debug)]
 pub enum InitError {
-    Ports(ClaimError),
-    IrqBusy,
+    NoUart,
+    Claim(ClaimError),
 }
 
-pub fn init() -> Result<(), InitError> {
-    let ports = IoPortRange::claim(0x3F8, 8).map_err(InitError::Ports)?;
-    ports.write8(IER, 0x00);
-    ports.write8(LCR, 0x80); // DLAB
-    ports.write8(DATA, 0x01); // divisor 1 = 115200 baud
-    ports.write8(IER, 0x00);
-    ports.write8(LCR, 0x03); // 8N1
-    ports.write8(FCR, 0xC7); // FIFO on, cleared, 14-byte trigger
-    ports.write8(MCR, 0x0B); // DTR | RTS | OUT2 (OUT2 gates the IRQ)
-    ports.write8(IER, 0x01); // interrupt on received data
-    *UART.lock() = Some(Uart { ports });
-
-    let irq = IrqLine::claim(4).ok_or(InitError::IrqBusy)?;
-    irq.set_handler(on_irq);
-    *IRQ.lock() = Some(irq);
-
+pub fn init() -> Result<&'static str, InitError> {
+    let uarts = [DeviceKind::Uart16550, DeviceKind::Pl011, DeviceKind::CmsdkUart];
+    let info = platform::devices()
+        .into_iter()
+        .find(|d| uarts.contains(&d.kind) && !d.claimed)
+        .ok_or(InitError::NoUart)?;
+    let dev = platform::claim(info.index).map_err(InitError::Claim)?;
+    let uart = Uart::new(dev.kind, dev.regs, dev.reg_shift);
+    uart.init();
+    let name = uart.name();
+    *UART.lock() = Some(uart);
+    if let Some(irq) = dev.irq {
+        irq.set_handler(on_irq);
+        *IRQ.lock() = Some(irq);
+    }
     console::set_sink(&SINK);
-    Ok(())
+    Ok(name)
 }
 
 /// Interrupt context: drain the FIFO, wake readers. Never blocks.
 fn on_irq() {
     if let Some(u) = UART.lock().as_ref() {
         let mut rx = RX.lock();
-        while u.ports.read8(LSR) & 0x01 != 0 {
-            rx.push(u.ports.read8(DATA));
+        while let Some(b) = u.get() {
+            rx.push(b);
         }
+        u.ack();
     }
     RX_WAIT.wake_all();
 }

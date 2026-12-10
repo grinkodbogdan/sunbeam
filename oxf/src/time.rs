@@ -1,28 +1,31 @@
-//! Clocks and the periodic tick.
+//! Clocks and the periodic tick. The cycle counter is whatever the arch
+//! provides (TSC, CNTVCT, RISC-V time, SysTick-extended).
 
+use crate::sync::SpinLock;
 use crate::{arch, bootchart, task};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const TICK_HZ: u64 = 100;
 
-static TICKS: AtomicU64 = AtomicU64::new(0);
-static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+// No 64-bit atomics on Cortex-M / RV32: u32 ticks wrap after 497 days.
+static TICKS: AtomicU32 = AtomicU32::new(0);
+static CYCLE_HZ: SpinLock<u64> = SpinLock::new(0);
 
-pub(crate) fn init(tsc_hz: u64) {
-    TSC_HZ.store(tsc_hz, Ordering::Relaxed);
+pub(crate) fn init(cycle_hz: u64) {
+    *CYCLE_HZ.lock() = cycle_hz;
 }
 
-pub fn tsc_hz() -> u64 {
-    TSC_HZ.load(Ordering::Relaxed)
+/// Frequency of the cycle counter.
+pub fn cycle_hz() -> u64 {
+    *CYCLE_HZ.lock()
 }
 
-/// Timer ticks since the tick started (TICK_HZ per second).
 pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+    TICKS.load(Ordering::Relaxed) as u64
 }
 
 pub fn cycles_to_us(cycles: u64) -> u64 {
-    match tsc_hz() {
+    match cycle_hz() {
         0 => 0,
         hz => (cycles as u128 * 1_000_000 / hz as u128) as u64,
     }
@@ -30,24 +33,23 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
 
 /// Microseconds since the first kernel instruction. Monotonic.
 pub fn uptime_us() -> u64 {
-    cycles_to_us(arch::cpu::rdtsc().saturating_sub(bootchart::entry_tsc()))
+    cycles_to_us(arch::cpu::cycles().saturating_sub(bootchart::entry_cycles()))
 }
 
-/// A point in time for measuring short intervals.
 #[derive(Clone, Copy)]
 pub struct Instant(u64);
 
 impl Instant {
     pub fn now() -> Self {
-        Instant(arch::cpu::rdtsc())
+        Instant(arch::cpu::cycles())
     }
 
     pub fn elapsed_us(&self) -> u64 {
-        cycles_to_us(arch::cpu::rdtsc().saturating_sub(self.0))
+        cycles_to_us(arch::cpu::cycles().saturating_sub(self.0))
     }
 }
 
 pub(crate) fn on_tick() {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
     task::on_tick(now);
 }

@@ -4,21 +4,20 @@
 //! scheduling *policy* is a safe-Rust core service that implements
 //! [`SchedPolicy`] and registers it with [`set_policy`].
 //!
-//! Phase 0 scheduling is cooperative: tasks switch only in `yield_now`,
-//! `sleep_ms`, `WaitQueue::wait_until` or `exit`. Preemption needs traps to
-//! land on the task's own stack instead of the shared IST stack, which in
-//! turn needs a red-zone-free `core` (custom target / build-std). That is
-//! a phase 1 item.
+//! Scheduling is preemptive: the tick (and any wake-up) requests a
+//! reschedule that happens at the end of the interrupt, on the
+//! interrupted task's own stack. Tasks also switch in `yield_now`,
+//! `sleep_ms`, `WaitQueue::wait_until` and `exit`.
 //!
 //! Task 0 is the idle task: the boot context, which runs [`idle`].
 
 use crate::mem::frame::{self, Purpose, Segment};
 use crate::sync::{IrqGuard, SpinLock};
-use crate::{arch, time};
+use crate::{arch, profile, time, trap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-const STACK_FRAMES: usize = 4; // 16 KiB
+const STACK_FRAMES: usize = profile::TASK_STACK / frame::FRAME_SIZE;
 const CANARY: u64 = 0x0D15_EA5E_0D15_EA5E;
 const IDLE: usize = 0;
 
@@ -137,7 +136,7 @@ pub fn policy_name() -> &'static str {
     SCHED.lock().policy.map(|p| p.name()).unwrap_or("none")
 }
 
-/// Starts a kernel task running `f` on its own 16 KiB stack.
+/// Starts a kernel task running `f` on its own stack (profile::TASK_STACK).
 pub fn spawn<F>(name: &'static str, f: F) -> Result<TaskId, TaskError>
 where
     F: FnOnce() + Send + 'static,
@@ -148,8 +147,8 @@ where
     let stack = frame::alloc_segment(STACK_FRAMES, Purpose::Stack).ok_or(TaskError::OutOfMemory)?;
     let entry: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
     let arg = Box::into_raw(entry) as usize;
-    // SAFETY: the segment is freshly allocated and exclusively ours; it is
-    // identity-mapped and 16 KiB long. The canary sits in the lowest word.
+    // SAFETY: the segment is freshly allocated and exclusively ours, mapped
+    // and TASK_STACK bytes long. The canary sits in the lowest word.
     let sp = unsafe {
         (stack.start() as *mut u64).write(CANARY);
         arch::init_task_stack(stack.end(), arg)
@@ -169,13 +168,14 @@ where
     Ok(id)
 }
 
-/// Core switch. Caller must have interrupts disabled and must not be in
-/// interrupt context. Returns false if the current task keeps running.
-fn reschedule(new_state: TaskState) -> bool {
-    let (save, load) = {
+/// Scheduling decision. Caller has interrupts disabled. Updates the
+/// task states and returns (where to save the outgoing stack pointer,
+/// stack pointer to resume) or None if the current task keeps running.
+fn decide(new_state: TaskState) -> Option<(*mut usize, usize)> {
+    {
         let mut g = SCHED.lock();
         let s = &mut *g;
-        let Some(policy) = s.policy else { return false };
+        let policy = s.policy?;
         let cur = s.current;
 
         // Reap dead tasks (never the current one: we are on its stack).
@@ -215,7 +215,7 @@ fn reschedule(new_state: TaskState) -> bool {
         };
         if next == cur {
             s.tcb(cur).state = TaskState::Running;
-            return false;
+            return None;
         }
         let n = s.tcb(next);
         n.state = TaskState::Running;
@@ -223,18 +223,56 @@ fn reschedule(new_state: TaskState) -> bool {
         let load = n.sp;
         s.current = next;
         let save = &mut s.tcb(cur).sp as *mut usize;
-        (save, load)
-    };
-    // SAFETY: interrupts are off and there is one CPU, so nothing can touch
-    // the slot vector between releasing the lock and the switch: `save`
-    // stays valid. `load` is a stack pointer produced by init_task_stack or
-    // by a previous oxf_switch. (SMP will need per-CPU run state.)
-    unsafe { arch::oxf_switch(save, load) };
-    true
+        Some((save, load))
+    }
+}
+
+/// Core switch. Caller must have interrupts disabled. Returns false if the
+/// current task keeps running.
+fn reschedule(new_state: TaskState) -> bool {
+    match decide(new_state) {
+        Some((save, load)) => {
+            // SAFETY: interrupts are off and there is one CPU. The slot
+            // vector is only resized by spawn() in task context, so `save`
+            // stays valid until the switch stores to it. `load` was produced
+            // by init_task_stack or by a previous switch. (SMP will need
+            // per-CPU run state.)
+            unsafe { arch::switch(save, load) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// True once the scheduler has a policy (tasks may exist).
+pub(crate) fn started() -> bool {
+    SCHED.try_lock().is_some_and(|s| s.policy.is_some())
+}
+
+/// Preemption from the tail of an interrupt (interrupts disabled, trap
+/// depth already back to zero).
+pub(crate) fn preempt() {
+    reschedule(TaskState::Ready);
+}
+
+/// Preemption for backends that switch in a dedicated exception
+/// (Cortex-M PendSV): the caller has already saved the outgoing context
+/// at `cur_sp`; returns the stack pointer to resume.
+#[allow(dead_code)]
+pub(crate) fn preempt_from_exception(cur_sp: usize) -> usize {
+    match decide(TaskState::Ready) {
+        Some((save, load)) => {
+            // SAFETY: see reschedule(); `save` points into the TCB of the
+            // task whose context the caller just saved at `cur_sp`.
+            unsafe { *save = cur_sp };
+            load
+        }
+        None => cur_sp,
+    }
 }
 
 fn assert_task_context(what: &str) {
-    assert!(!arch::trap::in_interrupt(), "{} called from interrupt context", what);
+    assert!(!trap::in_interrupt(), "{} called from interrupt context", what);
 }
 
 pub fn yield_now() {
@@ -302,6 +340,7 @@ fn wake(id: TaskId) {
             if let Some(p) = s.policy {
                 p.enqueue(id);
             }
+            trap::request_resched();
         }
     }
 }

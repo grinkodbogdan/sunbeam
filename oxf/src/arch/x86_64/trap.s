@@ -1,9 +1,8 @@
 /* Trap entry stubs (TRUSTED, arch backend).
  *
- * Every vector runs on an IST stack (see gdt.rs). That keeps the
- * interrupted code's red zone intact: the prebuilt Rust core library uses
- * the SysV red zone, and an interrupt pushing onto the same stack would
- * corrupt it.
+ * Traps run on the interrupted task's stack (the kernel is built without
+ * a red zone and without SSE), so oxf_trap may switch tasks before it
+ * returns: that is how preemption works. Only #DF and NMI use IST stacks.
  *
  * Frame layout pushed here must match arch::x86_64::trap::TrapFrame.
  */
@@ -50,13 +49,10 @@ oxf_trap_common:
     push r14
     push r15
     mov rbp, rsp                        /* rbp = &TrapFrame */
-    sub rsp, 512
     and rsp, -16
-    fxsave64 [rsp]                      /* handlers may use SSE */
     mov rdi, rbp
     cld
     call oxf_trap
-    fxrstor64 [rsp]
     mov rsp, rbp
     pop r15
     pop r14

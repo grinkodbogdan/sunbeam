@@ -1,0 +1,246 @@
+//! Flattened device tree reader (TRUSTED: the input is firmware data).
+//!
+//! Parses once at boot into the platform description (HW-1, BOOT-3). All
+//! reads go through a bounds-checked byte slice; malformed input stops the
+//! walk rather than reading out of range. Planned: replace with a
+//! verified Low* parser (spec section 4).
+
+use crate::platform::{BootData, DeviceDesc, DeviceKind, MemKind, PowerOff, RegSpace};
+
+const MAGIC: u32 = 0xD00D_FEED;
+const BEGIN_NODE: u32 = 1;
+const END_NODE: u32 = 2;
+const PROP: u32 = 3;
+const NOP: u32 = 4;
+const END: u32 = 9;
+const MAX_DEPTH: usize = 12;
+
+pub(crate) struct Fdt<'a> {
+    data: &'a [u8],
+}
+
+fn be32(d: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(d.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn cells(d: &[u8], off: usize, n: u32) -> Option<u64> {
+    let mut v: u64 = 0;
+    for i in 0..n as usize {
+        v = (v << 32) | be32(d, off + 4 * i)? as u64;
+    }
+    Some(v)
+}
+
+fn cstr(d: &[u8]) -> &[u8] {
+    let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
+    &d[..end]
+}
+
+fn compat_has(list: &[u8], name: &[u8]) -> bool {
+    list.split(|&b| b == 0).any(|s| s == name)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Node<'a> {
+    name: &'a [u8],
+    compatible: &'a [u8],
+    reg: &'a [u8],
+    interrupts: &'a [u8],
+    device_type: &'a [u8],
+    status: &'a [u8],
+    method: &'a [u8],
+    bootargs: &'a [u8],
+    timebase: u32,
+    reg_shift: u32,
+    addr_cells: u32,
+    size_cells: u32,
+}
+
+impl<'a> Fdt<'a> {
+    /// # Safety
+    /// `addr` must point to readable memory; at most `totalsize` bytes
+    /// (capped at 1 MiB) are read.
+    pub(crate) unsafe fn from_addr(addr: usize) -> Option<Fdt<'static>> {
+        if addr == 0 || addr % 4 != 0 {
+            return None;
+        }
+        // SAFETY: caller guarantees the header is readable.
+        let hdr = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
+        if be32(hdr, 0)? != MAGIC {
+            return None;
+        }
+        let size = be32(hdr, 4)? as usize;
+        if !(40..=1 << 20).contains(&size) {
+            return None;
+        }
+        // SAFETY: firmware placed a `size`-byte blob here (header checked).
+        Some(Fdt { data: unsafe { core::slice::from_raw_parts(addr as *const u8, size) } })
+    }
+
+    pub(crate) fn addr(&self) -> u64 {
+        self.data.as_ptr() as u64
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// Fills memory, reserved ranges, devices and boot arguments.
+    pub(crate) fn fill(&self, b: &mut BootData) -> Option<()> {
+        let d = self.data;
+        let off_struct = be32(d, 8)? as usize;
+        let off_strings = be32(d, 12)? as usize;
+        let off_rsv = be32(d, 16)? as usize;
+
+        b.add_reserved(self.addr(), self.len());
+        let mut r = off_rsv;
+        loop {
+            let (a, s) = (cells(d, r, 2)?, cells(d, r + 8, 2)?);
+            if a == 0 && s == 0 {
+                break;
+            }
+            b.add_reserved(a, s);
+            r += 16;
+        }
+
+        let mut stack = [Node::default(); MAX_DEPTH];
+        let mut depth = 0usize;
+        let mut off = off_struct;
+        loop {
+            let tok = be32(d, off)?;
+            off += 4;
+            match tok {
+                BEGIN_NODE => {
+                    let name = cstr(d.get(off..)?);
+                    off = (off + name.len() + 1 + 3) & !3;
+                    if depth >= MAX_DEPTH {
+                        return None;
+                    }
+                    stack[depth] = Node { name, addr_cells: 2, size_cells: 1, ..Node::default() };
+                    depth += 1;
+                }
+                END_NODE => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    let parent = if depth > 0 { stack[depth - 1] } else { Node { addr_cells: 2, size_cells: 1, ..Node::default() } };
+                    self.process(b, &stack[depth], &parent, depth);
+                }
+                PROP => {
+                    let len = be32(d, off)? as usize;
+                    let nameoff = be32(d, off + 4)? as usize;
+                    let val = d.get(off + 8..off + 8 + len)?;
+                    off = (off + 8 + len + 3) & !3;
+                    let pname = cstr(d.get(off_strings + nameoff..)?);
+                    if depth == 0 {
+                        return None;
+                    }
+                    let n = &mut stack[depth - 1];
+                    match pname {
+                        b"compatible" => n.compatible = val,
+                        b"reg" => n.reg = val,
+                        b"interrupts" => n.interrupts = val,
+                        b"device_type" => n.device_type = cstr(val),
+                        b"status" => n.status = cstr(val),
+                        b"method" => n.method = cstr(val),
+                        b"bootargs" => n.bootargs = cstr(val),
+                        b"timebase-frequency" => n.timebase = be32(val, 0).unwrap_or(0),
+                        b"reg-shift" => n.reg_shift = be32(val, 0).unwrap_or(0),
+                        b"#address-cells" => n.addr_cells = be32(val, 0).unwrap_or(2),
+                        b"#size-cells" => n.size_cells = be32(val, 0).unwrap_or(1),
+                        _ => {}
+                    }
+                }
+                NOP => {}
+                END => return Some(()),
+                _ => return None,
+            }
+        }
+    }
+
+    fn reg_entries<'b>(n: &'b Node, parent: &Node) -> impl Iterator<Item = (u64, u64)> + 'b {
+        let (ac, sc) = (parent.addr_cells, parent.size_cells);
+        let stride = 4 * (ac + sc) as usize;
+        let count = if stride == 0 { 0 } else { n.reg.len() / stride };
+        (0..count).filter_map(move |i| {
+            let o = i * stride;
+            Some((cells(n.reg, o, ac)?, cells(n.reg, o + 4 * ac as usize, sc)?))
+        })
+    }
+
+    fn irq_of(n: &Node) -> Option<u32> {
+        match n.interrupts.len() {
+            0 => None,
+            4..=8 => be32(n.interrupts, 0),
+            _ => {
+                // GIC style: <type number flags>
+                let (ty, num) = (be32(n.interrupts, 0)?, be32(n.interrupts, 4)?);
+                Some(if ty == 1 { 16 + num } else { 32 + num })
+            }
+        }
+    }
+
+    fn process(&self, b: &mut BootData, n: &Node, parent: &Node, depth: usize) {
+        if n.status == b"disabled" {
+            return;
+        }
+        if n.device_type == b"memory" {
+            for (base, len) in Self::reg_entries(n, parent) {
+                b.add_region(base, len, MemKind::Usable);
+            }
+            return;
+        }
+        if parent.name == b"reserved-memory" {
+            for (base, len) in Self::reg_entries(n, parent) {
+                b.add_reserved(base, len);
+            }
+            return;
+        }
+        if depth == 1 && n.name == b"chosen" {
+            b.set_cmdline(n.bootargs);
+            return;
+        }
+        if depth == 1 && n.name == b"cpus" && n.timebase != 0 {
+            b.timebase_hz = n.timebase as u64;
+            return;
+        }
+        let c = n.compatible;
+        let first_reg = Self::reg_entries(n, parent).next();
+        let mmio = |kind| {
+            first_reg.map(|(base, len)| DeviceDesc {
+                kind,
+                regs: RegSpace::Mmio { base, len },
+                irq: Self::irq_of(n),
+                reg_shift: n.reg_shift as u8,
+            })
+        };
+        if compat_has(c, b"ns16550a") || compat_has(c, b"ns16550") {
+            if let Some(d) = mmio(DeviceKind::Uart16550) {
+                b.add_device(d);
+            }
+        } else if compat_has(c, b"arm,pl011") {
+            if let Some(d) = mmio(DeviceKind::Pl011) {
+                b.add_device(d);
+            }
+        } else if compat_has(c, b"riscv,plic0") || compat_has(c, b"sifive,plic-1.0.0") {
+            if let Some((base, _)) = first_reg {
+                b.intc[0] = base;
+            }
+        } else if compat_has(c, b"arm,gic-v3") {
+            let mut regs = Self::reg_entries(n, parent);
+            b.intc[0] = regs.next().map(|r| r.0).unwrap_or(0);
+            b.intc[1] = regs.next().map(|r| r.0).unwrap_or(0);
+        } else if compat_has(c, b"riscv,clint0") || compat_has(c, b"sifive,clint0") {
+            if let Some((base, _)) = first_reg {
+                b.timer_base = base;
+            }
+        } else if compat_has(c, b"sifive,test0") || compat_has(c, b"sifive,test1") {
+            if let Some((base, _)) = first_reg {
+                b.poweroff = PowerOff::SifiveTest(base);
+            }
+        } else if compat_has(c, b"arm,psci-0.2") || compat_has(c, b"arm,psci-1.0") || compat_has(c, b"arm,psci") {
+            b.poweroff = if n.method == b"smc" { PowerOff::PsciSmc } else { PowerOff::PsciHvc };
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Rust side of trap handling (TRUSTED).
 
 use super::{cpu, pic};
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::trap;
 
 /// Must match the push order in trap.s.
 #[repr(C)]
@@ -31,12 +31,6 @@ pub(crate) struct TrapFrame {
     ss: u64,
 }
 
-static DEPTH: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn in_interrupt() -> bool {
-    DEPTH.load(Ordering::Relaxed) != 0
-}
-
 const NAMES: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode",
     "device not available", "double fault", "coprocessor overrun", "invalid TSS",
@@ -50,19 +44,22 @@ const NAMES: [&str; 32] = [
 // with a pointer to the frame it just pushed.
 #[unsafe(no_mangle)]
 extern "C" fn oxf_trap(f: &mut TrapFrame) {
-    DEPTH.fetch_add(1, Ordering::Relaxed);
+    trap::enter();
     match f.vector {
         32..=47 => {
             let irq = (f.vector - 32) as u8;
             if !pic::is_spurious(irq) {
                 if irq == 0 {
                     pic::eoi(0);
-                    crate::time::on_tick();
+                    trap::tick();
                 } else {
-                    crate::irq::dispatch(irq);
+                    trap::irq(irq as u32);
                     pic::eoi(irq);
                 }
             }
+            trap::exit();
+            trap::preempt_point(); // may switch tasks; we resume here later
+            return;
         }
         3 => crate::kprintln!("[oxf] breakpoint at rip={:#x}, resuming", f.rip),
         2 => crate::kprintln!("[oxf] NMI at rip={:#x}", f.rip),
@@ -77,5 +74,5 @@ extern "C" fn oxf_trap(f: &mut TrapFrame) {
             panic!("CPU exception #{} ({}) err={:#x} rip={:#x} rsp={:#x}", v, name, f.error, f.rip, f.rsp);
         }
     }
-    DEPTH.fetch_sub(1, Ordering::Relaxed);
+    trap::exit();
 }

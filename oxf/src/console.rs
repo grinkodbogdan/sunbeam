@@ -21,7 +21,7 @@ fn emit(bytes: &[u8]) {
     let sink = *SINK.lock();
     match sink {
         Some(s) => s.write_bytes(bytes),
-        None => arch::serial::early_write(bytes),
+        None => arch::console::early_write(bytes),
     }
 }
 

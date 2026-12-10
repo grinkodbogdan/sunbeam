@@ -1,9 +1,40 @@
-//! Arch backend selection. Only one backend is compiled into an image.
+//! Arch backend selection and the contract every backend implements.
+//!
+//! The generic core calls only the items below. Anything else a backend
+//! defines stays private to it (FW-3).
+//!
+//! ```text
+//! NAME: &str, MAX_PHYS: u64          identity-mapped physical limit
+//! cpu::{irqs_enabled, disable_irqs, enable_irqs (unsafe), wait_for_interrupt,
+//!       halt_forever, cycles, breakpoint, name}
+//! console::{early_write, panic_write, retire_early}
+//! intc::{claimable, enable, disable}  interrupt controller, by platform IRQ number
+//! timer::init(tick_hz) -> cycle_hz    start the periodic tick, return counter rate
+//! power::{shutdown, reset, panic_exit}
+//! init_cpu()                          vectors / descriptor tables / interrupt controller
+//! init_task_stack(top, arg) -> sp     (unsafe) first frame of a new task
+//! switch(save, load)                  (unsafe) cooperative context switch
+//! request_switch()                    preempt at the end of an interrupt
+//! ```
+//! Entry: each backend's boot code builds a `platform::BootData` and calls
+//! `crate::entry::start`.
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::*;
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("phase 0 implements the x86-64 backend only (RISC-V and AArch64 follow in phase 2)");
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+mod riscv;
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+pub(crate) use riscv::*;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::*;
+
+#[cfg(target_arch = "arm")]
+mod cortex_m;
+#[cfg(target_arch = "arm")]
+pub(crate) use cortex_m::*;

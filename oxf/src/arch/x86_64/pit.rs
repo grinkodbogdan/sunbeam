@@ -1,6 +1,6 @@
 //! 8254 PIT: TSC calibration and the periodic tick (TRUSTED).
 
-use super::cpu::{inb, outb, rdtsc};
+use super::cpu::{cycles as rdtsc, inb, outb};
 
 const PIT_HZ: u64 = 1_193_182;
 

@@ -1,7 +1,7 @@
 //! Multiboot v1 info parser (TRUSTED: reads firmware-provided memory).
 //! Converts loader data into the arch-neutral platform description (HW-1).
 
-use crate::platform::{BootData, MemKind, MemRegion, MAX_REGIONS};
+use crate::platform::{BootData, MemKind};
 
 const MAGIC: u32 = 0x2BAD_B002;
 
@@ -34,7 +34,7 @@ pub(crate) fn parse(magic: u32, info: usize) -> BootData {
             let len = rd32(info + 44) as usize;
             let addr = rd32(info + 48) as usize;
             let mut p = addr;
-            while p + 24 <= addr + len && b.nregions < MAX_REGIONS {
+            while p + 24 <= addr + len {
                 let size = rd32(p) as usize;
                 let base = rd64(p + 4);
                 let length = rd64(p + 12);
@@ -45,16 +45,14 @@ pub(crate) fn parse(magic: u32, info: usize) -> BootData {
                     5 => MemKind::Bad,
                     _ => MemKind::Reserved,
                 };
-                b.regions[b.nregions] = MemRegion { base, len: length, kind };
-                b.nregions += 1;
+                b.add_region(base, length, kind);
                 p += size + 4;
             }
         } else if flags & 1 != 0 {
             let lower = rd32(info + 4) as u64 * 1024;
             let upper = rd32(info + 8) as u64 * 1024;
-            b.regions[0] = MemRegion { base: 0, len: lower, kind: MemKind::Usable };
-            b.regions[1] = MemRegion { base: 0x10_0000, len: upper, kind: MemKind::Usable };
-            b.nregions = 2;
+            b.add_region(0, lower, MemKind::Usable);
+            b.add_region(0x10_0000, upper, MemKind::Usable);
         }
         if flags & (1 << 2) != 0 {
             let mut p = rd32(info + 16) as usize;

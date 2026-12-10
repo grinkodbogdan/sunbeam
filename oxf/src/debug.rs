@@ -1,7 +1,7 @@
 //! Debug helpers usable from safe services.
 
-/// Raises a breakpoint exception. OXF logs it and resumes, which exercises
-/// the full trap path (IST switch, SSE save, iretq).
+/// Raises a debug exception that OXF logs and resumes from, exercising the
+/// full trap path. (Cortex-M uses SVC: BKPT without a debugger is fatal.)
 pub fn breakpoint() {
     crate::arch::cpu::breakpoint();
 }

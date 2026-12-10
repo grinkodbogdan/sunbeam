@@ -37,7 +37,7 @@ pub(crate) unsafe fn outl(port: u16, val: u32) {
 }
 
 #[inline]
-pub(crate) fn rdtsc() -> u64 {
+pub(crate) fn cycles() -> u64 {
     let lo: u32;
     let hi: u32;
     // SAFETY: RDTSC has no memory effects; CR4.TSD is clear in ring 0.
@@ -107,12 +107,11 @@ pub(crate) fn hypervisor_present() -> bool {
     r.ecx & (1 << 31) != 0
 }
 
-/// 12-byte CPU vendor string from CPUID leaf 0.
-pub(crate) fn vendor() -> [u8; 12] {
+pub(crate) fn name() -> &'static str {
     let r = core::arch::x86_64::__cpuid(0);
-    let mut v = [0u8; 12];
-    v[0..4].copy_from_slice(&r.ebx.to_le_bytes());
-    v[4..8].copy_from_slice(&r.edx.to_le_bytes());
-    v[8..12].copy_from_slice(&r.ecx.to_le_bytes());
-    v
+    match (r.ebx, r.edx, r.ecx) {
+        (0x756E_6547, _, _) => "Intel x86-64",
+        (0x6874_7541, _, _) => "AMD x86-64",
+        _ => "x86-64",
+    }
 }

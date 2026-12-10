@@ -1,4 +1,5 @@
 //! Early and panic console on COM1 (TRUSTED).
+//! The platform description lists COM1 as device 0 (see mod.rs).
 //!
 //! The early console owns COM1 until the native UART driver (a safe-Rust
 //! service) claims the port range; from then on only the panic path

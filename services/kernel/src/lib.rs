@@ -21,8 +21,9 @@ pub fn main() -> ! {
 
     // Boot-path drivers (BOOT-1: only console, timer and root storage may
     // block boot). Phase 0 has no root storage yet.
-    if let Err(e) = drivers::uart16550::init() {
-        kprintln!("[svc] console driver failed: {:?}; staying on early console", e);
+    match drivers::console::init() {
+        Ok(name) => kprintln!("[svc] console: {} driver", name),
+        Err(e) => kprintln!("[svc] console driver failed: {:?}; staying on early console", e),
     }
     bootchart::mark("boot-path drivers");
 

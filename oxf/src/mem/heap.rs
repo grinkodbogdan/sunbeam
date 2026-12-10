@@ -1,6 +1,7 @@
 //! Kernel heap: an address-ordered, coalescing first-fit free list.
 //!
-//! The heap starts empty and grows in 64 KiB steps by taking frames from
+//! The heap starts empty and grows in HEAP_STEP (64 KiB, or 4 KiB on
+//! Oxide-M) steps by taking frames from
 //! the frame allocator, so a small machine only pays for what it uses.
 //! All blocks are 16-byte aligned and multiples of 16 bytes, so splitting
 //! never leaves fragments too small to hold a free-list node.
@@ -11,7 +12,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
 const MIN_BLOCK: usize = 16;
-const GROW_FRAMES: usize = 16; // 64 KiB
+const GROW_FRAMES: usize = crate::profile::HEAP_STEP / FRAME_SIZE;
 
 #[repr(C)]
 struct Node {
@@ -165,10 +166,6 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
-
-pub(crate) fn init() {
-    // The heap grows on demand; nothing to pre-allocate.
-}
 
 pub fn stats() -> HeapStats {
     let h = HEAP.lock();

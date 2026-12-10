@@ -6,7 +6,7 @@
 //!
 //! Layout:
 //! * generic core: every `pub` module here. Architecture-neutral (FW-3).
-//! * `arch`: one backend per ISA, private to OXF.
+//! * `arch`: one backend per ISA, private to OXF (contract in arch/mod.rs).
 //!
 //! Every `unsafe` block carries a `SAFETY:` comment (FW-2), checked by
 //! `tools/check_tcb.py`. See TCB.md for the register.
@@ -19,8 +19,10 @@ extern crate alloc;
 pub(crate) mod arch;
 mod cell;
 mod entry;
+#[cfg(not(target_arch = "x86_64"))]
+mod fdt;
 mod panic;
-mod rt;
+pub(crate) mod trap;
 
 pub mod bootchart;
 pub mod console;
@@ -30,6 +32,7 @@ pub mod irq;
 pub mod mem;
 pub mod platform;
 pub mod power;
+pub mod profile;
 pub mod sync;
 pub mod task;
 pub mod time;

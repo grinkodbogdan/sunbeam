@@ -1,35 +1,32 @@
-//! Kernel entry: brings up the framework, then hands over to the core
-//! services (TRUSTED).
+//! Architecture-neutral kernel start (TRUSTED).
 
-use crate::{arch, bootchart, mem, platform, time};
+use crate::platform::BootData;
+use crate::{arch, bootchart, mem, platform, profile, time};
 
 unsafe extern "Rust" {
     /// Defined by the oxide-boot link crate; calls the core services.
     fn oxide_kernel_main() -> !;
 }
 
-// SAFETY: unique symbol name, called once by boot.s with the Multiboot
-// registers and the entry TSC.
-#[unsafe(no_mangle)]
-extern "C" fn oxf_entry(magic: u32, info: usize, entry_tsc: u64) -> ! {
-    bootchart::set_entry(entry_tsc);
-    arch::serial::early_init();
-    platform::init(arch::multiboot::parse(magic, info));
-    arch::gdt::init();
-    arch::idt::init();
+/// Called by every arch backend once it has a platform description.
+pub(crate) fn start(boot: BootData, entry_cycles: u64) -> ! {
+    bootchart::set_entry(entry_cycles);
+    platform::init(boot);
+    arch::init_cpu();
     mem::init();
-    time::init(arch::pit::calibrate_tsc());
-    arch::pic::init();
-    arch::pit::start_periodic(time::TICK_HZ);
-    // SAFETY: GDT/TSS (IST stacks), IDT and PIC are initialized, and every
-    // unmasked vector has a handler.
+    time::init(arch::timer::init(time::TICK_HZ));
+    // SAFETY: vectors, interrupt controller and timer are set up; every
+    // unmasked interrupt has a handler.
     unsafe { arch::cpu::enable_irqs() };
     bootchart::mark("framework init");
     crate::kprintln!(
-        "[oxf] {} framework up: {} KiB usable RAM, TSC {} MHz",
+        "[oxf] {} {} on {} ({}): {} KiB RAM, counter {} MHz",
+        profile::NAME,
         arch::NAME,
-        mem::frame::stats().managed * 4,
-        time::tsc_hz() / 1_000_000
+        platform::board(),
+        arch::cpu::name(),
+        mem::frame::stats().managed * profile::FRAME_SIZE / 1024,
+        time::cycle_hz() / 1_000_000
     );
     // SAFETY: oxide-boot defines this symbol with exactly this signature.
     unsafe { oxide_kernel_main() }

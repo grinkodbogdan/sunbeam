@@ -5,11 +5,10 @@ use core::arch::asm;
 use core::mem::size_of;
 use core::ptr::addr_of_mut;
 
-pub(crate) const IST_TRAP: u8 = 1; // all exceptions and IRQs
-pub(crate) const IST_DOUBLE_FAULT: u8 = 2;
-pub(crate) const IST_NMI: u8 = 3;
+pub(crate) const IST_DOUBLE_FAULT: u8 = 1;
+pub(crate) const IST_NMI: u8 = 2;
 
-const IST_SIZE: usize = 16 * 1024;
+const IST_SIZE: usize = 8 * 1024;
 
 #[repr(C, packed)]
 struct Tss {
@@ -23,7 +22,7 @@ struct Tss {
 }
 
 #[repr(C, align(16))]
-struct IstStacks([[u8; IST_SIZE]; 3]);
+struct IstStacks([[u8; IST_SIZE]; 2]);
 
 #[repr(C, packed)]
 struct DescPtr {
@@ -41,12 +40,12 @@ static TSS: SyncCell<Tss> = SyncCell::new(Tss {
     iomap: 0,
 });
 static GDT: SyncCell<[u64; 5]> = SyncCell::new([0; 5]);
-static IST_STACKS: SyncCell<IstStacks> = SyncCell::new(IstStacks([[0; IST_SIZE]; 3]));
+static IST_STACKS: SyncCell<IstStacks> = SyncCell::new(IstStacks([[0; IST_SIZE]; 2]));
 
 pub(crate) fn init() {
     let stacks = IST_STACKS.get() as usize;
     let mut ist = [0u64; 7];
-    for (i, slot) in ist.iter_mut().take(3).enumerate() {
+    for (i, slot) in ist.iter_mut().take(2).enumerate() {
         *slot = (stacks + (i + 1) * IST_SIZE) as u64; // stacks grow down
     }
     let tss_base = TSS.get() as u64;

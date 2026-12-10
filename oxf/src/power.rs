@@ -1,17 +1,14 @@
 //! Power control.
 
-use crate::{arch, platform};
+use crate::arch;
 
-/// Powers the machine off if possible; otherwise halts.
+/// Powers the machine off if the platform allows; otherwise halts.
 pub fn shutdown() -> ! {
     arch::cpu::disable_irqs();
-    if platform::cmdline_has("qemu_exit") {
-        arch::power::qemu_debug_exit(0x10);
-    }
-    arch::power::acpi_off_under_hypervisor();
-    arch::cpu::halt_forever()
+    arch::power::shutdown()
 }
 
 pub fn reboot() -> ! {
+    arch::cpu::disable_irqs();
     arch::power::reset()
 }

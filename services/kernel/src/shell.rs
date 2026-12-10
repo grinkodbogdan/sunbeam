@@ -1,7 +1,7 @@
 //! Kernel shell. Phase-0 stand-in for "first usable userspace" until the
 //! Linux personality (phase 1) can run a real one.
 
-use crate::drivers::uart16550;
+use crate::drivers::console;
 use alloc::string::String;
 use alloc::vec::Vec;
 use oxf::mem::{frame, heap};
@@ -12,12 +12,12 @@ const PROMPT: &str = "oxide> ";
 
 pub fn run() {
     kprintln!();
-    kprintln!("Oxide 0.1 (phase 0) on {} - type 'help'", platform::arch_name());
+    kprintln!("{} 0.2 on {} ({}) - type 'help'", platform::profile_name(), platform::arch_name(), platform::board());
     kprint!("{}", PROMPT);
     bootchart::mark("shell ready");
     let mut line = String::new();
     loop {
-        let b = uart16550::read_byte();
+        let b = console::read_byte();
         match b {
             b'\r' | b'\n' => {
                 kprintln!();
@@ -51,6 +51,7 @@ fn execute(line: &str) {
         "uptime" => uptime(),
         "echo" => kprintln!("{}", args.join(" ")),
         "spawn" => spawn_workers(args.first().and_then(|a| a.parse().ok()).unwrap_or(1)),
+        "hog" => hog(args.first().and_then(|a| a.parse().ok()).unwrap_or(1000)),
         "alloc" => alloc_test(args.first().and_then(|a| a.parse().ok()).unwrap_or(256)),
         "int3" => {
             debug::breakpoint();
@@ -73,6 +74,7 @@ fn help() {
     kprintln!("  boot         boot chart (BOOT-5)");
     kprintln!("  uptime       time since kernel entry");
     kprintln!("  spawn [n]    start n demo tasks (sleep/wake/exit)");
+    kprintln!("  hog [ms]     busy task that never yields (preemption test)");
     kprintln!("  alloc [KiB]  allocate and free a heap buffer");
     kprintln!("  int3         raise and handle a breakpoint exception");
     kprintln!("  echo ...     print arguments");
@@ -90,7 +92,7 @@ fn mem() {
     platform::with_memory_map(|regions| {
         for r in regions {
             kprintln!(
-                "  {:#011x}-{:#011x}  {:<12} {:>7} KiB",
+                "  {:#012x}-{:#012x}  {:<12} {:>8} KiB",
                 r.base,
                 r.base + r.len - 1,
                 r.kind.as_str(),
@@ -103,8 +105,8 @@ fn mem() {
     let (ks, ke) = oxf::mem::kernel_image();
     let used = f.managed - f.free;
     kprintln!("RAM managed by OXF: {} KiB", kib(f.managed));
-    kprintln!("  kernel image  {:>6} KiB  ({:#x}-{:#x}, incl. boot/IST stacks)", kib(f.kernel_image), ks, ke);
-    kprintln!("  frame bitmap  {:>6} KiB", kib(f.metadata));
+    kprintln!("  kernel image  {:>6} KiB  ({:#x}-{:#x}, incl. boot stacks)", kib(f.kernel_image), ks, ke);
+    kprintln!("  bitmap+fw     {:>6} KiB", kib(f.metadata));
     kprintln!("  kernel heap   {:>6} KiB  ({} B used, peak {} B, {} region(s))", kib(f.heap), h.used, h.peak, h.regions);
     kprintln!("  task stacks   {:>6} KiB", kib(f.stacks));
     kprintln!("  other         {:>6} KiB", kib(f.other));
@@ -132,7 +134,7 @@ fn fmt_ms(us: u64) -> (u64, u64) {
 }
 
 fn boot_chart() {
-    kprintln!("Boot chart, from kernel entry (TSC {} MHz):", time::tsc_hz() / 1_000_000);
+    kprintln!("Boot chart, from kernel entry (counter {} MHz):", time::cycle_hz() / 1_000_000);
     let mut prev = 0;
     let mut last = 0;
     bootchart::for_each(|stage, us| {
@@ -167,6 +169,22 @@ fn spawn_workers(n: usize) {
     }
 }
 
+fn hog(ms: u64) {
+    let r = task::spawn("hog", move || {
+        let start = time::Instant::now();
+        let mut spins: u64 = 0;
+        while start.elapsed_us() < ms * 1000 {
+            spins = spins.wrapping_add(1);
+            core::hint::spin_loop();
+        }
+        kprintln!("[hog] done after {} ms ({} spins, never yielded)", ms, spins);
+    });
+    match r {
+        Ok(id) => kprintln!("hog started as task {}", id.as_u32()),
+        Err(e) => kprintln!("spawn failed: {:?}", e),
+    }
+}
+
 fn alloc_test(kib_req: usize) {
     let before = heap::stats();
     let mut v: Vec<u8> = Vec::new();
@@ -191,9 +209,11 @@ fn alloc_test(kib_req: usize) {
 }
 
 fn about() {
-    let vendor = platform::cpu_vendor();
-    kprintln!("Oxide phase 0 - framekernel, OXF + safe-Rust services");
-    kprintln!("  arch {}, loader {}, cpu {}", platform::arch_name(), platform::loader(), core::str::from_utf8(&vendor).unwrap_or("?"));
+    kprintln!("{} - framekernel, OXF + safe-Rust services", platform::profile_name());
+    kprintln!("  arch {}, board {}, cpu {}, loader {}", platform::arch_name(), platform::board(), platform::cpu_name(), platform::loader());
+    for d in platform::devices() {
+        kprintln!("  device {}: {} irq {:?}{}", d.index, d.kind.as_str(), d.irq, if d.claimed { " (claimed)" } else { "" });
+    }
     platform::with_cmdline(|c| kprintln!("  cmdline: {}", c));
-    kprintln!("  scheduler: {}, uart rx drops: {}", task::policy_name(), uart16550::dropped_bytes());
+    kprintln!("  scheduler: {}, uart rx drops: {}", task::policy_name(), console::dropped_bytes());
 }

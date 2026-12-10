@@ -1,11 +1,18 @@
-//! Unified platform description (HW-1). Built once from whatever the
-//! loader provided (Multiboot today; ACPI / device tree later). Nothing
-//! above OXF sees the original format.
+//! Unified platform description (HW-1).
+//!
+//! Built once at boot from whatever the firmware provided (Multiboot on
+//! x86 PCs, a device tree on RISC-V and ARM, a static board file on MCUs).
+//! Nothing above OXF sees the original format.
 
-use crate::arch;
+use crate::io::{ClaimError, Regs};
+use crate::irq::IrqLine;
 use crate::sync::SpinLock;
+use crate::{arch, profile};
+use alloc::vec::Vec;
 
 pub const MAX_REGIONS: usize = 32;
+pub const MAX_RESERVED: usize = 16;
+pub const MAX_DEVICES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemKind {
@@ -35,23 +42,131 @@ pub struct MemRegion {
     pub kind: MemKind,
 }
 
+/// Device classes OXF knows how to describe. Drivers live in services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// NS16550-compatible UART (PCs, RISC-V boards).
+    Uart16550,
+    /// ARM PL011 UART (AArch64 boards and phones).
+    Pl011,
+    /// ARM CMSDK APB UART (Cortex-M boards).
+    CmsdkUart,
+}
+
+impl DeviceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceKind::Uart16550 => "ns16550",
+            DeviceKind::Pl011 => "pl011",
+            DeviceKind::CmsdkUart => "cmsdk-uart",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegSpace {
+    Mmio { base: u64, len: u64 },
+    Port { base: u16, len: u16 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceDesc {
+    pub kind: DeviceKind,
+    pub regs: RegSpace,
+    pub irq: Option<u32>,
+    /// Register stride as a shift (16550 on some SoCs uses 4-byte stride).
+    pub reg_shift: u8,
+}
+
+/// How firmware lets us power off; parsed from the boot data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerOff {
+    None,
+    /// QEMU/SiFive test finisher at this MMIO address.
+    SifiveTest(u64),
+    PsciHvc,
+    PsciSmc,
+}
+
+#[allow(dead_code)] // some fields are used only by some arch backends
 pub struct BootData {
     pub(crate) regions: [MemRegion; MAX_REGIONS],
     pub(crate) nregions: usize,
+    pub(crate) reserved: [(u64, u64); MAX_RESERVED],
+    pub(crate) nreserved: usize,
+    pub(crate) devices: [Option<DeviceDesc>; MAX_DEVICES],
+    pub(crate) claimed: [bool; MAX_DEVICES],
+    pub(crate) ndevices: usize,
+    /// Device the arch early console is using, retired when claimed.
+    pub(crate) early_console: Option<usize>,
     pub(crate) cmdline: [u8; 128],
     pub(crate) cmdline_len: usize,
     pub(crate) loader: &'static str,
+    pub(crate) board: &'static str,
+    /// Interrupt controller registers (PLIC base / GICD, GICR).
+    pub(crate) intc: [u64; 2],
+    /// Timer block (CLINT) base, if any.
+    pub(crate) timer_base: u64,
+    /// Timer counter frequency from firmware (RISC-V timebase), if given.
+    pub(crate) timebase_hz: u64,
+    pub(crate) poweroff: PowerOff,
 }
 
+#[allow(dead_code)]
 impl BootData {
     pub(crate) const fn empty() -> Self {
         BootData {
             regions: [MemRegion { base: 0, len: 0, kind: MemKind::Reserved }; MAX_REGIONS],
             nregions: 0,
+            reserved: [(0, 0); MAX_RESERVED],
+            nreserved: 0,
+            devices: [None; MAX_DEVICES],
+            claimed: [false; MAX_DEVICES],
+            ndevices: 0,
+            early_console: None,
             cmdline: [0; 128],
             cmdline_len: 0,
             loader: "",
+            board: "",
+            intc: [0; 2],
+            timer_base: 0,
+            timebase_hz: 0,
+            poweroff: PowerOff::None,
         }
+    }
+
+    pub(crate) fn add_region(&mut self, base: u64, len: u64, kind: MemKind) {
+        if self.nregions < MAX_REGIONS && len > 0 {
+            self.regions[self.nregions] = MemRegion { base, len, kind };
+            self.nregions += 1;
+        }
+    }
+
+    pub(crate) fn add_reserved(&mut self, base: u64, len: u64) {
+        if self.nreserved < MAX_RESERVED && len > 0 {
+            self.reserved[self.nreserved] = (base, len);
+            self.nreserved += 1;
+        }
+    }
+
+    pub(crate) fn add_device(&mut self, d: DeviceDesc) -> Option<usize> {
+        if self.ndevices < MAX_DEVICES {
+            self.devices[self.ndevices] = Some(d);
+            self.ndevices += 1;
+            Some(self.ndevices - 1)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_cmdline(&mut self, s: &[u8]) {
+        let n = s.len().min(self.cmdline.len());
+        self.cmdline[..n].copy_from_slice(&s[..n]);
+        self.cmdline_len = n;
+    }
+
+    pub(crate) fn first_device(&self, pred: impl Fn(&DeviceDesc) -> bool) -> Option<(usize, DeviceDesc)> {
+        self.devices[..self.ndevices].iter().enumerate().find_map(|(i, d)| d.filter(|d| pred(d)).map(|d| (i, d)))
     }
 }
 
@@ -61,13 +176,23 @@ pub(crate) fn init(b: BootData) {
     *PLATFORM.lock() = b;
 }
 
+#[allow(dead_code)]
+pub(crate) fn with<R>(f: impl FnOnce(&BootData) -> R) -> R {
+    f(&PLATFORM.lock())
+}
+
 /// Calls `f` with the firmware memory map.
 pub fn with_memory_map<R>(f: impl FnOnce(&[MemRegion]) -> R) -> R {
     let p = PLATFORM.lock();
     f(&p.regions[..p.nregions])
 }
 
-/// Calls `f` with the kernel command line.
+/// Calls `f` with ranges firmware asked us not to touch.
+pub fn with_reserved<R>(f: impl FnOnce(&[(u64, u64)]) -> R) -> R {
+    let p = PLATFORM.lock();
+    f(&p.reserved[..p.nreserved])
+}
+
 pub fn with_cmdline<R>(f: impl FnOnce(&str) -> R) -> R {
     let p = PLATFORM.lock();
     f(core::str::from_utf8(&p.cmdline[..p.cmdline_len]).unwrap_or(""))
@@ -88,11 +213,73 @@ pub fn loader() -> &'static str {
     PLATFORM.lock().loader
 }
 
+pub fn board() -> &'static str {
+    PLATFORM.lock().board
+}
+
 pub fn arch_name() -> &'static str {
     arch::NAME
 }
 
-/// CPU vendor string, e.g. "GenuineIntel".
-pub fn cpu_vendor() -> [u8; 12] {
-    arch::cpu::vendor()
+pub fn profile_name() -> &'static str {
+    profile::NAME
+}
+
+pub fn cpu_name() -> &'static str {
+    arch::cpu::name()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceInfo {
+    pub index: usize,
+    pub kind: DeviceKind,
+    pub irq: Option<u32>,
+    pub claimed: bool,
+}
+
+pub fn devices() -> Vec<DeviceInfo> {
+    let p = PLATFORM.lock();
+    (0..p.ndevices)
+        .filter_map(|i| p.devices[i].map(|d| DeviceInfo { index: i, kind: d.kind, irq: d.irq, claimed: p.claimed[i] }))
+        .collect()
+}
+
+/// A claimed device: exclusive register window plus its interrupt line.
+/// The claim lasts for the life of the kernel (driver unload and restart
+/// arrive with the driver host, spec section 6).
+pub struct Device {
+    pub index: usize,
+    pub kind: DeviceKind,
+    pub regs: Regs,
+    pub irq: Option<IrqLine>,
+    pub reg_shift: u8,
+}
+
+/// Claims device `index` from the platform description. Each device can
+/// be held by one driver at a time.
+pub fn claim(index: usize) -> Result<Device, ClaimError> {
+    let (desc, early) = {
+        let mut p = PLATFORM.lock();
+        let desc = p.devices.get(index).copied().flatten().ok_or(ClaimError::Unknown)?;
+        if p.claimed[index] {
+            return Err(ClaimError::AlreadyClaimed);
+        }
+        p.claimed[index] = true;
+        (desc, p.early_console == Some(index))
+    };
+    let irq = match desc.irq {
+        Some(n) => match IrqLine::claim(n) {
+            Some(l) => Some(l),
+            None => {
+                PLATFORM.lock().claimed[index] = false;
+                return Err(ClaimError::IrqBusy);
+            }
+        },
+        None => None,
+    };
+    let regs = Regs::new(desc.regs).ok_or(ClaimError::Unsupported)?;
+    if early {
+        arch::console::retire_early();
+    }
+    Ok(Device { index, kind: desc.kind, regs, irq, reg_shift: desc.reg_shift })
 }

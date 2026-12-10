@@ -1,83 +1,99 @@
-//! Device I/O capabilities.
+//! Device register windows.
 //!
-//! A service gets an [`IoPortRange`] only for a device listed in the
-//! platform description, and only once. Port I/O exists on x86 only, so it
-//! is an optional capability (FW-3): elsewhere `claim` returns
-//! `Unsupported`. `MmioRegion` and `DmaBuffer` arrive with PCI in phase 1.
+//! A [`Regs`] is obtained only by claiming a device from the platform
+//! description, so it covers exactly that device's registers. Every access
+//! is bounds-checked. MMIO works everywhere; port I/O exists only on x86
+//! and is therefore an optional capability (FW-3).
 
-use crate::sync::SpinLock;
+use crate::platform::RegSpace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimError {
-    /// Not a known device range.
+    /// No such device in the platform description.
     Unknown,
     AlreadyClaimed,
+    /// Its interrupt line is taken or reserved.
+    IrqBusy,
+    /// Register space not supported on this architecture.
     Unsupported,
 }
 
-struct PortDevice {
-    name: &'static str,
-    base: u16,
-    len: u16,
-    claimed: bool,
-    on_claim: Option<fn()>,
+pub struct Regs {
+    space: RegSpace,
 }
 
-static DEVICES: SpinLock<[PortDevice; 1]> = SpinLock::new([PortDevice {
-    name: "com1",
-    base: 0x3F8,
-    len: 8,
-    claimed: false,
-    on_claim: Some(crate::arch::serial::retire_early),
-}]);
-
-/// Exclusive access to a contiguous range of I/O ports owned by one device.
-pub struct IoPortRange {
-    base: u16,
-    len: u16,
-    name: &'static str,
-}
-
-impl IoPortRange {
-    pub fn claim(base: u16, len: u16) -> Result<Self, ClaimError> {
-        if !cfg!(target_arch = "x86_64") {
-            return Err(ClaimError::Unsupported);
+impl Regs {
+    pub(crate) fn new(space: RegSpace) -> Option<Regs> {
+        match space {
+            RegSpace::Port { .. } if !cfg!(target_arch = "x86_64") => None,
+            RegSpace::Mmio { base, len } if base.checked_add(len)? > crate::arch::MAX_PHYS => None,
+            _ => Some(Regs { space }),
         }
-        let mut devs = DEVICES.lock();
-        let d = devs.iter_mut().find(|d| d.base == base && d.len == len).ok_or(ClaimError::Unknown)?;
-        if d.claimed {
-            return Err(ClaimError::AlreadyClaimed);
+    }
+
+    pub fn len(&self) -> usize {
+        match self.space {
+            RegSpace::Mmio { len, .. } => len as usize,
+            RegSpace::Port { len, .. } => len as usize,
         }
-        d.claimed = true;
-        if let Some(f) = d.on_claim {
-            f();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_port_io(&self) -> bool {
+        matches!(self.space, RegSpace::Port { .. })
+    }
+
+    fn check(&self, off: usize, width: usize) {
+        assert!(off % width == 0 && off + width <= self.len(), "register offset {:#x} out of range", off);
+    }
+
+    pub fn read8(&self, off: usize) -> u8 {
+        self.check(off, 1);
+        match self.space {
+            // SAFETY: [base, base+len) is the MMIO window of a device this
+            // capability owns exclusively, inside the kernel's device
+            // mapping (checked against MAX_PHYS in new()). Claimable
+            // devices do no DMA, so register writes cannot reach RAM.
+            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *const u8).read_volatile() },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: port range owned exclusively by this capability.
+            RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::inb(base + off as u16) },
+            #[cfg(not(target_arch = "x86_64"))]
+            RegSpace::Port { .. } => unreachable!(),
         }
-        Ok(IoPortRange { base, len, name: d.name })
     }
 
-    pub fn name(&self) -> &'static str {
-        self.name
+    pub fn write8(&self, off: usize, v: u8) {
+        self.check(off, 1);
+        match self.space {
+            // SAFETY: as in read8.
+            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *mut u8).write_volatile(v) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: port range owned exclusively by this capability.
+            RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::outb(base + off as u16, v) },
+            #[cfg(not(target_arch = "x86_64"))]
+            RegSpace::Port { .. } => unreachable!(),
+        }
     }
 
-    pub fn read8(&self, offset: u16) -> u8 {
-        assert!(offset < self.len, "port offset out of range");
-        // SAFETY: the port lies inside a device range this capability owns
-        // exclusively; device side effects cannot touch kernel memory
-        // (the only claimable devices have no DMA).
-        unsafe { crate::arch::cpu::inb(self.base + offset) }
+    pub fn read32(&self, off: usize) -> u32 {
+        self.check(off, 4);
+        match self.space {
+            // SAFETY: as in read8; offset is 4-byte aligned (checked).
+            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *const u32).read_volatile() },
+            RegSpace::Port { .. } => panic!("32-bit port I/O not supported"),
+        }
     }
 
-    pub fn write8(&self, offset: u16, val: u8) {
-        assert!(offset < self.len, "port offset out of range");
-        // SAFETY: as in read8.
-        unsafe { crate::arch::cpu::outb(self.base + offset, val) }
-    }
-}
-
-impl Drop for IoPortRange {
-    fn drop(&mut self) {
-        if let Some(d) = DEVICES.lock().iter_mut().find(|d| d.base == self.base) {
-            d.claimed = false;
+    pub fn write32(&self, off: usize, v: u32) {
+        self.check(off, 4);
+        match self.space {
+            // SAFETY: as in read8; offset is 4-byte aligned (checked).
+            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *mut u32).write_volatile(v) },
+            RegSpace::Port { .. } => panic!("32-bit port I/O not supported"),
         }
     }
 }
