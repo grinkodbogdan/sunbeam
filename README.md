@@ -1,11 +1,9 @@
 # Sunbeam
 
-A framekernel built from the *Oxide OS Architecture Specification, Draft 0.1*.
-The project was renamed from Oxide to **Sunbeam** on 10 December 2026, and its
-trusted framework from OXF to **SBF** (Sunbeam Framework). Requirement
-numbers (ARCH-1, FW-2, ...) are unchanged.
-One trusted core (SBF) plus safe-Rust services boot on five
-architectures, from PCs to phones to microcontrollers:
+A framekernel built to the *Sunbeam OS Architecture Specification, Draft 0.1*.
+One trusted core, SBF (Sunbeam Framework), plus safe-Rust services boot
+on PCs, phones and microcontrollers. Requirement numbers (ARCH-1, FW-2,
+...) refer to the spec.
 
 ## Linux programs run on Sunbeam (phase 1)
 

@@ -1,6 +1,6 @@
 # Sunbeam-M: microcontroller profile
 
-*Addendum to the Sunbeam (formerly Oxide) OS Architecture Specification, Draft 0.1.
+*Addendum to the Sunbeam OS Architecture Specification, Draft 0.1.
 Status: draft. The conventions of the main spec apply (MUST/SHOULD/MAY,
 numbered requirements).*
 
