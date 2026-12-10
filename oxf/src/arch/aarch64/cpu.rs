@@ -1,0 +1,72 @@
+//! AArch64 CPU primitives (TRUSTED).
+
+use core::arch::asm;
+
+#[inline]
+pub(crate) fn irqs_enabled() -> bool {
+    let daif: u64;
+    // SAFETY: reading DAIF has no side effects.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
+    daif & (1 << 7) == 0
+}
+
+/// Not `nomem`: acts as a compiler barrier for critical sections.
+#[inline]
+pub(crate) fn disable_irqs() {
+    // SAFETY: masking IRQs is always safe.
+    unsafe { asm!("msr daifset, #2", options(nostack)) };
+}
+
+/// # Safety
+/// Vectors and GIC must be set up; caller not inside a critical section.
+#[inline]
+pub(crate) unsafe fn enable_irqs() {
+    // SAFETY: forwarded to caller.
+    unsafe { asm!("msr daifclr, #2", options(nostack)) };
+}
+
+/// WFI wakes on a pending IRQ even while PSTATE.I masks it, so the
+/// check-then-sleep race cannot lose a wake-up.
+#[inline]
+pub(crate) fn wait_for_interrupt() {
+    // SAFETY: briefly unmasks IRQs from the idle loop only.
+    unsafe { asm!("wfi", "msr daifclr, #2", "isb", "msr daifset, #2", options(nostack)) };
+}
+
+pub(crate) fn halt_forever() -> ! {
+    disable_irqs();
+    loop {
+        // SAFETY: wfi has no memory effects.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+    }
+}
+
+#[inline]
+pub(crate) fn cycles() -> u64 {
+    let c: u64;
+    // SAFETY: reading the virtual counter has no side effects.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) c, options(nomem, nostack)) };
+    c
+}
+
+#[inline]
+pub(crate) fn breakpoint() {
+    // SAFETY: the sync handler logs BRK and resumes after it.
+    unsafe { asm!("brk #0", options(nomem, nostack)) };
+}
+
+pub(crate) fn name() -> &'static str {
+    let midr: u64;
+    // SAFETY: reading MIDR_EL1 has no side effects.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    match (midr >> 24 & 0xFF, midr >> 4 & 0xFFF) {
+        (0x41, 0xD03) => "Cortex-A53",
+        (0x41, 0xD04) => "Cortex-A35",
+        (0x41, 0xD05) => "Cortex-A55",
+        (0x41, 0xD07) => "Cortex-A57",
+        (0x41, 0xD08) => "Cortex-A72",
+        (0x41, 0xD0B) => "Cortex-A76",
+        (0x41, _) => "Arm Cortex-A",
+        _ => "ARMv8-A",
+    }
+}

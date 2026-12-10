@@ -77,14 +77,6 @@ impl<'a> Fdt<'a> {
         Some(Fdt { data: unsafe { core::slice::from_raw_parts(addr as *const u8, size) } })
     }
 
-    pub(crate) fn addr(&self) -> u64 {
-        self.data.as_ptr() as u64
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.data.len() as u64
-    }
-
     /// Fills memory, reserved ranges, devices and boot arguments.
     pub(crate) fn fill(&self, b: &mut BootData) -> Option<()> {
         let d = self.data;
@@ -92,7 +84,9 @@ impl<'a> Fdt<'a> {
         let off_strings = be32(d, 12)? as usize;
         let off_rsv = be32(d, 16)? as usize;
 
-        b.add_reserved(self.addr(), self.len());
+        // The blob itself is not reserved: everything needed is copied into
+        // the platform description before the frame allocator starts, so
+        // its memory (QEMU pads it to 1 MiB) is reclaimed.
         let mut r = off_rsv;
         loop {
             let (a, s) = (cells(d, r, 2)?, cells(d, r + 8, 2)?);
