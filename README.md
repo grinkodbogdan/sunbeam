@@ -188,3 +188,15 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 4. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
    idle.
 5. SMP bring-up.
+
+## License
+
+Sunbeam is licensed under the [Mozilla Public License 2.0](LICENSE).
+MPL-2.0 is file-level copyleft. It fits the spec's plan to run GPLv2
+Linux drivers as separate user-mode components (section 6), which needs
+its own legal review.
+
+The CI workflow (`.github/workflows/ci.yml`) runs `make test-all` on every
+push: the build gate, all six targets in QEMU or the C3 model, and the
+BusyBox test.
+

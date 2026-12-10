@@ -52,7 +52,9 @@ ifeq ($(ARCH),x86_64)
 	objcopy -O binary $(OUT)/sunbeam $(OUT)/sunbeam.bin
 endif
 ifeq ($(ARCH),esp32c3)
-	espflash save-image --chip esp32c3 --merge --flash-size 4mb $(OUT)/sunbeam $(OUT)/sunbeam-esp32c3-merged.bin
+	@if command -v espflash >/dev/null; then \
+	    espflash save-image --chip esp32c3 --merge --flash-size 4mb $(OUT)/sunbeam $(OUT)/sunbeam-esp32c3-merged.bin; \
+	else echo "espflash not installed: skipping the merged flash image"; fi
 endif
 
 size: kernel

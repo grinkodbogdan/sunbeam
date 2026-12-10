@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages (QEMU, lld, userspace for the initramfs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc \
+            lld binutils busybox-static musl-tools cpio python3-pip
+
+      - name: Rust 1.97 with rust-src (core is built from source)
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --component rust-src
+          rustup default 1.97.0
+
+      - name: Python model for the ESP32-C3 test
+        run: pip install --break-system-packages unicorn
+
+      - name: ARCH-1 / FW-2 gate, all six targets, Linux personality
+        run: make test-all
