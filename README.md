@@ -1,11 +1,9 @@
 # Sunbeam
 
-A framekernel built to the *Sunbeam OS Architecture Specification, Draft 0.1*.
-One trusted core, SBF (Sunbeam Framework), plus safe-Rust services boot
-on PCs, phones and microcontrollers. Requirement numbers (ARCH-1, FW-2,
-...) refer to the spec.
+A framekernel: one small trusted core, SBF (Sunbeam Framework), plus
+safe-Rust services. It boots on PCs, phones and microcontrollers.
 
-## Linux programs run on Sunbeam (phase 1)
+## Linux programs run on Sunbeam
 
 On x86-64 (PCs) and AArch64 (phones), the **Linux personality** runs
 unmodified static Linux binaries: Ubuntu's own `busybox` (glibc) for each
@@ -28,10 +26,10 @@ sunbeam:~# free
 Mem:           7672        3044        4628
 ```
 
-| Phase 1 exit criterion (spec section 11) | Result |
+| Goal | Result |
 |---|---|
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl programs |
-| Boot budget met on QEMU | **22 ms** (x86-64) and **22–32 ms** (AArch64) from kernel entry to the first user instruction, initramfs unpack included |
+| Fast boot on QEMU | **22 ms** (x86-64) and **22–32 ms** (AArch64) from kernel entry to the first user instruction, initramfs unpack included |
 
 `tools/linux_test.py --arch x86_64|aarch64` runs the same 18 checks on
 both, including no memory growth over 50 fork+exec cycles. With BusyBox
@@ -95,7 +93,7 @@ the table counts only the kernel's own use.
 
 The same source runs everywhere; only the arch backend differs:
 
-* **Boot.** Each backend builds one platform description (HW-1): from
+* **Boot.** Each backend builds one platform description: from
   Multiboot on PCs, a device tree on RISC-V and AArch64, or a static
   board file on MCUs. Nothing above SBF knows which one booted it.
 * **Memory.** The frame allocator covers only the RAM that exists, with
@@ -115,16 +113,16 @@ The same source runs everywhere; only the arch backend differs:
 ## Profiles
 
 * **Sunbeam** covers PCs, phones and RISC-V application processors. The
-  whole spec applies.
+  full design applies: MMU isolation, personalities and foreign drivers.
 * **Sunbeam-M** covers microcontrollers without an MMU. It uses the same
   SBF API and the same service crates, with smaller granules (1 KiB
   frames, 4 KiB stacks), and has no personalities or foreign drivers. See
-  [docs/sunbeam-m.md](docs/sunbeam-m.md), the spec addendum.
+  [docs/sunbeam-m.md](docs/sunbeam-m.md).
 
 ## Layout
 
 ```
-sbf/src/                 TRUSTED - the only code allowed `unsafe` (ARCH-1)
+sbf/src/                 TRUSTED - the only code allowed `unsafe`
   arch/mod.rs            the arch contract every backend implements
   arch/x86_64/           Multiboot -> long mode, GDT/IDT, PIC/PIT
   arch/aarch64/          EL1 higher half, EL0 user mode, GICv3, generic timer, PSCI
@@ -138,14 +136,14 @@ services/kernel/         SAFE RUST ONLY - #![forbid(unsafe_code)]
   sched.rs, shell.rs     round-robin policy, kernel shell
 boot/                    link crate (one function)
 linker/<arch>.ld         image layout per target
-tools/check_tcb.py       ARCH-1 / FW-2 / FW-4 build gate
+tools/check_tcb.py       build gate: no unsafe outside SBF, every unsafe justified, size budget
 tools/qemu_test.py       boot test, any target
-docs/sunbeam-m.md          Sunbeam-M spec addendum
+docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
 
-Trusted code: about 4,900 lines including 12 assembly files, with 180
-`unsafe` sites, each with a justification (FW-4 budget: 25,000).
+Trusted code: about 7,200 lines including 15 assembly files, with 275
+`unsafe` sites, each with a justification (budget: 25,000 lines).
 Services: about 500 lines with no `unsafe`.
 
 ## Build and test
@@ -165,19 +163,19 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 `esp32c3`. For `esp32c3`, `make` also produces a merged flash image, and
 `make ARCH=esp32c3 flash` flashes a connected board (needs `espflash`).
 
-## Spec status
+## Status
 
-| Item | Status |
+| Area | Status |
 |---|---|
-| Phase 0: SBF core, x86-64, safe services, boot to shell | done, except the SPARK proof of the frame allocator |
-| Phase 2: RISC-V and AArch64 backends, unified platform description | **done**: all ISAs boot to the same shell in tests |
-| ARCH-1/2/3, FW-1/3/4, HW-1, BOOT-1/3/5 | done; gated in the build |
-| FW-2 machine-checked proofs | **not yet**: every unsafe site has a reviewed justification |
-| HW-2 page tables specified in SPARK | not yet (fixed boot-time identity maps) |
-| HW-3 weak-memory litmus tests | not yet (AArch64 and RISC-V boot, but no litmus suite) |
-| BOOT-4 own EFI executable | not yet (Multiboot on PCs) |
-| Phase 1: Linux personality (user mode, syscalls, VFS) | **done on x86-64 and AArch64**: BusyBox in 8 MB, ~22 ms to first user instruction |
-| Phase 1 on RISC-V | next: needs its VmSpace (Sv39) and `user::run` backend |
+| Trusted core, safe services, boot to shell on x86-64 | done |
+| RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
+| Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
+| Linux programs (user mode, syscalls, file system) | done on x86-64 and AArch64: BusyBox in 8 MB, ~22 ms to the first user instruction |
+| Linux programs on RISC-V | next: needs Sv39 page tables and a `user::run` backend |
+| Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
+| Formally specified page tables | not yet |
+| Weak-memory litmus tests | not yet |
+| Own EFI boot executable | not yet (Multiboot on PCs) |
 
 ## Known limitations
 
@@ -197,7 +195,7 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
    an `abi/riscv64.rs` (it shares AArch64's asm-generic syscall table).
 2. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
    more of /proc and /dev.
-3. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
+3. Machine-checked proofs: the frame allocator and page tables first.
 4. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
    idle.
 5. SMP bring-up.
@@ -205,9 +203,8 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 ## License
 
 Sunbeam is licensed under the [Mozilla Public License 2.0](LICENSE).
-MPL-2.0 is file-level copyleft. It fits the spec's plan to run GPLv2
-Linux drivers as separate user-mode components (section 6), which needs
-its own legal review.
+MPL-2.0 is file-level copyleft. Running GPLv2 Linux drivers as separate
+user-mode components, as planned, will need its own legal review.
 
 The CI workflow (`.github/workflows/ci.yml`) runs `make test-all` on every
 push: the build gate, all six targets in QEMU or the C3 model, and the
