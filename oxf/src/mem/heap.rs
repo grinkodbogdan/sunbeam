@@ -143,6 +143,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
             match frame::alloc_segment(need, Purpose::Heap) {
                 Some(seg) => {
                     let (start, frames) = seg.leak();
+                    let start = super::phys_to_virt(start);
                     h.total += frames * FRAME_SIZE;
                     h.regions += 1;
                     // SAFETY: freshly allocated frames, now owned by the heap.

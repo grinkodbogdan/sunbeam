@@ -68,6 +68,8 @@ mod mode {
     pub(crate) const STATUS_IE: usize = 1 << 3; // MIE
 }
 pub(crate) use mode::{MAX_PHYS, NAME};
+/// Physical addresses are kernel pointers here (no direct-map offset).
+pub(crate) const PHYS_OFFSET: usize = 0;
 
 unsafe extern "C" {
     fn oxf_switch(save_sp: *mut usize, load_sp: usize);

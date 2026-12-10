@@ -25,7 +25,7 @@ def img(arch, name="oxide"):
 ARCHES = {
     "x86_64": dict(mem="8M", micro=False, kib_limit=512, big=2048, exit_ok={33}, exit_panic={35},
                    cmd=lambda m: ["qemu-system-x86_64", "-m", m, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                                  "-kernel", img("x86_64", "oxide.mb"), "-append", "qemu_exit"]),
+                                  "-kernel", img("x86_64", "oxide.bin"), "-append", "qemu_exit"]),
     "riscv64": dict(mem="8M", micro=False, kib_limit=512, big=2048, exit_ok={0}, exit_panic=None,
                     cmd=lambda m: ["qemu-system-riscv64", "-machine", "virt", "-m", m, "-bios", "default",
                                    "-kernel", img("riscv64"), "-append", "qemu_exit"]),

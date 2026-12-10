@@ -150,8 +150,8 @@ where
     // SAFETY: the segment is freshly allocated and exclusively ours, mapped
     // and TASK_STACK bytes long. The canary sits in the lowest word.
     let sp = unsafe {
-        (stack.start() as *mut u64).write(CANARY);
-        arch::init_task_stack(stack.end(), arg)
+        (stack.kaddr() as *mut u64).write(CANARY);
+        arch::init_task_stack(stack.kaddr() + stack.len(), arg)
     };
 
     let mut s = SCHED.lock();
@@ -190,7 +190,7 @@ fn decide(new_state: TaskState) -> Option<(*mut usize, usize)> {
             if let Some(stack) = &t.stack {
                 // SAFETY: the stack segment is owned by this TCB; reading its
                 // first word is in bounds.
-                let canary = unsafe { (stack.start() as *const u64).read_volatile() };
+                let canary = unsafe { (stack.kaddr() as *const u64).read_volatile() };
                 if canary != CANARY {
                     panic!("kernel stack overflow in task '{}'", t.name);
                 }

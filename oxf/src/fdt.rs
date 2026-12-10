@@ -65,6 +65,7 @@ impl<'a> Fdt<'a> {
             return None;
         }
         // SAFETY: caller guarantees the header is readable.
+        let addr = crate::mem::phys_to_virt(addr);
         let hdr = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
         if be32(hdr, 0)? != MAGIC {
             return None;

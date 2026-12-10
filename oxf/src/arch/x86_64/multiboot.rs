@@ -8,15 +8,15 @@ const MAGIC: u32 = 0x2BAD_B002;
 /// # Safety
 /// `addr` must be readable physical (identity-mapped) memory.
 unsafe fn rd32(addr: usize) -> u32 {
-    // SAFETY: forwarded to caller.
-    unsafe { (addr as *const u32).read_unaligned() }
+    // SAFETY: forwarded to caller; physical memory is read through the direct map.
+    unsafe { (crate::mem::phys_to_virt(addr) as *const u32).read_unaligned() }
 }
 
 /// # Safety
 /// See [`rd32`].
 unsafe fn rd64(addr: usize) -> u64 {
     // SAFETY: forwarded to caller.
-    unsafe { (addr as *const u64).read_unaligned() }
+    unsafe { (crate::mem::phys_to_virt(addr) as *const u64).read_unaligned() }
 }
 
 pub(crate) fn parse(magic: u32, info: usize) -> BootData {
@@ -57,7 +57,7 @@ pub(crate) fn parse(magic: u32, info: usize) -> BootData {
         if flags & (1 << 2) != 0 {
             let mut p = rd32(info + 16) as usize;
             while b.cmdline_len < b.cmdline.len() {
-                let c = *(p as *const u8);
+                let c = *(crate::mem::phys_to_virt(p) as *const u8);
                 if c == 0 {
                     break;
                 }

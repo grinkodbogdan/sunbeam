@@ -24,7 +24,8 @@ pub enum Purpose {
     Other = 2,
 }
 
-/// An owned run of physically contiguous, zeroed frames.
+/// An owned run of physically contiguous, zeroed frames. `start()` is a
+/// physical address.
 pub struct Segment {
     start: usize,
     frames: usize,
@@ -46,6 +47,11 @@ impl Segment {
     }
     pub fn end(&self) -> usize {
         self.start + self.len()
+    }
+
+    /// Kernel virtual address of the first byte (direct map).
+    pub(crate) fn kaddr(&self) -> usize {
+        super::phys_to_virt(self.start)
     }
 
     /// Gives up ownership without freeing (heap growth). OXF-internal.
@@ -95,7 +101,7 @@ impl Bitmap {
         // SAFETY: [map, map + nframes/8] was reserved for the bitmap in
         // init(), is mapped RAM, and is only reached through the FRAMES
         // lock, so this &mut is unique.
-        unsafe { &mut *((self.map + i / 8) as *mut u8) }
+        unsafe { &mut *(super::phys_to_virt(self.map + i / 8) as *mut u8) }
     }
 
     fn used(&mut self, i: usize) -> bool {
@@ -228,7 +234,7 @@ pub(crate) fn init() {
         // SAFETY: [map, map+map_len) is usable RAM inside the kernel's
         // mapping that overlaps neither the kernel nor any reserved range,
         // and nothing owns it yet.
-        unsafe { core::ptr::write_bytes(map as *mut u8, 0xFF, map_len as usize) };
+        unsafe { core::ptr::write_bytes(super::phys_to_virt(map) as *mut u8, 0xFF, map_len as usize) };
 
         let mut bm = Bitmap { map, base: lo, nframes, stats: FrameStats::default(), hint: 0 };
         for r in usable() {
@@ -264,7 +270,7 @@ pub fn alloc_segment(frames: usize, purpose: Purpose) -> Option<Segment> {
     // SAFETY: the frames were just marked used for us alone and are mapped
     // RAM (below MAX_PHYS). Zeroing on allocation keeps boot fast and leaks
     // no stale data.
-    unsafe { core::ptr::write_bytes(start as *mut u8, 0, frames * FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(super::phys_to_virt(start) as *mut u8, 0, frames * FRAME_SIZE) };
     Some(Segment { start, frames, purpose })
 }
 

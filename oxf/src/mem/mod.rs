@@ -13,11 +13,17 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-/// RAM range `[start, end)` occupied by the kernel (data, bss, stacks;
-/// on MMU-class targets also the code).
+/// Physical RAM range `[start, end)` occupied by the kernel (data, bss,
+/// stacks; on MMU-class targets also the code).
 pub fn kernel_image() -> (usize, usize) {
     // Linker-script symbols: only their addresses are taken (no read).
     (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+}
+
+/// Kernel pointer for a physical address (inside the direct map).
+#[inline]
+pub(crate) fn phys_to_virt(pa: usize) -> usize {
+    pa + crate::arch::PHYS_OFFSET
 }
 
 pub(crate) fn init() {

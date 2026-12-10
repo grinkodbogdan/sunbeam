@@ -22,6 +22,8 @@ core::arch::global_asm!(include_str!("switch.s"));
 pub(crate) const NAME: &str = "aarch64";
 /// boot.s maps the first 4 GiB.
 pub(crate) const MAX_PHYS: u64 = 1 << 32;
+/// Physical addresses are kernel pointers here (no direct-map offset).
+pub(crate) const PHYS_OFFSET: usize = 0;
 
 /// Virtual timer PPI.
 const TIMER_INTID: u32 = 27;

@@ -57,7 +57,7 @@ impl Regs {
             // capability owns exclusively, inside the kernel's device
             // mapping (checked against MAX_PHYS in new()). Claimable
             // devices do no DMA, so register writes cannot reach RAM.
-            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *const u8).read_volatile() },
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *const u8).read_volatile() },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: port range owned exclusively by this capability.
             RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::inb(base + off as u16) },
@@ -70,7 +70,7 @@ impl Regs {
         self.check(off, 1);
         match self.space {
             // SAFETY: as in read8.
-            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *mut u8).write_volatile(v) },
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *mut u8).write_volatile(v) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: port range owned exclusively by this capability.
             RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::outb(base + off as u16, v) },
@@ -83,7 +83,7 @@ impl Regs {
         self.check(off, 4);
         match self.space {
             // SAFETY: as in read8; offset is 4-byte aligned (checked).
-            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *const u32).read_volatile() },
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *const u32).read_volatile() },
             RegSpace::Port { .. } => panic!("32-bit port I/O not supported"),
         }
     }
@@ -92,7 +92,7 @@ impl Regs {
         self.check(off, 4);
         match self.space {
             // SAFETY: as in read8; offset is 4-byte aligned (checked).
-            RegSpace::Mmio { base, .. } => unsafe { ((base as usize + off) as *mut u32).write_volatile(v) },
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *mut u32).write_volatile(v) },
             RegSpace::Port { .. } => panic!("32-bit port I/O not supported"),
         }
     }

@@ -34,6 +34,7 @@ KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
           -C linker=ld.lld \
           -C link-arg=-T$(CURDIR)/linker/$(ARCH).ld -C link-arg=--gc-sections \
           -C link-arg=-zmax-page-size=4096 -C link-arg=-nostdlib -C link-arg=-static
+KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 .PHONY: all check kernel run test all-arches test-all size clean
@@ -44,11 +45,11 @@ check:
 	python3 tools/check_tcb.py
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS)" cargo build --release --target $(TARGET) $(BUILD_STD) -p oxide-boot $(FEATURES_$(ARCH)) --target-dir target/$(ARCH)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p oxide-boot $(FEATURES_$(ARCH)) --target-dir target/$(ARCH)
 	mkdir -p $(OUT)
 	cp $(KERNEL) $(OUT)/oxide
 ifeq ($(ARCH),x86_64)
-	objcopy -I elf64-x86-64 -O elf32-i386 $(OUT)/oxide $(OUT)/oxide.mb
+	objcopy -O binary $(OUT)/oxide $(OUT)/oxide.bin
 endif
 ifeq ($(ARCH),esp32c3)
 	espflash save-image --chip esp32c3 --merge --flash-size 4mb $(OUT)/oxide $(OUT)/oxide-esp32c3-merged.bin

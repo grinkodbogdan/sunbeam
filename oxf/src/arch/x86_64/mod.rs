@@ -19,8 +19,10 @@ core::arch::global_asm!(include_str!("trap.s"));
 core::arch::global_asm!(include_str!("switch.s"));
 
 pub(crate) const NAME: &str = "x86-64";
-/// boot.s identity-maps the first 1 GiB.
-pub(crate) const MAX_PHYS: u64 = 1 << 30;
+/// boot.s direct-maps the first 4 GiB of physical memory.
+pub(crate) const MAX_PHYS: u64 = 1 << 32;
+/// Kernel virtual address of physical address 0 (the direct map).
+pub(crate) const PHYS_OFFSET: usize = 0xFFFF_8000_0000_0000;
 
 unsafe extern "C" {
     fn oxf_switch(save_sp: *mut usize, load_sp: usize);
@@ -44,10 +46,28 @@ extern "C" fn oxf_entry(magic: u32, info: usize, entry_tsc: u64) -> ! {
     crate::entry::start(boot, entry_tsc)
 }
 
+unsafe extern "C" {
+    /// Boot PML4 (physical address; see boot.s). Becomes the kernel's root.
+    static oxf_boot_pml4: u8;
+}
+
+/// Physical address of the kernel page-table root.
+pub(crate) fn kernel_root() -> usize {
+    core::ptr::addr_of!(oxf_boot_pml4) as usize
+}
+
 pub(crate) fn init_cpu() {
     gdt::init();
     idt::init();
     pic::init();
+    // Drop the boot identity map: the lower half now belongs to user space.
+    let pml4 = crate::mem::phys_to_virt(kernel_root()) as *mut u64;
+    // SAFETY: we run from the higher half on the boot stack; nothing uses
+    // the identity mapping any more. Reloading CR3 flushes the TLB.
+    unsafe {
+        pml4.write_volatile(0);
+        core::arch::asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _);
+    }
 }
 
 pub(crate) mod intc {
