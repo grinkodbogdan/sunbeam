@@ -1,0 +1,9 @@
+[package]
+name = "oxide-kernel"
+description = "Oxide core services. Safe Rust only (ARCH-1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxf = { path = "../../oxf" }

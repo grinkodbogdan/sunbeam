@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["oxf", "services/kernel", "boot"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"

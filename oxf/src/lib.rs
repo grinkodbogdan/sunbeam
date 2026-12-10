@@ -1,0 +1,35 @@
+//! # OXF — the Oxide Framework (TRUSTED)
+//!
+//! OXF is the only kernel code allowed to use `unsafe` (ARCH-1). It turns
+//! hardware operations into safe Rust APIs whose misuse is a compile error
+//! or a checked panic rather than memory corruption (FW-1).
+//!
+//! Layout:
+//! * generic core: every `pub` module here. Architecture-neutral (FW-3).
+//! * `arch`: one backend per ISA, private to OXF.
+//!
+//! Every `unsafe` block carries a `SAFETY:` comment (FW-2), checked by
+//! `tools/check_tcb.py`. See TCB.md for the register.
+
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+pub(crate) mod arch;
+mod cell;
+mod entry;
+mod panic;
+mod rt;
+
+pub mod bootchart;
+pub mod console;
+pub mod debug;
+pub mod io;
+pub mod irq;
+pub mod mem;
+pub mod platform;
+pub mod power;
+pub mod sync;
+pub mod task;
+pub mod time;

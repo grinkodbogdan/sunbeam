@@ -1,0 +1,16 @@
+[package]
+name = "oxide-boot"
+description = "Link crate: joins OXF and the core services into one kernel image. Part of the TCB."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+oxf = { path = "../oxf" }
+oxide-kernel = { path = "../services/kernel" }

@@ -1,0 +1,51 @@
+//! Kernel console. Output goes to the early arch console until a driver
+//! service registers a [`ConsoleSink`].
+
+use crate::arch;
+use crate::sync::SpinLock;
+use core::fmt::{self, Write};
+
+pub trait ConsoleSink: Sync {
+    /// Writes raw bytes. `\n` handling is the sink's job.
+    fn write_bytes(&self, bytes: &[u8]);
+}
+
+static SINK: SpinLock<Option<&'static dyn ConsoleSink>> = SpinLock::new(None);
+static OUT: SpinLock<()> = SpinLock::new(());
+
+pub fn set_sink(sink: &'static dyn ConsoleSink) {
+    *SINK.lock() = Some(sink);
+}
+
+fn emit(bytes: &[u8]) {
+    let sink = *SINK.lock();
+    match sink {
+        Some(s) => s.write_bytes(bytes),
+        None => arch::serial::early_write(bytes),
+    }
+}
+
+struct Out;
+impl Write for Out {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        emit(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments) {
+    let _serialize = OUT.lock();
+    let _ = Out.write_fmt(args);
+}
+
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => { $crate::console::_print(format_args!($($arg)*)) };
+}
+
+#[macro_export]
+macro_rules! kprintln {
+    () => { $crate::kprint!("\n") };
+    ($($arg:tt)*) => { $crate::console::_print(format_args!("{}\n", format_args!($($arg)*))) };
+}
