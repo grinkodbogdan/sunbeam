@@ -8,7 +8,7 @@ use crate::arch;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::atomic::{AtomicBool, Ordering};
 
 /// Disables local interrupts until dropped, then restores the prior state.
 pub struct IrqGuard {

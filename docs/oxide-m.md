@@ -37,10 +37,11 @@ address-space isolation do not apply. Oxide-M keeps everything else.
 service crates as Oxide. Profile differences MUST be expressed only through
 `oxf::profile` constants and the arch backend.
 
-**M-2** Supported CPUs MUST have compare-and-swap atomics: ARMv7-M
-(Cortex-M3/M4/M7), ARMv8-M Mainline (Cortex-M33/M55), and RV32 with the A
-extension. ARMv6-M (Cortex-M0/M0+) is out of scope until OXF has a
-critical-section atomic fallback.
+**M-2** Supported CPUs MUST either have compare-and-swap atomics
+(ARMv7-M, ARMv8-M Mainline, RV32 with the A extension) or be single-core
+with atomic loads and stores, in which case OXF emulates read-modify-write
+by masking interrupts (`oxf/src/atomic.rs`). This covers the ESP32-C3
+(RV32IMC) and would cover ARMv6-M.
 
 **M-3** Boards without a device tree MUST describe themselves through a
 static board file in the arch backend, producing the same
@@ -74,6 +75,9 @@ instead of a fixed tick) SHOULD follow for battery-powered devices.
 |---|---|---|---|---|
 | Cortex-M4 (thumbv7em) | Arm MPS2 AN386 | **20 KiB** | 39 KB | ~4–10 ms |
 | RV32IMAC, M-mode | virt (`-bios none`) | **69 KiB** | 48 KB | ~6–8 ms |
+| **ESP32-C3** (RV32IMC) | XIAO ESP32C3, DevKitM-1 (C3 model; hardware run pending) | **20 KiB** | 41 KB | 34 ms in the model |
+
+Board details and flashing: [boards/esp32.md](boards/esp32.md).
 
 Both pass the same 14 automated checks as the full profile: preemption,
 sleep and wake, reaping, heap growth, clean out-of-memory, the debug
@@ -82,9 +86,9 @@ does not apply to MCUs.
 
 ## 5. Open questions
 
-1. First real boards: which phone or wearable MCUs matter first (e.g.
-   STM32 or nRF52 on Cortex-M4/M33, ESP32-C3 on RV32)? Each needs a board
-   file and, where it differs, a UART driver.
+1. First real boards: **decided.** ESP32-C3 (XIAO ESP32C3, DevKitM-1) is
+   supported. ESP32-S3 (XIAO ESP32S3, WROOM-1 N16R8) is next and needs an
+   Xtensa backend (boards/esp32.md).
 2. TrustZone-M on Cortex-M33: should Oxide-M run in the non-secure world,
    or own the secure side?
 3. How should the application processor and the MCU talk to each other

@@ -1,7 +1,10 @@
-//! Console service: picks the first UART in the platform description,
-//! claims it (registers + IRQ) and becomes the kernel console.
+//! Console service: claims every console-capable device in the platform
+//! description (UARTs and USB serial ports), mirrors output to all of
+//! them and merges their input. So a board with only native USB (XIAO
+//! ESP32C3/S3) and a dev board with a USB-UART bridge both just work.
 
 use super::uart::Uart;
+use alloc::vec::Vec;
 use oxf::console::{self, ConsoleSink};
 use oxf::io::ClaimError;
 use oxf::irq::IrqLine;
@@ -10,6 +13,13 @@ use oxf::sync::SpinLock;
 use oxf::task::WaitQueue;
 
 const RX_CAP: usize = 256;
+const CONSOLE_KINDS: [DeviceKind; 5] = [
+    DeviceKind::Uart16550,
+    DeviceKind::Pl011,
+    DeviceKind::CmsdkUart,
+    DeviceKind::EspUart,
+    DeviceKind::EspUsbSerialJtag,
+];
 
 struct RxRing {
     buf: [u8; RX_CAP],
@@ -39,21 +49,22 @@ impl RxRing {
     }
 }
 
-static UART: SpinLock<Option<Uart>> = SpinLock::new(None);
-static IRQ: SpinLock<Option<IrqLine>> = SpinLock::new(None);
+static PORTS: SpinLock<Vec<Uart>> = SpinLock::new(Vec::new());
+static IRQS: SpinLock<Vec<IrqLine>> = SpinLock::new(Vec::new());
 static RX: SpinLock<RxRing> = SpinLock::new(RxRing { buf: [0; RX_CAP], head: 0, len: 0, dropped: 0 });
 static RX_WAIT: WaitQueue = WaitQueue::new();
 
 struct Sink;
 impl ConsoleSink for Sink {
     fn write_bytes(&self, bytes: &[u8]) {
-        if let Some(u) = UART.lock().as_ref() {
+        for u in PORTS.lock().iter() {
             for &b in bytes {
                 if b == b'\n' {
                     u.put(b'\r');
                 }
                 u.put(b);
             }
+            u.flush();
         }
     }
 }
@@ -61,32 +72,44 @@ static SINK: Sink = Sink;
 
 #[derive(Debug)]
 pub enum InitError {
-    NoUart,
+    NoConsole,
     Claim(ClaimError),
 }
 
-pub fn init() -> Result<&'static str, InitError> {
-    let uarts = [DeviceKind::Uart16550, DeviceKind::Pl011, DeviceKind::CmsdkUart];
-    let info = platform::devices()
-        .into_iter()
-        .find(|d| uarts.contains(&d.kind) && !d.claimed)
-        .ok_or(InitError::NoUart)?;
-    let dev = platform::claim(info.index).map_err(InitError::Claim)?;
-    let uart = Uart::new(dev.kind, dev.regs, dev.reg_shift);
-    uart.init();
-    let name = uart.name();
-    *UART.lock() = Some(uart);
-    if let Some(irq) = dev.irq {
-        irq.set_handler(on_irq);
-        *IRQ.lock() = Some(irq);
+/// Returns the driver names in use, e.g. "esp-uart + esp-usb-serial-jtag".
+pub fn init() -> Result<alloc::string::String, InitError> {
+    let mut names = alloc::string::String::new();
+    let mut last_err = None;
+    for info in platform::devices().into_iter().filter(|d| CONSOLE_KINDS.contains(&d.kind) && !d.claimed) {
+        let dev = match platform::claim(info.index) {
+            Ok(d) => d,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let uart = Uart::new(dev.kind, dev.regs, dev.reg_shift);
+        uart.init();
+        if !names.is_empty() {
+            names.push_str(" + ");
+        }
+        names.push_str(uart.name());
+        PORTS.lock().push(uart);
+        if let Some(irq) = dev.irq {
+            irq.set_handler(on_irq);
+            IRQS.lock().push(irq);
+        }
+    }
+    if names.is_empty() {
+        return Err(last_err.map(InitError::Claim).unwrap_or(InitError::NoConsole));
     }
     console::set_sink(&SINK);
-    Ok(name)
+    Ok(names)
 }
 
-/// Interrupt context: drain the FIFO, wake readers. Never blocks.
+/// Interrupt context: drain every port, wake readers. Never blocks.
 fn on_irq() {
-    if let Some(u) = UART.lock().as_ref() {
+    for u in PORTS.lock().iter() {
         // Acknowledge first, then drain: a byte arriving after the drain
         // raises a fresh interrupt instead of being acknowledged unseen.
         u.ack();
@@ -98,7 +121,7 @@ fn on_irq() {
     RX_WAIT.wake_all();
 }
 
-/// Blocks the calling task until a byte arrives.
+/// Blocks the calling task until a byte arrives on any console port.
 pub fn read_byte() -> u8 {
     let mut got = None;
     RX_WAIT.wait_until(|| {

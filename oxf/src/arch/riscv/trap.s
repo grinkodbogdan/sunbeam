@@ -2,6 +2,19 @@
 # task stack, so the frame goes there and oxf_rv_trap may switch tasks
 # (preemption). Frame: x0..x31, epc, status (see Frame in mod.rs).
 .section .text
+# Vector table: exceptions enter at entry 0, interrupt n at entry n. All
+# go to one handler that reads the cause. Uncompressed so each slot is 4 bytes.
+.balign 256
+.global oxf_rv_vectors
+oxf_rv_vectors:
+.option push
+.option norvc
+.option norelax
+.rept 32
+    j oxf_rv_trap_entry
+.endr
+.option pop
+
 .balign 4
 .global oxf_rv_trap_entry
 oxf_rv_trap_entry:

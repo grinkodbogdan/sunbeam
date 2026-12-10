@@ -51,6 +51,12 @@ pub enum DeviceKind {
     Pl011,
     /// ARM CMSDK APB UART (Cortex-M boards).
     CmsdkUart,
+    /// Espressif UART (ESP32-C3/S3 UART0, behind the USB-UART bridge on
+    /// dev boards).
+    EspUart,
+    /// Espressif USB Serial/JTAG controller (the native USB port; the only
+    /// console on XIAO ESP32C3/S3).
+    EspUsbSerialJtag,
 }
 
 impl DeviceKind {
@@ -59,6 +65,8 @@ impl DeviceKind {
             DeviceKind::Uart16550 => "ns16550",
             DeviceKind::Pl011 => "pl011",
             DeviceKind::CmsdkUart => "cmsdk-uart",
+            DeviceKind::EspUart => "esp-uart",
+            DeviceKind::EspUsbSerialJtag => "esp-usb-serial-jtag",
         }
     }
 }

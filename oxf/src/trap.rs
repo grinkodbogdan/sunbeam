@@ -6,7 +6,7 @@
 //! interrupts disabled, so it may switch tasks (preemptive scheduling).
 
 use crate::{irq, task, time};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static DEPTH: AtomicU32 = AtomicU32::new(0);
 static NEED_RESCHED: AtomicBool = AtomicBool::new(false);

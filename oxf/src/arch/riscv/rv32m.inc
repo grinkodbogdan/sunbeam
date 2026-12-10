@@ -26,3 +26,7 @@
 .macro XRET
     mret
 .endm
+.macro ENTRY_PROLOGUE
+    rdtime t2
+    bnez a0, .Lpark
+.endm

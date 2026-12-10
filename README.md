@@ -11,6 +11,9 @@ architectures, from PCs to phones to microcontrollers:
 | RISC-V RV64 | Oxide | virt + OpenSBI, 8 MB | 148 KiB | 44 KB | ~6 ms | 15/15 |
 | Cortex-M4 (MCU) | Oxide-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
 | RISC-V RV32 (MCU) | Oxide-M | virt, M-mode, 4 MB | 69 KiB | 48 KB | ~6–8 ms | 14/14 |
+| **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Oxide-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
+
+ESP32 boards, flashing and ESP32-S3 status: [docs/boards/esp32.md](docs/boards/esp32.md).
 
 All times were measured under QEMU TCG emulation, against a 500 ms
 budget. On RV64, OpenSBI additionally reserves 384 KiB of RAM for itself;
@@ -85,7 +88,9 @@ make ARCH=riscv64 run       # interactive shell
 make test-all               # all five targets
 ```
 
-ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`.
+ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
+`esp32c3`. For `esp32c3`, `make` also produces a merged flash image, and
+`make ARCH=esp32c3 flash` flashes a connected board (needs `espflash`).
 
 ## Spec status
 

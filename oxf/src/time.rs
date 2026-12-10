@@ -3,7 +3,7 @@
 
 use crate::sync::SpinLock;
 use crate::{arch, bootchart, task};
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
 pub const TICK_HZ: u64 = 100;
 

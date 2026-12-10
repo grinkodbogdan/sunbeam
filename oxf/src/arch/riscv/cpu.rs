@@ -1,6 +1,6 @@
 //! RISC-V CPU primitives (TRUSTED).
 
-use super::{mode, xcsr};
+use super::{chip, mode, xcsr};
 use core::arch::asm;
 
 #[inline]
@@ -28,6 +28,7 @@ pub(crate) unsafe fn enable_irqs() {
 }
 
 /// Enables individual interrupt sources in the xIE register.
+#[allow(dead_code)] // ESP32-C3 routes interrupts through its matrix instead
 pub(crate) fn set_ie(bits: usize) {
     // SAFETY: only unmasks sources whose handlers exist (timer, PLIC).
     unsafe { asm!(concat!("csrs ", xcsr!("ie"), ", {0}"), in(reg) bits, options(nostack)) };
@@ -58,28 +59,10 @@ pub(crate) fn halt_forever() -> ! {
     }
 }
 
-/// The platform timer (`time` CSR), `timebase-frequency` Hz.
+/// The chip's free-running timer, in `time::cycle_hz()` units.
 #[inline]
 pub(crate) fn cycles() -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let t: u64;
-        // SAFETY: reading the time CSR has no side effects.
-        unsafe { asm!("rdtime {0}", out(reg) t, options(nomem, nostack)) };
-        t
-    }
-    #[cfg(target_arch = "riscv32")]
-    loop {
-        let (hi, lo, hi2): (u32, u32, u32);
-        // SAFETY: reading the time CSRs has no side effects.
-        unsafe {
-            asm!("rdtimeh {0}", "rdtime {1}", "rdtimeh {2}", out(reg) hi, out(reg) lo, out(reg) hi2,
-                 options(nomem, nostack))
-        };
-        if hi == hi2 {
-            return ((hi as u64) << 32) | lo as u64;
-        }
-    }
+    chip::timer::cycles()
 }
 
 #[inline]
@@ -89,5 +72,5 @@ pub(crate) fn breakpoint() {
 }
 
 pub(crate) fn name() -> &'static str {
-    mode::CPU
+    chip::CPU
 }

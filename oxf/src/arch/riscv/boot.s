@@ -4,10 +4,10 @@
 _start:
     .option push
     .option norelax
-    rdtime t2                       # boot chart t = 0
-    la t0, oxf_rv_trap_entry
+    la t0, oxf_rv_vectors           # vectored mode: works on every chip
+    ori t0, t0, 1
     CSRW_TVEC t0
-    bnez a0, .Lpark                 # phase 2: hart 0 only
+    ENTRY_PROLOGUE                  # t2 = entry timer value; park other harts
     la sp, oxf_boot_stack_top
     la t0, __bss_start
     la t1, __bss_end

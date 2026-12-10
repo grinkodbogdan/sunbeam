@@ -1,7 +1,7 @@
 //! RISC-V Platform-Level Interrupt Controller (TRUSTED). Base address
 //! comes from the device tree.
 
-use super::mode::PLIC_CONTEXT;
+use super::PLIC_CONTEXT;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
