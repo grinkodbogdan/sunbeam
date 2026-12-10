@@ -1,9 +1,9 @@
-//! Round-robin scheduling policy. OXF does the switching; this decides
+//! Round-robin scheduling policy. SBF does the switching; this decides
 //! who runs next.
 
 use alloc::collections::VecDeque;
-use oxf::sync::SpinLock;
-use oxf::task::{SchedPolicy, TaskId};
+use sbf::sync::SpinLock;
+use sbf::task::{SchedPolicy, TaskId};
 
 pub struct RoundRobin {
     queue: SpinLock<VecDeque<TaskId>>,

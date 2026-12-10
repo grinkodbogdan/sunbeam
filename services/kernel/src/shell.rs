@@ -4,11 +4,11 @@
 use crate::drivers::console;
 use alloc::string::String;
 use alloc::vec::Vec;
-use oxf::mem::{frame, heap};
-use oxf::{bootchart, debug, kprint, kprintln, platform, power, task, time};
+use sbf::mem::{frame, heap};
+use sbf::{bootchart, debug, kprint, kprintln, platform, power, task, time};
 
 const BOOT_BUDGET_US: u64 = 500_000;
-const PROMPT: &str = "oxide> ";
+const PROMPT: &str = "sunbeam> ";
 
 pub fn run() {
     kprintln!();
@@ -102,9 +102,9 @@ fn mem() {
     });
     let f = frame::stats();
     let h = heap::stats();
-    let (ks, ke) = oxf::mem::kernel_image();
+    let (ks, ke) = sbf::mem::kernel_image();
     let used = f.managed - f.free - f.firmware;
-    kprintln!("RAM managed by OXF: {} KiB", kib(f.managed));
+    kprintln!("RAM managed by SBF: {} KiB", kib(f.managed));
     kprintln!("  kernel image  {:>6} KiB  ({:#x}-{:#x}, incl. boot stacks)", kib(f.kernel_image), ks, ke);
     kprintln!("  frame bitmap  {:>6} KiB", kib(f.metadata));
     kprintln!("  firmware      {:>6} KiB  (reserved by boot firmware)", kib(f.firmware));
@@ -210,7 +210,7 @@ fn alloc_test(kib_req: usize) {
 }
 
 fn about() {
-    kprintln!("{} - framekernel, OXF + safe-Rust services", platform::profile_name());
+    kprintln!("{} - framekernel, SBF + safe-Rust services", platform::profile_name());
     kprintln!("  arch {}, board {}, cpu {}, loader {}", platform::arch_name(), platform::board(), platform::cpu_name(), platform::loader());
     for d in platform::devices() {
         kprintln!("  device {}: {} irq {:?}{}", d.index, d.kind.as_str(), d.irq, if d.claimed { " (claimed)" } else { "" });

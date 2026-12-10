@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boots an Oxide kernel in QEMU and drives its shell.
+"""Boots an Sunbeam kernel in QEMU and drives its shell.
 
     qemu_test.py --arch x86_64|riscv64|aarch64|cortex-m|riscv32 [--interactive]
 
@@ -16,16 +16,16 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPT = "oxide> "
+PROMPT = "sunbeam> "
 
-def img(arch, name="oxide"):
+def img(arch, name="sunbeam"):
     return os.path.join(ROOT, "build", arch, name)
 
-# micro: Oxide-M profile. kib_limit: max RAM in use after boot.
+# micro: Sunbeam-M profile. kib_limit: max RAM in use after boot.
 ARCHES = {
     "x86_64": dict(mem="8M", micro=False, kib_limit=512, big=2048, exit_ok={33}, exit_panic={35},
                    cmd=lambda m: ["qemu-system-x86_64", "-m", m, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                                  "-kernel", img("x86_64", "oxide.bin"), "-append", "qemu_exit"]),
+                                  "-kernel", img("x86_64", "sunbeam.bin"), "-append", "qemu_exit"]),
     "riscv64": dict(mem="8M", micro=False, kib_limit=512, big=2048, exit_ok={0}, exit_panic=None,
                     cmd=lambda m: ["qemu-system-riscv64", "-machine", "virt", "-m", m, "-bios", "default",
                                    "-kernel", img("riscv64"), "-append", "qemu_exit"]),
@@ -122,10 +122,10 @@ def main():
     check(True, "boots to the shell prompt")
 
     out = vm.cmd("mem")
-    managed = int(re.search(r"RAM managed by OXF: (\d+) KiB", out).group(1))
+    managed = int(re.search(r"RAM managed by SBF: (\d+) KiB", out).group(1))
     in_use = int(re.search(r"Kernel uses (\d+) KiB", out).group(1))
     if not cfg["micro"]:
-        check(managed <= 8192, f"fits the 8 MB target: OXF manages {managed} KiB", out)
+        check(managed <= 8192, f"fits the 8 MB target: SBF manages {managed} KiB", out)
     check(in_use <= cfg["kib_limit"], f"kernel RAM after boot: {in_use} KiB (limit {cfg['kib_limit']})", out)
 
     out = vm.cmd("boot")

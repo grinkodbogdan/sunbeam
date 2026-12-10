@@ -2,8 +2,8 @@
 //! of the device it was given.
 
 use core::cell::Cell;
-use oxf::io::Regs;
-use oxf::platform::DeviceKind;
+use sbf::io::Regs;
+use sbf::platform::DeviceKind;
 
 pub enum Uart {
     /// NS16550: PCs (port I/O), RISC-V boards (MMIO).

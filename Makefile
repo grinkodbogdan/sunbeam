@@ -1,11 +1,11 @@
-# Oxide build: one kernel image per architecture.
+# Sunbeam build: one kernel image per architecture.
 #
-#   make ARCH=x86_64     PCs (Multiboot)            -> build/x86_64/oxide
-#   make ARCH=riscv64    RISC-V RV64 (OpenSBI)      -> build/riscv64/oxide
-#   make ARCH=aarch64    phones/ARM boards (EL1)    -> build/aarch64/oxide
-#   make ARCH=cortex-m   Oxide-M, Cortex-M4 MCU     -> build/cortex-m/oxide
-#   make ARCH=riscv32    Oxide-M, RISC-V RV32 MCU   -> build/riscv32/oxide
-#   make ARCH=esp32c3    Oxide-M, ESP32-C3 boards   -> build/esp32c3/oxide + flash image
+#   make ARCH=x86_64     PCs (Multiboot)            -> build/x86_64/sunbeam
+#   make ARCH=riscv64    RISC-V RV64 (OpenSBI)      -> build/riscv64/sunbeam
+#   make ARCH=aarch64    phones/ARM boards (EL1)    -> build/aarch64/sunbeam
+#   make ARCH=cortex-m   Sunbeam-M, Cortex-M4 MCU     -> build/cortex-m/sunbeam
+#   make ARCH=riscv32    Sunbeam-M, RISC-V RV32 MCU   -> build/riscv32/sunbeam
+#   make ARCH=esp32c3    Sunbeam-M, ESP32-C3 boards   -> build/esp32c3/sunbeam + flash image
 #                        (XIAO ESP32C3, DevKitM-1, ...; flash with espflash)
 #   make all-arches / make test-all
 #
@@ -20,7 +20,7 @@ TARGET_aarch64  := aarch64-unknown-none-softfloat
 TARGET_cortex-m := thumbv7em-none-eabi
 TARGET_riscv32  := riscv32imac-unknown-none-elf
 TARGET_esp32c3  := riscv32imc-unknown-none-elf
-FEATURES_esp32c3 := --features oxf/esp32c3
+FEATURES_esp32c3 := --features sbf/esp32c3
 TARGET := $(TARGET_$(ARCH))
 ifeq ($(TARGET),)
 $(error unknown ARCH '$(ARCH)')
@@ -28,7 +28,7 @@ endif
 
 ARCHES  := x86_64 riscv64 aarch64 cortex-m riscv32 esp32c3
 OUT     := build/$(ARCH)
-KERNEL  := target/$(ARCH)/$(TARGET)/release/oxide
+KERNEL  := target/$(ARCH)/$(TARGET)/release/sunbeam
 
 KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
           -C linker=ld.lld \
@@ -45,18 +45,18 @@ check:
 	python3 tools/check_tcb.py
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p oxide-boot $(FEATURES_$(ARCH)) --target-dir target/$(ARCH)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) --target-dir target/$(ARCH)
 	mkdir -p $(OUT)
-	cp $(KERNEL) $(OUT)/oxide
+	cp $(KERNEL) $(OUT)/sunbeam
 ifeq ($(ARCH),x86_64)
-	objcopy -O binary $(OUT)/oxide $(OUT)/oxide.bin
+	objcopy -O binary $(OUT)/sunbeam $(OUT)/sunbeam.bin
 endif
 ifeq ($(ARCH),esp32c3)
-	espflash save-image --chip esp32c3 --merge --flash-size 4mb $(OUT)/oxide $(OUT)/oxide-esp32c3-merged.bin
+	espflash save-image --chip esp32c3 --merge --flash-size 4mb $(OUT)/sunbeam $(OUT)/sunbeam-esp32c3-merged.bin
 endif
 
 size: kernel
-	size -A $(OUT)/oxide | grep -E '^\.(boot|vectors|text|rodata|data|bss|stack)|Total'
+	size -A $(OUT)/sunbeam | grep -E '^\.(boot|vectors|text|rodata|data|bss|stack)|Total'
 
 run: all
 	python3 tools/qemu_test.py --arch $(ARCH) --interactive
@@ -69,7 +69,7 @@ else
 endif
 
 flash: all
-	espflash flash --chip $(ARCH) --monitor $(OUT)/oxide
+	espflash flash --chip $(ARCH) --monitor $(OUT)/sunbeam
 
 all-arches: check
 	for a in $(ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel || exit 1; done

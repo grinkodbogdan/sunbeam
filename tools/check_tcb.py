@@ -17,7 +17,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TRUSTED = {"oxf", "oxide-boot"}
+TRUSTED = {"sbf", "sunbeam-boot"}
 LOOKBACK = 6
 
 def crates():

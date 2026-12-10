@@ -5,12 +5,12 @@
 
 use super::uart::Uart;
 use alloc::vec::Vec;
-use oxf::console::{self, ConsoleSink};
-use oxf::io::ClaimError;
-use oxf::irq::IrqLine;
-use oxf::platform::{self, DeviceKind};
-use oxf::sync::SpinLock;
-use oxf::task::WaitQueue;
+use sbf::console::{self, ConsoleSink};
+use sbf::io::ClaimError;
+use sbf::irq::IrqLine;
+use sbf::platform::{self, DeviceKind};
+use sbf::sync::SpinLock;
+use sbf::task::WaitQueue;
 
 const RX_CAP: usize = 256;
 const CONSOLE_KINDS: [DeviceKind; 5] = [

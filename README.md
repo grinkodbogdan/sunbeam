@@ -1,17 +1,20 @@
-# Oxide
+# Sunbeam
 
-A framekernel from the *Oxide OS Architecture Specification, Draft 0.1*.
-One trusted core (OXF) plus safe-Rust services boot on five
+A framekernel built from the *Oxide OS Architecture Specification, Draft 0.1*.
+The project was renamed from Oxide to **Sunbeam** on 10 December 2026, and its
+trusted framework from OXF to **SBF** (Sunbeam Framework). Requirement
+numbers (ARCH-1, FW-2, ...) are unchanged.
+One trusted core (SBF) plus safe-Rust services boot on five
 architectures, from PCs to phones to microcontrollers:
 
 | Target | Profile | Board (QEMU) | Kernel RAM at shell | Code | Boot to shell | Checks |
 |---|---|---|---|---|---|---|
-| x86-64 (PCs) | Oxide | PC, Multiboot, 8 MB | 204 KiB | 41 KB | ~7 ms | 15/15 |
-| AArch64 (phones) | Oxide | virt, GICv3, Cortex-A53, 8 MB | 164 KiB | 53 KB | ~10 ms | 15/15 |
-| RISC-V RV64 | Oxide | virt + OpenSBI, 8 MB | 148 KiB | 44 KB | ~6 ms | 15/15 |
-| Cortex-M4 (MCU) | Oxide-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
-| RISC-V RV32 (MCU) | Oxide-M | virt, M-mode, 4 MB | 69 KiB | 48 KB | ~6–8 ms | 14/14 |
-| **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Oxide-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
+| x86-64 (PCs) | Sunbeam | PC, Multiboot, 8 MB | 204 KiB | 41 KB | ~7 ms | 15/15 |
+| AArch64 (phones) | Sunbeam | virt, GICv3, Cortex-A53, 8 MB | 164 KiB | 53 KB | ~10 ms | 15/15 |
+| RISC-V RV64 | Sunbeam | virt + OpenSBI, 8 MB | 148 KiB | 44 KB | ~6 ms | 15/15 |
+| Cortex-M4 (MCU) | Sunbeam-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
+| RISC-V RV32 (MCU) | Sunbeam-M | virt, M-mode, 4 MB | 69 KiB | 48 KB | ~6–8 ms | 14/14 |
+| **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Sunbeam-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
 
 ESP32 boards, flashing and ESP32-S3 status: [docs/boards/esp32.md](docs/boards/esp32.md).
 
@@ -25,7 +28,7 @@ The same source runs everywhere; only the arch backend differs:
 
 * **Boot.** Each backend builds one platform description (HW-1): from
   Multiboot on PCs, a device tree on RISC-V and AArch64, or a static
-  board file on MCUs. Nothing above OXF knows which one booted it.
+  board file on MCUs. Nothing above SBF knows which one booted it.
 * **Memory.** The frame allocator covers only the RAM that exists, with
   one bit per frame. The heap grows on demand, and memory the firmware
   reserved is kept out. The device tree is reclaimed after parsing.
@@ -42,17 +45,17 @@ The same source runs everywhere; only the arch backend differs:
 
 ## Profiles
 
-* **Oxide** covers PCs, phones and RISC-V application processors. The
+* **Sunbeam** covers PCs, phones and RISC-V application processors. The
   whole spec applies.
-* **Oxide-M** covers microcontrollers without an MMU. It uses the same
-  OXF API and the same service crates, with smaller granules (1 KiB
+* **Sunbeam-M** covers microcontrollers without an MMU. It uses the same
+  SBF API and the same service crates, with smaller granules (1 KiB
   frames, 4 KiB stacks), and has no personalities or foreign drivers. See
-  [docs/oxide-m.md](docs/oxide-m.md), the spec addendum.
+  [docs/sunbeam-m.md](docs/sunbeam-m.md), the spec addendum.
 
 ## Layout
 
 ```
-oxf/src/                 TRUSTED - the only code allowed `unsafe` (ARCH-1)
+sbf/src/                 TRUSTED - the only code allowed `unsafe` (ARCH-1)
   arch/mod.rs            the arch contract every backend implements
   arch/x86_64/           Multiboot -> long mode, GDT/IDT, PIC/PIT
   arch/aarch64/          EL1, MMU identity map, GICv3, generic timer, PSCI
@@ -68,7 +71,7 @@ boot/                    link crate (one function)
 linker/<arch>.ld         image layout per target
 tools/check_tcb.py       ARCH-1 / FW-2 / FW-4 build gate
 tools/qemu_test.py       boot test, any target
-docs/oxide-m.md          Oxide-M spec addendum
+docs/sunbeam-m.md          Sunbeam-M spec addendum
 TCB.md                   trusted computing base register
 ```
 
@@ -82,7 +85,7 @@ Requires Rust 1.97 with the matching `rust-src` (core and alloc are built
 from source), `ld.lld`, `objcopy`, and `qemu-system-{x86_64,aarch64,riscv64,riscv32,arm}`.
 
 ```
-make ARCH=aarch64           # gate + build build/aarch64/oxide
+make ARCH=aarch64           # gate + build build/aarch64/sunbeam
 make ARCH=cortex-m test     # boot in QEMU and run the checks
 make ARCH=riscv64 run       # interactive shell
 make test-all               # all five targets
@@ -96,7 +99,7 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 
 | Item | Status |
 |---|---|
-| Phase 0: OXF core, x86-64, safe services, boot to shell | done, except the SPARK proof of the frame allocator |
+| Phase 0: SBF core, x86-64, safe services, boot to shell | done, except the SPARK proof of the frame allocator |
 | Phase 2: RISC-V and AArch64 backends, unified platform description | **done**: all ISAs boot to the same shell in tests |
 | ARCH-1/2/3, FW-1/3/4, HW-1, BOOT-1/3/5 | done; gated in the build |
 | FW-2 machine-checked proofs | **not yet**: every unsafe site has a reviewed justification |
@@ -123,6 +126,6 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
    page tables, user mode, `UserPtr`, the first syscalls, and an
    initramfs.
 2. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
-3. Oxide-M: MPU/PMP stack guards (M-6), tickless idle (M-10), and a first
+3. Sunbeam-M: MPU/PMP stack guards (M-6), tickless idle (M-10), and a first
    real board.
 4. SMP bring-up (PSCI CPU_ON, SBI HSM, x86 INIT-SIPI).

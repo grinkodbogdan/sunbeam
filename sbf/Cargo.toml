@@ -1,0 +1,12 @@
+[package]
+name = "sbf"
+description = "Sunbeam Framework: the trusted core. The only crate (with sunbeam-boot) allowed to use unsafe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Chip selection for boards without a device tree.
+esp32c3 = []
+
+[dependencies]

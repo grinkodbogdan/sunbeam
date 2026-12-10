@@ -1,4 +1,4 @@
-/* Oxide kernel image layout (riscv64, QEMU virt). Runs on physical addresses. */
+/* Sunbeam kernel image layout (riscv64, QEMU virt). Runs on physical addresses. */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 

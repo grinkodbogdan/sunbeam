@@ -3,20 +3,20 @@
 version = 4
 
 [[package]]
-name = "oxf"
+name = "sbf"
 version = "0.1.0"
 
 [[package]]
-name = "oxide-boot"
+name = "sunbeam-boot"
 version = "0.1.0"
 dependencies = [
- "oxf",
- "oxide-kernel",
+ "sbf",
+ "sunbeam-kernel",
 ]
 
 [[package]]
-name = "oxide-kernel"
+name = "sunbeam-kernel"
 version = "0.1.0"
 dependencies = [
- "oxf",
+ "sbf",
 ]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the Oxide-M ESP32-C3 kernel in the esp32c3_sim model and checks
+"""Runs the Sunbeam-M ESP32-C3 kernel in the esp32c3_sim model and checks
 the same behaviour as qemu_test.py. Real-board testing is still needed:
 the model has no ROM, bootloader, flash cache or clock tree."""
 import os
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from esp32c3_sim import Sim  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sim = Sim(os.path.join(ROOT, "build", "esp32c3", "oxide"))
+sim = Sim(os.path.join(ROOT, "build", "esp32c3", "sunbeam"))
 pos = 0
 passed = 0
 
@@ -27,14 +27,14 @@ def check(cond, what, detail=""):
 def cmd(c, timeout=60):
     global pos
     sim.send(c + "\r")
-    end = sim.run_until("oxide> ", timeout, pos + len(c))
-    out = sim.out[pos + len(c):end - len("oxide> ")]
+    end = sim.run_until("sunbeam> ", timeout, pos + len(c))
+    out = sim.out[pos + len(c):end - len("sunbeam> ")]
     pos = end
     return out.strip("\n")
 
 
 print("[esp32c3] Unicorn model: UART0, USB Serial/JTAG, SYSTIMER, interrupt matrix")
-pos = sim.run_until("oxide> ", 60)
+pos = sim.run_until("sunbeam> ", 60)
 check("console: esp-uart + esp-usb-serial-jtag" in sim.out, "boots to the shell; both console ports claimed", sim.out)
 out = cmd("mem")
 used = int(re.search(r"Kernel uses (\d+) KiB", out).group(1))

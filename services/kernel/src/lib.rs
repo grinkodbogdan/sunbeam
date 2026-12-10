@@ -1,7 +1,7 @@
-//! Oxide core services (UNTRUSTED, compiler-confined).
+//! Sunbeam core services (UNTRUSTED, compiler-confined).
 //!
 //! Safe Rust only: this crate cannot contain `unsafe` (ARCH-1), and it
-//! reaches hardware only through OXF capabilities (ARCH-2).
+//! reaches hardware only through SBF capabilities (ARCH-2).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -12,9 +12,9 @@ pub mod drivers;
 mod sched;
 mod shell;
 
-use oxf::{bootchart, kprintln, task};
+use sbf::{bootchart, kprintln, task};
 
-/// Entry point, called by OXF once the framework is up.
+/// Entry point, called by SBF once the framework is up.
 pub fn main() -> ! {
     task::set_policy(&sched::ROUND_ROBIN).expect("scheduler policy");
     bootchart::mark("core services");

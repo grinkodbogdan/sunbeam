@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal ESP32-C3 model for testing Oxide-M without hardware.
+"""Minimal ESP32-C3 model for testing Sunbeam-M without hardware.
 
 Runs the real kernel ELF on the Unicorn RISC-V CPU emulator with
-behavioural models of the peripherals Oxide touches: UART0, USB
+behavioural models of the peripherals Sunbeam touches: UART0, USB
 Serial/JTAG, SYSTIMER (16 MHz), the interrupt matrix and the watchdogs.
 Interrupts are delivered as the C3 does: matrix source -> CPU line,
 level, priority >= threshold, mstatus.MIE, vectored mtvec.
@@ -12,8 +12,8 @@ It is NOT a substitute for real hardware: it does not model the ROM, the
 kernel's boot, trap, scheduling and driver logic work against the
 documented register interface.
 
-    esp32c3_sim.py build/esp32c3/oxide            # interactive-ish: prints output
-    import esp32c3_sim; sim = esp32c3_sim.Sim(path); sim.run_until("oxide> ")
+    esp32c3_sim.py build/esp32c3/sunbeam            # interactive-ish: prints output
+    import esp32c3_sim; sim = esp32c3_sim.Sim(path); sim.run_until("sunbeam> ")
 """
 import struct
 import sys
@@ -188,6 +188,6 @@ class Sim:
 
 
 if __name__ == "__main__":
-    sim = Sim(sys.argv[1] if len(sys.argv) > 1 else "build/esp32c3/oxide")
-    sim.run_until("oxide> ")
+    sim = Sim(sys.argv[1] if len(sys.argv) > 1 else "build/esp32c3/sunbeam")
+    sim.run_until("sunbeam> ")
     print(sim.out)

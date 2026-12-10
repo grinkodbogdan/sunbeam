@@ -1,4 +1,4 @@
-# Oxide trusted computing base register
+# Sunbeam trusted computing base register
 
 Required by spec section 4.2 and FW-2. `make check` (`tools/check_tcb.py`)
 regenerates the counts and fails the build if any `unsafe` site in trusted
@@ -9,12 +9,12 @@ code lacks a `SAFETY:` justification, or if any other crate lacks
 
 | Component | Path |
 |---|---|
-| OXF generic core | `oxf/src/*.rs`, `oxf/src/mem/` |
-| Device-tree parser (firmware input) | `oxf/src/fdt.rs` |
-| x86-64 backend | `oxf/src/arch/x86_64/` |
-| AArch64 backend | `oxf/src/arch/aarch64/` |
-| RISC-V backend (RV64 S-mode, RV32 M-mode) | `oxf/src/arch/riscv/` |
-| Cortex-M backend + MPS2 board file | `oxf/src/arch/cortex_m/` |
+| SBF generic core | `sbf/src/*.rs`, `sbf/src/mem/` |
+| Device-tree parser (firmware input) | `sbf/src/fdt.rs` |
+| x86-64 backend | `sbf/src/arch/x86_64/` |
+| AArch64 backend | `sbf/src/arch/aarch64/` |
+| RISC-V backend (RV64 S-mode, RV32 M-mode) | `sbf/src/arch/riscv/` |
+| Cortex-M backend + MPS2 board file | `sbf/src/arch/cortex_m/` |
 | Link crate | `boot/src/main.rs` |
 | Linker scripts | `linker/*.ld` |
 

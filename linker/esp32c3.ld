@@ -1,4 +1,4 @@
-/* Oxide-M image layout for ESP32-C3. The ESP-IDF 2nd-stage bootloader maps
+/* Sunbeam-M image layout for ESP32-C3. The ESP-IDF 2nd-stage bootloader maps
  * IROM/DROM from flash through the cache and copies DRAM segments.
  * The +0x20 skips the image + segment headers so mapped data lines up with
  * the 64 KiB flash MMU pages (same convention as esp-hal). */

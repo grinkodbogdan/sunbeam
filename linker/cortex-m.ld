@@ -1,4 +1,4 @@
-/* Oxide-M image layout for Arm MPS2 AN386 (Cortex-M4).
+/* Sunbeam-M image layout for Arm MPS2 AN386 (Cortex-M4).
  * Code and read-only data in "flash" (SSRAM1 at 0x0), data/bss/stacks in
  * SRAM at 0x20000000. .data is copied from flash by the reset handler. */
 MEMORY
@@ -6,7 +6,7 @@ MEMORY
     FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 4M
     RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 4M
 }
-ENTRY(oxf_m_reset)
+ENTRY(sbf_m_reset)
 
 SECTIONS
 {

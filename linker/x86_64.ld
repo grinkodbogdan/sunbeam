@@ -1,4 +1,4 @@
-/* Oxide kernel image layout (x86-64).
+/* Sunbeam kernel image layout (x86-64).
  * Boot code and boot page tables live at their physical addresses (from
  * 1 MiB); the kernel proper runs at KERNEL_VMA + physical (-2 GiB).
  * Packaged as a flat binary with a Multiboot a.out-kludge header. */

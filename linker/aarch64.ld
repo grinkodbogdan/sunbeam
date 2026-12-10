@@ -1,4 +1,4 @@
-/* Oxide kernel image layout (AArch64, QEMU virt). RAM starts at 1 GiB;
+/* Sunbeam kernel image layout (AArch64, QEMU virt). RAM starts at 1 GiB;
  * the firmware's device tree sits at its base, so the kernel starts 2 MiB in. */
 ENTRY(_start)
 
