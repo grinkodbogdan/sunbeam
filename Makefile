@@ -8,6 +8,8 @@
 #                        (`make ARCH=riscv32 linux`: micro Linux personality, no MMU)
 #   make ARCH=esp32c3    Sunbeam-M, ESP32-C3 boards   -> build/esp32c3/sunbeam + flash image
 #                        (XIAO ESP32C3, DevKitM-1, ...; flash with espflash)
+#   make ARCH=esp32s3    Sunbeam-M, ESP32-S3 boards   -> build/esp32s3/sunbeam (Xtensa)
+#                        (XIAO ESP32S3, WROOM-1 N16R8, ...; needs tools/get-xtensa-tools.sh)
 #   make all-arches / make test-all
 #
 # core/alloc are built from source (-Z build-std, via RUSTC_BOOTSTRAP on a
@@ -22,12 +24,13 @@ TARGET_cortex-m := thumbv7em-none-eabi
 TARGET_riscv32  := riscv32imac-unknown-none-elf
 TARGET_esp32c3  := riscv32imc-unknown-none-elf
 FEATURES_esp32c3 := --features sbf/esp32c3
+TARGET_esp32s3  := xtensa-esp32s3-none-elf
 TARGET := $(TARGET_$(ARCH))
 ifeq ($(TARGET),)
 $(error unknown ARCH '$(ARCH)')
 endif
 
-ARCHES  := x86_64 riscv64 aarch64 cortex-m riscv32 esp32c3
+ARCHES  := x86_64 riscv64 aarch64 cortex-m riscv32 esp32c3 esp32s3
 OUT     := build/$(ARCH)
 LINUX_ARCHES := x86_64 aarch64 riscv64
 # Sunbeam-M targets with the micro Linux personality (no MMU). It is
@@ -44,17 +47,32 @@ KNAME   := sunbeam
 endif
 KERNEL  := $(KDIR)/$(TARGET)/release/sunbeam
 
+# Xtensa: rustc's LLVM compiles (CALL0 ABI), Espressif's GNU ld links
+# (ld.lld has no Xtensa support). Both fetched by tools/get-xtensa-tools.sh.
+XTENSA_BIN := $(CURDIR)/build/deps/xtensa-esp-elf/bin
+LINKER := ld.lld
+LINKER_esp32s3 := $(XTENSA_BIN)/xtensa-esp32s3-elf-ld -C linker-flavor=ld
+# Upstream LLVM knows no "esp32s3" CPU: name the core's options instead.
+# S32C1I gives native atomics (compare-and-swap). -n: no page alignment, so
+# the ELF headers are not loaded over the code's DRAM alias.
+KFLAGS_esp32s3 := -C target-feature=+s32c1i,+density,+mul32,+mul32high,+div32,+nsa,+sext,+minmax,+clamps,+loop,+bool,+exception,+interrupt,+highpriinterrupts,+debug,+prid,+threadptr,+miscsr,+timers3,+coprocessor,+mac16,+rvector \
+                  -C link-arg=-n
+
 KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
-          -C linker=ld.lld \
+          -C linker=$(if $(LINKER_$(ARCH)),$(LINKER_$(ARCH)),$(LINKER)) \
           -C link-arg=-T$(CURDIR)/linker/$(ARCH).ld -C link-arg=--gc-sections \
           -C link-arg=-zmax-page-size=4096 -C link-arg=-nostdlib -C link-arg=-static
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools
 
-all: check kernel
+all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
+
+# Espressif binutils (GNU ld for Xtensa) and QEMU, fetched once, pinned.
+xtensa-tools:
+	@sh tools/get-xtensa-tools.sh >/dev/null
 
 check:
 	python3 tools/check_tcb.py
@@ -65,6 +83,11 @@ kernel:
 	cp $(KERNEL) $(OUT)/$(KNAME)
 ifeq ($(ARCH),x86_64)
 	objcopy -O binary $(OUT)/sunbeam $(OUT)/sunbeam.bin
+endif
+ifeq ($(ARCH),esp32s3)
+	@if command -v espflash >/dev/null; then \
+	    espflash save-image --chip esp32s3 --merge --flash-size 8mb $(OUT)/sunbeam $(OUT)/sunbeam-esp32s3-merged.bin; \
+	else echo "espflash not installed: skipping the merged flash image"; fi
 endif
 ifeq ($(ARCH),esp32c3)
 	@if command -v espflash >/dev/null; then \
@@ -81,6 +104,8 @@ run: all
 test: all
 ifeq ($(ARCH),esp32c3)
 	python3 tools/esp32c3_test.py
+else ifeq ($(ARCH),esp32s3)
+	python3 tools/qemu_test.py --arch esp32s3
 else
 	python3 tools/qemu_test.py --arch $(ARCH)
 endif
@@ -136,11 +161,11 @@ endif
 flash: all
 	espflash flash --chip $(ARCH) --monitor $(OUT)/sunbeam
 
-all-arches: check
+all-arches: check xtensa-tools
 	for a in $(ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel || exit 1; done
 
 test-all: all-arches
-	for a in x86_64 riscv64 aarch64 cortex-m riscv32; do python3 tools/qemu_test.py --arch $$a || exit 1; done
+	for a in x86_64 riscv64 aarch64 cortex-m riscv32 esp32s3; do python3 tools/qemu_test.py --arch $$a || exit 1; done
 	python3 tools/esp32c3_test.py
 	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel && \
 	    sh tools/mkinitramfs.sh $$a && python3 tools/linux_test.py --arch $$a || exit 1; done

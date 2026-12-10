@@ -19,12 +19,14 @@ code lacks a `SAFETY:` justification, or if any other crate lacks
 | RV32 user mode without an MMU: U-mode entry/exit from M-mode, PMP image | `sbf/src/arch/riscv/{user.rs,user.s}` |
 | VmSpace without an MMU (regions at physical addresses) | `sbf/src/vm_nommu.rs` |
 | Cortex-M backend + MPS2 board file | `sbf/src/arch/cortex_m/` |
+| Xtensa backend (CALL0) + ESP32-S3 board file: vectors, traps, switch | `sbf/src/arch/xtensa/`, `linker/esp32s3.ld` |
+| ESP chip code shared by C3 and S3: SYSTIMER, app descriptor | `sbf/src/arch/esp_common.rs` |
 | x86-64 user mode: page tables, ring-3 entry/exit, syscall MSRs | `sbf/src/arch/x86_64/{paging.rs,user.rs,user.s}` |
 | VmSpace and user::run (generic) | `sbf/src/vm.rs`, `sbf/src/user.rs` |
 | Link crate | `boot/src/main.rs` |
 | Linker scripts | `linker/*.ld` |
 
-Size: about 8,200 lines including 17 assembly files, with 312 `unsafe`
+Size: about 8,900 lines including 18 assembly files, with 335 `unsafe`
 sites (FW-4 budget: 25,000).
 
 Not trusted: the VFS (`services/kernel/src/vfs`) and the Linux
@@ -111,7 +113,7 @@ machine-checked proofs yet.**
   lies inside the space's regions (and is writable for writes) before
   copying, so a bad user pointer is EFAULT.
 * **Not covered:** the ESP32-C3 (RV32IMC, no atomics, no user mode
-  yet); Cortex-M has no user mode yet.
+  yet); Cortex-M and the ESP32-S3 (Xtensa) have no user mode yet.
 
 ## Assumptions and deviations
 

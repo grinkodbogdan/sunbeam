@@ -24,10 +24,13 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed) as u64
 }
 
+/// Exact and overflow-free for counters up to ~18 THz, without 128-bit
+/// division (a libcall on 32-bit MCUs, and miscompiled on Xtensa by
+/// rustc 1.100: every u128 division returns 0).
 pub fn cycles_to_us(cycles: u64) -> u64 {
     match cycle_hz() {
         0 => 0,
-        hz => (cycles as u128 * 1_000_000 / hz as u128) as u64,
+        hz => cycles / hz * 1_000_000 + cycles % hz * 1_000_000 / hz,
     }
 }
 

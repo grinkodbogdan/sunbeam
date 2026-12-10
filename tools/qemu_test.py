@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Boots an Sunbeam kernel in QEMU and drives its shell.
 
-    qemu_test.py --arch x86_64|riscv64|aarch64|cortex-m|riscv32 [--interactive]
+    qemu_test.py --arch x86_64|riscv64|aarch64|cortex-m|riscv32|esp32s3 [--interactive]
+
+esp32s3 runs on Espressif's QEMU fork (tools/get-xtensa-tools.sh), which
+models the real SoC; -kernel loads the RAM-only image and skips the ROM.
 
 Checks: boot to prompt, RAM footprint, boot budget (BOOT-5), task
 spawn/sleep/exit/reap, preemption of a task that never yields, a resumable
@@ -37,6 +40,10 @@ ARCHES = {
     "riscv32": dict(mem="4M", micro=True, kib_limit=128, big=256, exit_ok={0}, exit_panic=None,
                     cmd=lambda m: ["qemu-system-riscv32", "-machine", "virt", "-m", m, "-bios", "none",
                                    "-kernel", img("riscv32"), "-append", "qemu_exit"]),
+    # The image lives in SRAM (code included), hence the higher RAM limit.
+    "esp32s3": dict(mem=None, micro=True, kib_limit=96, big=128, exit_ok=None, exit_panic=None,
+                    cmd=lambda m: [os.path.join(ROOT, "build", "deps", "qemu-esp", "bin", "qemu-system-xtensa"),
+                                   "-machine", "esp32s3", "-kernel", img("esp32s3")]),
 }
 COMMON = ["-display", "none", "-serial", "stdio", "-no-reboot"]
 

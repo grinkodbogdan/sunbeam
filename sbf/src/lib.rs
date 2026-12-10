@@ -12,6 +12,9 @@
 //! `tools/check_tcb.py`. See TCB.md for the register.
 
 #![no_std]
+// Xtensa assembly (global_asm! included) is still unstable in rustc; the
+// build sets RUSTC_BOOTSTRAP for -Zbuild-std anyway.
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;

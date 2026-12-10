@@ -43,7 +43,8 @@ service crates as Sunbeam. Profile differences MUST be expressed only through
 (ARMv7-M, ARMv8-M Mainline, RV32 with the A extension) or be single-core
 with atomic loads and stores, in which case SBF emulates read-modify-write
 by masking interrupts (`sbf/src/atomic.rs`). This covers the ESP32-C3
-(RV32IMC) and would cover ARMv6-M.
+(RV32IMC) and would cover ARMv6-M. The ESP32-S3 has native
+compare-and-swap (Xtensa `S32C1I`).
 
 **M-3** Boards without a device tree MUST describe themselves through a
 static board file in the arch backend, producing the same
@@ -88,6 +89,7 @@ MCU image without it pays nothing for it (M-4).
 | Cortex-M4 (thumbv7em) | Arm MPS2 AN386 | **20 KiB** | 39 KB | ~4–10 ms |
 | RV32IMAC, M-mode | virt (`-bios none`) | **73 KiB** | 51 KB | ~6–8 ms |
 | **ESP32-C3** (RV32IMC) | XIAO ESP32C3, DevKitM-1 (C3 model; hardware run pending) | **20 KiB** | 41 KB | 34 ms in the model |
+| **ESP32-S3** (Xtensa LX7, CALL0) | XIAO ESP32S3, WROOM-1 N16R8 (Espressif QEMU; hardware run pending) | 68 KiB (code in SRAM) | 49 KB | ~75 ms |
 
 Board details and flashing: [boards/esp32.md](boards/esp32.md).
 
@@ -154,8 +156,9 @@ process.
 ## 6. Open questions
 
 1. First real boards: **decided.** ESP32-C3 (XIAO ESP32C3, DevKitM-1) is
-   supported. ESP32-S3 (XIAO ESP32S3, WROOM-1 N16R8) is next and needs an
-   Xtensa backend (boards/esp32.md).
+   supported. ESP32-S3 (XIAO ESP32S3, WROOM-1 N16R8) is supported through
+   an Xtensa (CALL0) backend and tested in Espressif's QEMU
+   (boards/esp32.md). Both chips still need a first run on hardware.
 2. TrustZone-M on Cortex-M33: should Sunbeam-M run in the non-secure world,
    or own the secure side?
 3. How should the application processor and the MCU talk to each other

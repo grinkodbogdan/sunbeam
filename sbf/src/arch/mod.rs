@@ -38,3 +38,12 @@ pub(crate) use aarch64::*;
 mod cortex_m;
 #[cfg(target_arch = "arm")]
 pub(crate) use cortex_m::*;
+
+#[cfg(target_arch = "xtensa")]
+mod xtensa;
+#[cfg(target_arch = "xtensa")]
+pub(crate) use xtensa::*;
+
+/// ESP-IDF app descriptor and SYSTIMER, shared by ESP32-C3 and ESP32-S3.
+#[cfg(any(feature = "esp32c3", target_arch = "xtensa"))]
+mod esp_common;

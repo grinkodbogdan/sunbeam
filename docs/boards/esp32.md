@@ -4,12 +4,12 @@
 |---|---|---|---|
 | Seeed XIAO ESP32C3 | ESP32-C3 (RISC-V RV32IMC), 4 MB flash, 400 KB SRAM | USB-C (native USB Serial/JTAG) | **supported**: needs a first run on hardware |
 | ESP32-C3 DevKitM-1 and similar | ESP32-C3 | USB-UART bridge (UART0) **and** native USB | **supported**: needs a first run on hardware |
-| Seeed XIAO ESP32S3 / S3 Sense | ESP32-S3 (Xtensa LX7, dual core), 8 MB flash, 8 MB PSRAM | USB-C (native USB Serial/JTAG) | planned: needs the Xtensa backend |
-| ESP32-S3-WROOM-1 N16R8 dev board (two USB-C) | ESP32-S3, 16 MB flash, 8 MB octal PSRAM | "UART" port (bridge to UART0) and "USB" port (native) | planned: needs the Xtensa backend |
+| Seeed XIAO ESP32S3 / S3 Sense | ESP32-S3 (Xtensa LX7, dual core), 8 MB flash, 8 MB PSRAM | USB-C (native USB Serial/JTAG) | **supported** (QEMU-tested): needs a first run on hardware |
+| ESP32-S3-WROOM-1 N16R8 dev board (two USB-C) | ESP32-S3, 16 MB flash, 8 MB octal PSRAM | "UART" port (bridge to UART0) and "USB" port (native) | **supported** (QEMU-tested): needs a first run on hardware |
 
-One image serves every ESP32-C3 board. The console service drives UART0
-and the native USB port at the same time, so it works on any port the
-board has.
+One image serves every ESP32-C3 board, and one every ESP32-S3 board. The
+console service drives UART0 and the native USB port at the same time, so
+it works on any port the board has.
 
 ## Flashing an ESP32-C3 board
 
@@ -90,18 +90,75 @@ out-of-memory. The model leaves out the ROM, the bootloader, the flash
 cache and the clock tree, so the first run on a real board is still the
 real test.
 
-## ESP32-S3: what is missing
+## ESP32-S3 (Xtensa)
 
-The ESP32-S3 uses Xtensa LX7 cores, a sixth architecture for SBF. It
-needs:
+```
+make ARCH=esp32s3            # build/esp32s3/sunbeam
+make ARCH=esp32s3 test       # 14 checks in Espressif's QEMU (real SoC model)
+make ARCH=esp32s3 flash      # espflash flash --chip esp32s3 --monitor
+```
 
-1. **A toolchain.** Upstream Rust/LLVM knows generic Xtensa but not the
-   ESP32-S3 CPU, and `ld.lld` cannot link Xtensa. Espressif's toolchain
-   (`cargo install espup && espup install`) provides both.
-2. **An Xtensa arch backend.** It must handle the windowed-register ABI
-   (spilling register windows on context switch), level-based interrupt
-   vectors, the CCOUNT/CCOMPARE timer, and the S3 interrupt matrix.
-3. **Board files** for the XIAO ESP32S3 and the WROOM-1 N16R8 board. The
-   UART and USB Serial/JTAG drivers are already shared with the C3.
-4. **Later:** the second core (SMP) and the octal PSRAM on N16R8 and
-   XIAO S3 boards.
+The first build runs `tools/get-xtensa-tools.sh`. It fetches two pinned,
+SHA-256-checked releases from Espressif's GitHub into `build/deps`: the
+`xtensa-esp-elf` binutils (for GNU ld; `ld.lld` cannot link Xtensa) and
+Espressif's QEMU fork. The compiler is ordinary rustc: its LLVM includes
+the Xtensa backend, so no `espup` toolchain fork is needed.
+
+Flashing works as on the C3, with `--chip esp32s3`. On the WROOM-1 N16R8
+board, either USB-C port works. On the XIAO ESP32S3, hold **B** (BOOT)
+while plugging in if the port isn't detected.
+
+Expected output:
+
+```
+[sbf] Sunbeam-M xtensa on ESP32-S3 (XIAO ESP32S3 / WROOM-1 DevKit) (ESP32-S3 Xtensa LX7, core 0): 332 KiB RAM, counter 16 MHz
+[svc] console: esp-uart + esp-usb-serial-jtag driver
+
+Sunbeam-M 0.2 on xtensa (ESP32-S3 (XIAO ESP32S3 / WROOM-1 DevKit)) - type 'help'
+sunbeam>
+```
+
+### How the ESP32-S3 port works
+
+* **ABI: CALL0.** Upstream LLVM has no `esp32s3` CPU and no windowed
+  calling convention, so all kernel code uses the CALL0 ABI. That also
+  simplifies the kernel: `PS.WOE` stays 0, window overflow and underflow
+  never happen, and a context switch saves only `a0` and `a12`–`a15`.
+  The Makefile names the core's ISA options explicitly (`KFLAGS_esp32s3`).
+  rustc warns that `windowed` should be enabled for this target; those
+  warnings are expected.
+* **Boot:** ROM → ESP-IDF 2nd-stage bootloader → `_start` in IRAM. The
+  image is RAM-only: the bootloader copies it into internal SRAM, so no
+  flash cache or MMU setup is needed. Core 1 stays parked.
+* **Memory:** SRAM1 appears twice, as IRAM at 0x4037_8000 and as DRAM at
+  0x3FC8_8000. Code goes into IRAM, and data starts in DRAM just above the
+  code's alias (`linker/esp32s3.ld`). SBF manages 0x3FC8_8000–0x3FCD_B000
+  (332 KiB), and the image is counted as reserved. The loaded image must
+  stay below 0x3FCC_A000, where the bootloader is running while it loads
+  us; the linker checks this. The kernel image uses 62 KiB of SRAM (49 KB
+  of it code) because, unlike the C3, the code is not executed from flash.
+* **Exceptions and interrupts:** `VECBASE` points at the table in
+  `entry.s`. All level-1 exceptions and interrupts enter through the User
+  vector (`PS.UM=1`). The handler saves a 96-byte frame on the task stack,
+  leaves exception mode with `INTLEVEL=3`, and calls Rust. Preemption
+  switches tasks inline, as on RISC-V. The interrupt matrix maps sources
+  to the 12 level-1, level-triggered CPU lines, and parks unused sources
+  on line 6, an internal line (as ESP-IDF does). `SYSCALL` is the
+  resumable debug exception, because `BREAK` needs a debugger attached.
+* **Atomics:** native, with `S32C1I`. `ATOMCTL` is set to 0x29 at entry;
+  the reset value traps on atomics to uncached memory such as internal SRAM.
+* **Shared with the C3** (`sbf/src/arch/esp_common.rs`, plus
+  `riscv/console.rs`): SYSTIMER (16 MHz counter and 100 Hz tick), the
+  app descriptor, the early UART console, and the safe-Rust UART and USB
+  Serial/JTAG drivers. Only base addresses and interrupt-source numbers
+  differ (UART0 27, SYSTIMER target 0 57, USB Serial/JTAG 96). They were
+  checked against Espressif's `esp32s3` PAC (0.38).
+
+### Still to do on the S3
+
+1. A first run on real hardware (both boards).
+2. The second core (SMP), and the octal PSRAM (8 MB) on the N16R8 and
+   XIAO S3, through the cache and MMU.
+3. Execute-in-place from flash, which would free about 49 KB of SRAM.
+4. A watchdog service. As on the C3, the watchdogs are switched off at
+   entry.

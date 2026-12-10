@@ -121,8 +121,9 @@ to an MCU image. Details and limits:
 | Cortex-M4 (MCU) | Sunbeam-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
 | RISC-V RV32 (MCU) | Sunbeam-M | virt, M-mode, 4 MB | 73 KiB | 51 KB | ~6–8 ms | 14/14 + 37/37 micro Linux |
 | **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Sunbeam-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
+| **ESP32-S3** (XIAO ESP32S3, WROOM-1 N16R8) | Sunbeam-M | Espressif QEMU `esp32s3` | 68 KiB (image in SRAM) | 49 KB | ~75 ms | 14/14 |
 
-ESP32 boards, flashing and ESP32-S3 status: [docs/boards/esp32.md](docs/boards/esp32.md).
+ESP32 boards (C3 and S3), flashing and the Xtensa port: [docs/boards/esp32.md](docs/boards/esp32.md).
 
 All times were measured under QEMU TCG emulation, against a 500 ms
 budget. On the three MMU targets, kernel RAM and code (`.text` +
@@ -196,8 +197,11 @@ Services: about 500 lines with no `unsafe`.
 
 ## Build and test
 
-Requires Rust 1.97 with the matching `rust-src` (core and alloc are built
-from source), `ld.lld`, `objcopy`, and `qemu-system-{x86_64,aarch64,riscv64,riscv32,arm}`.
+Requires Rust 1.100 with the matching `rust-src` (core and alloc are built
+from source; older releases cannot build Xtensa), `ld.lld`, `objcopy`, and
+`qemu-system-{x86_64,aarch64,riscv64,riscv32,arm}`. The ESP32-S3 target
+fetches its own GNU ld and QEMU (`tools/get-xtensa-tools.sh`); that QEMU
+needs the SDL2, slirp, pixman and libgcrypt runtime libraries.
 The initramfs needs `busybox-static` and the cross compilers for each
 Linux target; the micro one needs `riscv64-unknown-elf-gcc` (its rv32imac
 multilib).
@@ -214,8 +218,10 @@ make test-all               # every target, BusyBox on x86-64, AArch64 and RV64,
 ```
 
 ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
-`esp32c3`. For `esp32c3`, `make` also produces a merged flash image, and
-`make ARCH=esp32c3 flash` flashes a connected board (needs `espflash`).
+`esp32c3`, `esp32s3`. For the ESP32 targets, `make` also produces a merged
+flash image when `espflash` is installed, and `make ARCH=esp32c3 flash`
+(or `esp32s3`) flashes a connected board. `esp32s3` fetches Espressif's
+Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 ## Status
 
@@ -248,8 +254,8 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 1. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
    more of /proc and /dev.
 2. Machine-checked proofs: the frame allocator and page tables first.
-3. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
-   idle. Micro Linux personality on Cortex-M (unprivileged Thread mode,
+3. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;
+   MPU/PMP stack guards, tickless idle. Micro Linux personality on Cortex-M (unprivileged Thread mode,
    MPU regions) and execute-in-place.
 4. SMP bring-up.
 
@@ -260,7 +266,7 @@ MPL-2.0 is file-level copyleft. Running GPLv2 Linux drivers as separate
 user-mode components, as planned, will need its own legal review.
 
 The CI workflow (`.github/workflows/ci.yml`) runs `make test-all` on every
-push: the build gate, all six targets in QEMU or the C3 model, the
+push: the build gate, all seven targets in QEMU or the C3 model, the
 BusyBox test on x86-64, AArch64 and RV64, and the micro Linux test on
 RV32.
 
