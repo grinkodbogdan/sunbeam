@@ -110,5 +110,14 @@ int main(int argc, char **argv) {
     check(si.code == CLD_EXITED && si.status == 0 && after + 8 >= before, "no leak over 30 vfork+exec+exit cycles");
 
     printf("micro init: %d failures\n", fails);
+    /* With BusyBox in the initramfs, hand the console to its shell. */
+    int sh = openat("/bin/sh", O_RDONLY);
+    if (fails == 0 && sh >= 0) {
+        close(sh);
+        char *sh_argv[] = { "sh", NULL };
+        char *sh_env[] = { "PATH=/bin", "HOME=/", "PS1=sunbeam# ", NULL };
+        execve("/bin/sh", sh_argv, sh_env);
+        printf("micro init: exec /bin/sh failed\n");
+    }
     return fails;
 }

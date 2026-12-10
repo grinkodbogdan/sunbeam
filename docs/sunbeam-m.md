@@ -101,8 +101,8 @@ does not apply to MCUs.
 `make ARCH=riscv32 LINUX=1` builds `build/riscv32/sunbeam-linux`: the
 same Linux personality as on the MMU targets, in its no-MMU variant.
 `make ARCH=riscv32 linux` boots it with the micro initramfs;
-`tools/micro_linux_test.py` runs 22 checks (17 of them from `/init`
-itself) in 4 MB of RAM.
+`tools/micro_linux_test.py` runs 37 checks in 4 MB of RAM: 17 from a
+test `/init`, then a session with unmodified BusyBox (NOMMU, musl).
 
 It runs the way Linux does on MMU-less CPUs (uClinux):
 
@@ -111,31 +111,40 @@ It runs the way Linux does on MMU-less CPUs (uClinux):
   one region at whatever address is free; the program applies its own
   relative relocations, as musl's `rcrt1` does. There is no
   execute-in-place yet: every process gets its own copy of its code.
-* **Processes**: `vfork` (the child borrows the parent's memory until it
-  execs or exits; the parent sleeps meanwhile), `execve`, `waitid`.
-  `fork` fails with ENOSYS.
+* **Processes**: `vfork`, `execve`, `waitid`; `fork` fails with ENOSYS.
+  A vfork child runs on its parent's memory itself: the parent's
+  `VmSpace` and mappings move to the child and come back when it execs
+  or exits, while the parent sleeps. Whatever the child maps or frees
+  meanwhile is therefore the parent's, as with `CLONE_VM` on Linux (hush
+  allocates in its vfork children). `/proc/<pid>/exe` names the loaded
+  binary, which NOMMU BusyBox re-execs instead of forking.
 * **Memory**: `mmap` hands out whole page-aligned regions (file mappings
   are private copies), `munmap` frees whole mappings, `brk` never grows
   (C libraries fall back to mmap). Nothing is demand-paged.
 * **The RV32 ABI** has only 64-bit-time calls (`clock_gettime64`,
   `clock_nanosleep_time64`, `ppoll_time64`), `statx` instead of `stat`,
   `waitid` instead of `wait4`, `_llseek` and `mmap2`.
-* **Isolation**: `VmSpace` (`sbf/src/vm_nommu.rs`) is a set of
-  reference-counted regions at physical addresses. Before every entry to
+* **Isolation**: `VmSpace` (`sbf/src/vm_nommu.rs`) is a set of owned
+  regions at physical addresses. Before every entry to
   U-mode, SBF programs them into PMP as TOR pairs (16 entries: up to 8
   merged runs). Nothing else matches, so a stray user access faults and
   the process gets SIGSEGV: the test kills children that read kernel
   memory or their parent's memory.
 
 Measured on QEMU virt (RV32IMAC, 4 MB): 14–15 ms from kernel entry to the
-first user instruction; 3.8 MB of RAM still free with `/init` running;
-no memory growth over 30 vfork+exec+exit cycles. The image costs about
+first user instruction; 1.2 MB of the 4 MB used with the BusyBox shell
+running; no memory growth over 30 vfork+exec cycles. The image costs about
 104 KB more code than the plain kernel (155 KB against 51 KB).
 
-Test programs come from `userspace/micro`: a small C runtime of raw
-system calls (no libc) built with `riscv64-unknown-elf-gcc` (rv32imac
-multilib) and linked static-PIE by `ld.lld`. musl's riscv32 port would
-run the same way and bring BusyBox, built for NOMMU.
+Userland: `tools/build-micro-userland.sh` downloads musl 1.2.5 and
+BusyBox 1.36.1 once (SHA-256 pinned), builds musl `-fPIE` for
+rv32imac/ILP32 with one addition (a riscv32 `vfork`, which 1.2.5 lacks:
+`userspace/musl/riscv32-vfork.s`), and BusyBox NOMMU with the lean
+config in `userspace/micro/busybox.config` (about 260 KB: every process
+gets its own copy of the code). `tools/rv32-musl-cc` is the compiler:
+`riscv64-unknown-elf-gcc` against musl, linked static-PIE by `ld.lld`.
+The test `/init` (`userspace/micro/init.c`) uses its own tiny runtime of
+raw system calls, then execs `/bin/sh`.
 
 Not yet: the ESP32-C3 (no atomics, and the personality needs them),
 Cortex-M (unprivileged Thread mode with MPU regions, the ARM Linux

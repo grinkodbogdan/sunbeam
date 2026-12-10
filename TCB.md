@@ -24,7 +24,7 @@ code lacks a `SAFETY:` justification, or if any other crate lacks
 | Link crate | `boot/src/main.rs` |
 | Linker scripts | `linker/*.ld` |
 
-Size: about 8,200 lines including 17 assembly files, with 313 `unsafe`
+Size: about 8,200 lines including 17 assembly files, with 312 `unsafe`
 sites (FW-4 budget: 25,000).
 
 Not trusted: the VFS (`services/kernel/src/vfs`) and the Linux
@@ -92,15 +92,16 @@ machine-checked proofs yet.**
 
 ### RV32 without an MMU (Sunbeam-M micro personality)
 
-* **What user code can reach.** A no-MMU `VmSpace` is a set of
-  reference-counted segments. Before every entry to U-mode, `user::run`
+* **What user code can reach.** A no-MMU `VmSpace` is a set of owned
+  segments. Before every entry to U-mode, `user::run`
   builds a PMP image from exactly those regions (adjacent ones with equal
   permissions merged) as TOR pairs. All other memory matches no entry, so
   U-mode cannot touch it; M-mode is unaffected by unlocked entries.
   `VmSpace::alloc` refuses a region the 8 PMP pairs could not cover, so
   nothing a process owns is ever left out and nothing is widened.
-* **Lifetime.** Regions are freed only when the last space holding them
-  drops (vfork shares them). `user::run` borrows the space for the
+* **Lifetime.** A region is freed only when it is unmapped or its space
+  drops. A space is never shared: the personality's vfork moves it to
+  the child and back. `user::run` borrows the space for the
   whole time user code runs, and the PMP image is rebuilt from it on
   every entry and after every preemption.
 * **No pointer checks are needed for pc and sp.** RISC-V has no

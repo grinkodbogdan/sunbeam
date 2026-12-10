@@ -83,11 +83,14 @@ personality can share it later.
 
 On Sunbeam-M, the same personality has a **micro (no-MMU) variant**, the
 way Linux runs on MMU-less CPUs (uClinux). `make ARCH=riscv32 linux`
-boots RV32 in 4 MB of RAM and runs static-PIE ELF32 Linux programs
-(`userspace/micro`) in U-mode:
+boots RV32 in 4 MB of RAM and runs **unmodified BusyBox** (built NOMMU
+against musl, static-PIE ELF32) in U-mode:
 
-* **Processes:** `vfork` + `execve` + `waitid`, pipes, signals with
-  handlers, preemption between processes. `fork` fails with ENOSYS.
+* **Processes:** `vfork` (the child runs on the parent's memory, which
+  comes back when it execs or exits), `execve`, `waitid`, pipes, job
+  control and Ctrl-C, signals with handlers, preemption. `fork` fails
+  with ENOSYS, so the shell is hush, which re-execs itself through
+  `/proc/self/exe` where other shells would fork.
 * **Memory:** each program image, with its stack, is one region at an
   address the kernel picks, and the program relocates itself. `mmap`
   hands out whole page-aligned regions; nothing is demand-paged.
@@ -98,10 +101,14 @@ boots RV32 in 4 MB of RAM and runs static-PIE ELF32 Linux programs
   system calls (`clock_gettime64`, `statx`, `waitid`, `mmap2`,
   `_llseek`).
 
-`tools/micro_linux_test.py` runs 22 checks: 14–15 ms from kernel entry to
-the first user instruction, and no memory growth over 30
-vfork+exec+exit cycles. It is opt-in (`LINUX=1`), because it adds about
-100 KB of code to an MCU image. Details and limits:
+`tools/micro_linux_test.py` runs 37 checks: 17 from a test `/init`, then
+a BusyBox shell session (pipelines, subshells, jobs, Ctrl-C, `ps`, a musl
+program using `posix_spawn`). 14–16 ms from kernel entry to the first
+user instruction, 1.2 MB of the 4 MB used with the shell running, and no
+memory growth over 30 vfork+exec cycles. `tools/build-micro-userland.sh`
+builds musl 1.2.5 and BusyBox 1.36.1 from checksummed sources. The
+personality is opt-in (`LINUX=1`), because it adds about 100 KB of code
+to an MCU image. Details and limits:
 [docs/sunbeam-m.md](docs/sunbeam-m.md#5-micro-linux-personality-no-mmu).
 
 ## Targets
@@ -112,7 +119,7 @@ vfork+exec+exit cycles. It is opt-in (`LINUX=1`), because it adds about
 | AArch64 (phones) | Sunbeam | virt, GICv3, Cortex-A53, 8 MB | 300 KiB | 181 KB | ~7 ms | 15/15 + 18/18 Linux |
 | RISC-V RV64 | Sunbeam | virt + OpenSBI, 8 MB | 268 KiB | 160 KB | ~7 ms | 15/15 + 18/18 Linux |
 | Cortex-M4 (MCU) | Sunbeam-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
-| RISC-V RV32 (MCU) | Sunbeam-M | virt, M-mode, 4 MB | 73 KiB | 51 KB | ~6–8 ms | 14/14 + 22/22 micro Linux |
+| RISC-V RV32 (MCU) | Sunbeam-M | virt, M-mode, 4 MB | 73 KiB | 51 KB | ~6–8 ms | 14/14 + 37/37 micro Linux |
 | **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Sunbeam-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
 
 ESP32 boards, flashing and ESP32-S3 status: [docs/boards/esp32.md](docs/boards/esp32.md).
@@ -168,7 +175,8 @@ sbf/src/                 TRUSTED - the only code allowed `unsafe`
   mem/, task.rs, trap.rs frames, heap, tasks, preemption hooks
   vm.rs, vm_nommu.rs     user address spaces: page tables, or PMP regions
 personalities/linux/     SAFE RUST ONLY - the Linux personality (mm_nommu.rs: micro variant)
-userspace/micro/         test programs for the micro personality (own tiny C runtime)
+userspace/micro/         micro personality: test /init (own tiny C runtime), musl test
+                         program, BusyBox config; userspace/musl: riscv32 vfork for musl
 services/kernel/         SAFE RUST ONLY - #![forbid(unsafe_code)]
   drivers/console.rs     console service; drivers/uart.rs: 16550, PL011, CMSDK
   sched.rs, shell.rs     round-robin policy, kernel shell
@@ -177,11 +185,12 @@ linker/<arch>.ld         image layout per target
 tools/check_tcb.py       build gate: no unsafe outside SBF, every unsafe justified, size budget
 tools/qemu_test.py       boot test, any target
 tools/linux_test.py      BusyBox test (MMU targets); micro_linux_test.py: RV32 no-MMU
+tools/build-micro-userland.sh, rv32-musl-cc   musl + NOMMU BusyBox for RV32
 docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
 
-Trusted code: about 8,200 lines including 17 assembly files, with 313
+Trusted code: about 8,200 lines including 17 assembly files, with 312
 `unsafe` sites, each with a justification (budget: 25,000 lines).
 Services: about 500 lines with no `unsafe`.
 
@@ -216,7 +225,7 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 | RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
 | Linux programs (user mode, syscalls, file system) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
-| Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: own static-PIE test programs; BusyBox (NOMMU, musl) and Cortex-M not yet |
+| Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
 | Weak-memory litmus tests | not yet |
@@ -240,8 +249,8 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
    more of /proc and /dev.
 2. Machine-checked proofs: the frame allocator and page tables first.
 3. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
-   idle. Micro Linux personality: musl and a NOMMU BusyBox for RV32,
-   then Cortex-M (unprivileged Thread mode, MPU regions).
+   idle. Micro Linux personality on Cortex-M (unprivileged Thread mode,
+   MPU regions) and execute-in-place.
 4. SMP bring-up.
 
 ## License

@@ -78,12 +78,13 @@ fn pid_status(p: &ProcInfo) -> String {
 
 fn pid_dir(p: Arc<ProcInfo>) -> Arc<Inode> {
     Inode::new_generated_dir(Arc::new(move || {
-        let (a, b, c, d) = (p.clone(), p.clone(), p.clone(), p.clone());
+        let (a, b, c, d, e) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
         alloc::vec![
             ("stat".to_string(), file(move || pid_stat(&a))),
             ("status".to_string(), file(move || pid_status(&b))),
             ("cmdline".to_string(), Inode::new_generated(Arc::new(move || c.cmdline.lock().clone().into_bytes()))),
             ("comm".to_string(), file(move || format!("{}\n", d.name.lock()))),
+            ("exe".to_string(), Inode::new_generated_link(Arc::new(move || e.exe.lock().clone().into_bytes()))),
         ]
     }))
 }

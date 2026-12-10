@@ -25,7 +25,16 @@ jobs:
           sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc \
             lld binutils busybox-static musl-tools cpio python3-pip \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
-            gcc-riscv64-unknown-elf
+            gcc-riscv64-unknown-elf curl bzip2
+
+      - name: Cache musl and BusyBox for the micro (no-MMU) initramfs
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/deps/dl
+            build/riscv32/musl
+            build/riscv32/busybox
+          key: micro-userland-${{ hashFiles('tools/build-micro-userland.sh', 'tools/rv32-musl-cc', 'userspace/micro/busybox.config', 'userspace/musl/*') }}
 
       - name: Rust 1.97 with rust-src (core is built from source)
         run: |

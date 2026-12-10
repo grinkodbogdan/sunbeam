@@ -27,6 +27,9 @@ pub struct Image {
     pub ctx: UserContext,
     pub mm: Mm,
     pub name: String,
+    /// The ELF file that was loaded: the interpreter for a `#!` script
+    /// (/proc/<pid>/exe; BusyBox re-execs itself through it).
+    pub exe: String,
 }
 
 const PT_LOAD: u32 = 1;
@@ -259,7 +262,7 @@ fn load_mmu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String]
     crate::abi::map_sigpage(&mut space).map_err(vm_err)?;
     space.write(st.sp, &st.table).map_err(vm_err)?;
     space.write(st.strings_at, &st.strings).map_err(vm_err)?;
-    Ok(Image { space, ctx: UserContext::new(entry + bias, st.sp), mm, name })
+    Ok(Image { space, ctx: UserContext::new(entry + bias, st.sp), mm, name, exe: path.to_string() })
 }
 
 /// Without an MMU: one region holds the image (at its link-time layout,
@@ -317,7 +320,7 @@ fn load_nommu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[Strin
     space.write(st.strings_at, &st.strings).map_err(vm_err)?;
     let mut mm = Mm::new(sigtramp);
     mm.add(region, top, Perm::RWX);
-    Ok(Image { space, ctx: UserContext::new(base + elf.entry, st.sp), mm, name })
+    Ok(Image { space, ctx: UserContext::new(base + elf.entry, st.sp), mm, name, exe: path.to_string() })
 }
 
 fn random_bytes() -> [u8; 16] {

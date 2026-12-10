@@ -4,14 +4,15 @@
 //! frames, at their physical addresses (there is no translation, so a user
 //! pointer is a physical address). The kernel picks every address:
 //! [`VmSpace::alloc`] returns where the memory is. There is no demand
-//! paging and no copy-on-write; `fork` cannot exist, and `vfork` shares the
-//! parent's regions with [`VmSpace::share`].
+//! paging and no copy-on-write; `fork` cannot exist. (The Linux
+//! personality's `vfork` moves the parent's whole space to the child and
+//! back, so a space is never shared.)
 //!
 //! Soundness obligations: user code can reach only the regions of the
 //! space it runs in (the arch backend programs them into PMP/MPU before
 //! every entry, and nothing else is accessible), and a region is never
-//! freed while a space that maps it lives (regions are reference-counted
-//! segments). Kernel code never dereferences user pointers: `read`/`write`
+//! freed while the space that maps it lives (each region owns its
+//! segment). Kernel code never dereferences user pointers: `read`/`write`
 //! check that the whole range lies in the space's regions first.
 
 use crate::mem::frame::{self, Purpose, Segment, FRAME_SIZE};
@@ -99,9 +100,8 @@ impl SharedFrames {
     }
 }
 
-#[derive(Clone)]
 struct Region {
-    seg: Arc<Segment>,
+    seg: Segment,
     perm: Perm,
 }
 
@@ -144,7 +144,7 @@ impl VmSpace {
         let seg = frame::alloc_segment_aligned(len.div_ceil(FRAME_SIZE), PAGE_SIZE, Purpose::Other)
             .ok_or(VmError::OutOfMemory)?;
         let start = seg.start();
-        self.regions.insert(start, Region { seg: Arc::new(seg), perm });
+        self.regions.insert(start, Region { seg, perm });
         if self.runs().count() > MAX_RUNS {
             self.regions.remove(&start);
             return Err(VmError::TooManyRegions);
@@ -210,22 +210,10 @@ impl VmSpace {
         Ok(())
     }
 
-    /// The same regions, for vfork(): parent and child share memory until
-    /// the child execs or exits (the parent does not run meanwhile).
-    pub fn share(&self) -> VmSpace {
-        VmSpace { regions: self.regions.clone() }
-    }
-
-    /// (private, shared) bytes, in Linux pages rounded up.
+    /// (private, shared) bytes, in Linux pages rounded up. Nothing is
+    /// shared without an MMU.
     pub fn resident(&self) -> (usize, usize) {
-        let (mut own, mut shared) = (0usize, 0usize);
-        for r in self.regions.values() {
-            if Arc::strong_count(&r.seg) == 1 {
-                own += r.seg.len();
-            } else {
-                shared += r.seg.len();
-            }
-        }
-        (own.div_ceil(PAGE_SIZE), shared.div_ceil(PAGE_SIZE))
+        let own: usize = self.regions.values().map(|r| r.seg.len()).sum();
+        (own.div_ceil(PAGE_SIZE), 0)
     }
 }

@@ -90,11 +90,17 @@ ifneq ($(filter $(ARCH),$(LINUX_ARCHES)),)
 endif
 ifneq ($(filter $(ARCH),$(MICRO_LINUX_ARCHES)),)
 	$(MAKE) --no-print-directory ARCH=$(ARCH) LINUX=1 kernel
+	sh tools/build-micro-userland.sh
 	sh tools/mkinitramfs.sh $(ARCH)
 	python3 tools/micro_linux_test.py --arch $(ARCH)
 endif
 
+# The micro initramfs gets musl and BusyBox (NOMMU) built from source:
+# downloaded once into build/deps, checksummed, then cached.
 initramfs:
+ifneq ($(filter $(ARCH),$(MICRO_LINUX_ARCHES)),)
+	sh tools/build-micro-userland.sh
+endif
 	sh tools/mkinitramfs.sh $(ARCH)
 
 INITRD := build/$(ARCH)/initramfs.cpio
@@ -139,8 +145,10 @@ test-all: all-arches
 	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel && \
 	    sh tools/mkinitramfs.sh $$a && python3 tools/linux_test.py --arch $$a || exit 1; done
 	for a in $(MICRO_LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a LINUX=1 kernel && \
-	    sh tools/mkinitramfs.sh $$a && python3 tools/micro_linux_test.py --arch $$a || exit 1; done
+	    sh tools/build-micro-userland.sh && sh tools/mkinitramfs.sh $$a && \
+	    python3 tools/micro_linux_test.py --arch $$a || exit 1; done
 
+# Keeps build/deps (downloaded musl and BusyBox sources).
 clean:
 	cargo clean
-	rm -rf build
+	if [ -d build ]; then find build -mindepth 1 -maxdepth 1 ! -name deps -exec rm -r {} +; fi

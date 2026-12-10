@@ -1,0 +1,51 @@
+#!/bin/sh
+# C compiler for Linux programs on Sunbeam-M (RV32, no MMU): GCC's
+# bare-metal riscv64-unknown-elf (rv32imac/ilp32 multilib) against musl,
+# linked static-PIE by ld.lld, since that GCC's own linker cannot do PIE.
+#
+#   MUSL=<musl prefix> rv32-musl-cc [gcc arguments]
+set -e
+: "${MUSL:?set MUSL to the musl install prefix}"
+GCC="riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32"
+link=1
+for a in "$@"; do
+    case "$a" in -c|-S|-E|-M|-MM) link=0 ;; esac
+done
+if [ $link = 0 ] || [ $# = 0 ]; then
+    exec $GCC -fPIE -mno-relax -D__linux__ -D__linux -Dlinux -D__unix__ -D__unix -Dunix -D__gnu_linux__ -nostdinc -isystem "$MUSL/include" \
+        -isystem "$($GCC -print-file-name=include)" "$@"
+fi
+# Link: compile any sources first, then hand objects and libraries to ld.lld.
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+srcs=""; out=a.out; objs=""; ldargs=""; cflags=""; n=0; nostart=0; nolibs=0; reloc=0
+while [ $# -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+        -o) out="$1"; shift ;;
+        -o*) out="${a#-o}" ;;
+        *.c) srcs="$srcs $a" ;;
+        -Wl,*) ldargs="$ldargs $(echo "${a#-Wl,}" | tr ',' ' ')" ;;
+        -l*|-L*|*.o|*.a) ldargs="$ldargs $a" ;;
+        -nostartfiles) nostart=1 ;;
+        -nostdlib) nostart=1; nolibs=1 ;;
+        -r) reloc=1 ;;
+        -T) ldargs="$ldargs -T $1"; shift ;;
+        -include|-isystem) cflags="$cflags $a $1"; shift ;;
+        -O*|-W*|-f*|-D*|-U*|-I*|-g*|-std=*) cflags="$cflags $a" ;;
+        *) ;;  # -static, -pie, -m...: the link below is always static-PIE
+    esac
+done
+for c in $srcs; do
+    n=$((n+1)); "$0" -c $cflags "$c" -o "$tmp/$n.o"; objs="$objs $tmp/$n.o"
+done
+if [ $reloc = 1 ]; then  # partial link (kbuild's built-in.o)
+    ld.lld -m elf32lriscv -r -o "$out" $objs $ldargs
+    exit
+fi
+libs="--start-group -lc $($GCC -print-libgcc-file-name) --end-group"
+[ $nolibs = 1 ] && libs=""
+start="$MUSL/lib/rcrt1.o $MUSL/lib/crti.o"; end="$MUSL/lib/crtn.o"
+[ $nostart = 1 ] && { start=""; end=""; }
+ld.lld -m elf32lriscv -static -pie --no-dynamic-linker -z text -z noexecstack \
+    -L"$MUSL/lib" -o "$out" $start $objs $ldargs \
+    $libs $end

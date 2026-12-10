@@ -126,8 +126,9 @@ out = sh("hello | head -1")
 check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
 out = sh("ps")
 check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
-out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1")
-check("Name:\tcat" in out and "MemTotal:" in out, "/proc/self and /proc/meminfo", out)
+out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")
+check("Name:\tcat" in out and "MemTotal:" in out and "-> /bin/busybox" in out,
+      "/proc/self, /proc/meminfo, /proc/self/exe (the binary, also for #! scripts)", out)
 out = sh("nosuchcmd")
 check("not found" in out, "missing command reported", out)
 

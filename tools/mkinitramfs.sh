@@ -37,6 +37,21 @@ if [ "$ARCH" = riscv32 ]; then
     cp "$OBJ/init" "$STAGE/init"
     cp "$OBJ/child" "$STAGE/bin/child"
     echo "Welcome to Sunbeam-M: Linux programs without an MMU." > "$STAGE/etc/motd"
+    # BusyBox and a musl program, when tools/build-micro-userland.sh has
+    # built them: /init hands the console to /bin/sh after its checks.
+    BB=${BUSYBOX:-$ROOT/build/$ARCH/busybox}
+    if [ -x "$BB" ] && [ -f "$ROOT/build/$ARCH/musl/lib/libc.a" ]; then
+        cp "$BB" "$STAGE/bin/busybox"
+        for app in sh echo printf test [ true false cat ls mkdir rm rmdir cp mv ln touch pwd \
+                   uname sleep seq wc head tail env date yes basename dirname expr stat uptime \
+                   free dmesg kill hostname grep egrep sed tr cut sort uniq od hexdump md5sum \
+                   sha256sum xargs find timeout ps mount chmod sync; do
+            ln -s busybox "$STAGE/bin/$app"
+        done
+        MUSL="$ROOT/build/$ARCH/musl" "$ROOT/tools/rv32-musl-cc" -Os -Wall \
+            -o "$OBJ/hello" "$SRC/hello.c"
+        riscv64-unknown-elf-strip -o "$STAGE/bin/hello" "$OBJ/hello"
+    fi
     mkdir -p "$(dirname "$OUT")"
     (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet > "$OUT")
     echo "initramfs ($ARCH): $(du -k "$OUT" | cut -f1) KiB -> $OUT"
