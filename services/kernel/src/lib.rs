@@ -11,11 +11,15 @@ extern crate alloc;
 pub mod drivers;
 mod sched;
 mod shell;
+#[cfg(target_arch = "x86_64")]
+pub mod vfs;
 
 use sbf::{bootchart, kprintln, task};
 
-/// Entry point, called by SBF once the framework is up.
-pub fn main() -> ! {
+/// Entry point, called by SBF once the framework is up. `init` starts a
+/// personality's first process; it returns false if there is nothing to
+/// run (then the kernel shell gets the console).
+pub fn main(init: fn() -> bool) -> ! {
     task::set_policy(&sched::ROUND_ROBIN).expect("scheduler policy");
     bootchart::mark("core services");
 
@@ -27,6 +31,13 @@ pub fn main() -> ! {
     }
     bootchart::mark("boot-path drivers");
 
-    task::spawn("shell", shell::run).expect("spawn shell");
+    if !init() {
+        start_shell();
+    }
     task::idle()
+}
+
+/// Starts the kernel shell on the console.
+pub fn start_shell() {
+    task::spawn("shell", shell::run).expect("spawn shell");
 }

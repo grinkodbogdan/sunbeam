@@ -54,6 +54,14 @@ pub(crate) fn parse(magic: u32, info: usize) -> BootData {
             b.add_region(0, lower, MemKind::Usable);
             b.add_region(0x10_0000, upper, MemKind::Usable);
         }
+        if flags & (1 << 3) != 0 && rd32(info + 20) > 0 {
+            let m = rd32(info + 24) as usize;
+            let (start, end) = (rd32(m) as u64, rd32(m + 4) as u64);
+            if end > start {
+                b.initrd = Some((start, end));
+                b.add_reserved(start, end - start);
+            }
+        }
         if flags & (1 << 2) != 0 {
             let mut p = rd32(info + 16) as usize;
             while b.cmdline_len < b.cmdline.len() {

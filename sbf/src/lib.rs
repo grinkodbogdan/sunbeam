@@ -37,3 +37,7 @@ pub mod profile;
 pub mod sync;
 pub mod task;
 pub mod time;
+#[cfg(target_arch = "x86_64")]
+pub mod user;
+#[cfg(target_arch = "x86_64")]
+pub mod vm;

@@ -123,13 +123,6 @@ pub(crate) unsafe fn wrmsr(msr: u32, v: u64) {
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack)) }
 }
 
-pub(crate) fn rdmsr(msr: u32) -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: reading the MSRs SBF uses (EFER, FS_BASE) has no side effects.
-    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack, nomem)) };
-    ((hi as u64) << 32) | lo as u64
-}
-
 pub(crate) fn read_cr3() -> usize {
     let v: usize;
     // SAFETY: reading CR3 has no side effects.

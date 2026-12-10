@@ -261,6 +261,22 @@ pub(crate) fn init() {
     *FRAMES.lock() = Some(bm);
 }
 
+/// Gives a firmware-reserved range back (boot modules after use).
+pub(crate) fn unreserve(start: u64, end: u64) {
+    if let Some(bm) = FRAMES.lock().as_mut() {
+        let first = start.div_ceil(FS).max(bm.base / FS);
+        let last = (end / FS).min(bm.base / FS + bm.nframes as u64);
+        for f in first..last {
+            let i = (f - bm.base / FS) as usize;
+            if bm.used(i) {
+                bm.set(i, false);
+                bm.stats.free += 1;
+                bm.stats.firmware = bm.stats.firmware.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// Allocates `frames` contiguous zeroed frames.
 pub fn alloc_segment(frames: usize, purpose: Purpose) -> Option<Segment> {
     if frames == 0 {

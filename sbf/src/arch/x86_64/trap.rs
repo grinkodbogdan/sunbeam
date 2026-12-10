@@ -1,6 +1,6 @@
 //! Rust side of trap handling (TRUSTED).
 
-use super::{cpu, pic};
+use super::{cpu, pic, user};
 use crate::trap;
 
 /// Must match the push order in trap.s.
@@ -22,8 +22,8 @@ pub(crate) struct TrapFrame {
     rdx: u64,
     rcx: u64,
     rax: u64,
-    vector: u64,
-    error: u64,
+    pub(crate) vector: u64,
+    pub(crate) error: u64,
     rip: u64,
     cs: u64,
     rflags: u64,
@@ -44,6 +44,7 @@ const NAMES: [&str; 32] = [
 // with a pointer to the frame it just pushed.
 #[unsafe(no_mangle)]
 extern "C" fn sbf_trap(f: &mut TrapFrame) {
+    let from_user = f.cs & 3 == 3;
     trap::enter();
     match f.vector {
         32..=47 => {
@@ -58,8 +59,17 @@ extern "C" fn sbf_trap(f: &mut TrapFrame) {
                 }
             }
             trap::exit();
-            trap::preempt_point(); // may switch tasks; we resume here later
+            if from_user {
+                user::preempt_from_user();
+            } else {
+                trap::preempt_point(); // may switch tasks; we resume here later
+            }
             return;
+        }
+        v if from_user && v != 2 => {
+            // Exception in user mode: hand it to the personality.
+            trap::exit();
+            user::exception(f)
         }
         3 => crate::kprintln!("[sbf] breakpoint at rip={:#x}, resuming", f.rip),
         2 => crate::kprintln!("[sbf] NMI at rip={:#x}", f.rip),
@@ -75,4 +85,16 @@ extern "C" fn sbf_trap(f: &mut TrapFrame) {
         }
     }
     trap::exit();
+}
+
+impl TrapFrame {
+    pub(crate) fn copy_to_user_regs(&self, r: &mut user::UserRegs) {
+        r.gpr = [
+            self.rax, self.rbx, self.rcx, self.rdx, self.rsi, self.rdi, self.rbp, self.r8, self.r9, self.r10,
+            self.r11, self.r12, self.r13, self.r14, self.r15,
+        ];
+        r.rip = self.rip;
+        r.rsp = self.rsp;
+        r.rflags = self.rflags;
+    }
 }

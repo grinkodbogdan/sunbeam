@@ -7,16 +7,19 @@ pub(crate) mod cpu;
 mod gdt;
 mod idt;
 mod multiboot;
+pub(crate) mod paging;
 mod pic;
 mod pit;
 pub(crate) mod power;
 mod trap;
+pub(crate) mod user;
 
 use crate::platform::{DeviceDesc, DeviceKind, RegSpace};
 
 core::arch::global_asm!(include_str!("boot.s"));
 core::arch::global_asm!(include_str!("trap.s"));
 core::arch::global_asm!(include_str!("switch.s"));
+core::arch::global_asm!(include_str!("user.s"));
 
 pub(crate) const NAME: &str = "x86-64";
 /// boot.s direct-maps the first 4 GiB of physical memory.
@@ -60,6 +63,7 @@ pub(crate) fn init_cpu() {
     gdt::init();
     idt::init();
     pic::init();
+    user::init();
     // Drop the boot identity map: the lower half now belongs to user space.
     let pml4 = crate::mem::phys_to_virt(kernel_root()) as *mut u64;
     // SAFETY: we run from the higher half on the boot stack; nothing uses

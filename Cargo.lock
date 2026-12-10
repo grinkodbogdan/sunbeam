@@ -12,6 +12,7 @@ version = "0.1.0"
 dependencies = [
  "sbf",
  "sunbeam-kernel",
+ "sunbeam-linux",
 ]
 
 [[package]]
@@ -19,4 +20,12 @@ name = "sunbeam-kernel"
 version = "0.1.0"
 dependencies = [
  "sbf",
+]
+
+[[package]]
+name = "sunbeam-linux"
+version = "0.1.0"
+dependencies = [
+ "sbf",
+ "sunbeam-kernel",
 ]

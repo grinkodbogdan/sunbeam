@@ -1,0 +1,117 @@
+//! Pipes: a bounded byte queue between a read end and a write end.
+
+use super::errno::*;
+use super::Result;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use sbf::sync::SpinLock;
+use sbf::task::WaitQueue;
+
+pub const CAPACITY: usize = 4096;
+
+struct State {
+    data: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+pub struct Pipe {
+    state: SpinLock<State>,
+    readable: WaitQueue,
+    writable: WaitQueue,
+}
+
+impl Pipe {
+    /// A pipe with one reader and one writer reference.
+    pub fn new() -> Arc<Pipe> {
+        Arc::new(Pipe {
+            state: SpinLock::new(State { data: VecDeque::new(), readers: 1, writers: 1 }),
+            readable: WaitQueue::new(),
+            writable: WaitQueue::new(),
+        })
+    }
+
+    pub fn add_reader(&self) {
+        self.state.lock().readers += 1;
+    }
+    pub fn add_writer(&self) {
+        self.state.lock().writers += 1;
+    }
+    pub fn drop_reader(&self) {
+        self.state.lock().readers -= 1;
+        self.writable.wake_all();
+    }
+    pub fn drop_writer(&self) {
+        self.state.lock().writers -= 1;
+        self.readable.wake_all();
+    }
+
+    /// Data waiting, or end of file.
+    pub fn read_ready(&self) -> bool {
+        let s = self.state.lock();
+        !s.data.is_empty() || s.writers == 0
+    }
+
+    pub fn write_ready(&self) -> bool {
+        let s = self.state.lock();
+        s.data.len() < CAPACITY || s.readers == 0
+    }
+
+    /// Blocks until data or EOF; `interrupted` aborts the wait (signals).
+    pub fn read(&self, buf: &mut [u8], nonblock: bool, interrupted: &dyn Fn() -> bool) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            {
+                let mut s = self.state.lock();
+                if !s.data.is_empty() {
+                    let n = buf.len().min(s.data.len());
+                    for b in buf.iter_mut().take(n) {
+                        *b = s.data.pop_front().unwrap_or(0);
+                    }
+                    drop(s);
+                    self.writable.wake_all();
+                    return Ok(n);
+                }
+                if s.writers == 0 {
+                    return Ok(0);
+                }
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if interrupted() {
+                return Err(EINTR);
+            }
+            self.readable.wait_until(|| self.read_ready() || interrupted());
+        }
+    }
+
+    pub fn write(&self, data: &[u8], nonblock: bool, interrupted: &dyn Fn() -> bool) -> Result<usize> {
+        let mut done = 0;
+        while done < data.len() {
+            {
+                let mut s = self.state.lock();
+                if s.readers == 0 {
+                    return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                }
+                while done < data.len() && s.data.len() < CAPACITY {
+                    s.data.push_back(data[done]);
+                    done += 1;
+                }
+            }
+            self.readable.wake_all();
+            if done < data.len() {
+                if nonblock {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                if interrupted() {
+                    return if done > 0 { Ok(done) } else { Err(EINTR) };
+                }
+                self.writable.wait_until(|| self.write_ready() || interrupted());
+            }
+        }
+        Ok(done)
+    }
+}

@@ -118,6 +118,8 @@ pub struct BootData {
     /// Timer counter frequency from firmware (RISC-V timebase), if given.
     pub(crate) timebase_hz: u64,
     pub(crate) poweroff: PowerOff,
+    /// Initial RAM disk (boot module), physical range.
+    pub(crate) initrd: Option<(u64, u64)>,
 }
 
 #[allow(dead_code)]
@@ -140,6 +142,7 @@ impl BootData {
             timer_base: 0,
             timebase_hz: 0,
             poweroff: PowerOff::None,
+            initrd: None,
         }
     }
 
@@ -290,4 +293,39 @@ pub fn claim(index: usize) -> Result<Device, ClaimError> {
         arch::console::retire_early();
     }
     Ok(Device { index, kind: desc.kind, regs, irq, reg_shift: desc.reg_shift })
+}
+
+/// The initial RAM disk the boot loader provided. Its frames stay
+/// reserved until [`Initrd::release`].
+pub struct Initrd {
+    phys: usize,
+    len: usize,
+}
+
+impl Initrd {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the range was loaded by the boot loader, is reserved in
+        // the frame allocator (nobody else owns it) and stays so until
+        // release(), which consumes self and so ends this borrow.
+        unsafe { core::slice::from_raw_parts(crate::mem::phys_to_virt(self.phys) as *const u8, self.len) }
+    }
+
+    /// Returns the RAM disk's frames to the allocator.
+    pub fn release(self) {
+        crate::mem::frame::unreserve(self.phys as u64, (self.phys + self.len) as u64);
+    }
+}
+
+/// Takes the initial RAM disk, once.
+pub fn take_initrd() -> Option<Initrd> {
+    let (start, end) = PLATFORM.lock().initrd.take()?;
+    Some(Initrd { phys: start as usize, len: (end - start) as usize })
 }

@@ -108,3 +108,9 @@ impl<T> Drop for SpinLockGuard<'_, T> {
         self.lock.locked.store(false, Ordering::Release);
     }
 }
+
+impl<T: core::fmt::Display> core::fmt::Display for SpinLockGuard<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(f)
+    }
+}

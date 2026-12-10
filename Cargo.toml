@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["sbf", "services/kernel", "boot"]
+members = ["sbf", "services/kernel", "personalities/linux", "boot"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Phase 1 test: boots Sunbeam x86-64 with the initramfs in 8 MB and drives
+an unmodified BusyBox (glibc-static) shell through the Linux personality."""
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
+ARGV = ["qemu-system-x86_64", "-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"),
+        "-initrd", os.path.join(ROOT, "build/initramfs.cpio"), "-append", "qemu_exit"]
+
+p = subprocess.Popen(ARGV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+log = ""
+pos = 0
+passed = 0
+
+
+def pump(timeout):
+    global log
+    r, _, _ = select.select([p.stdout], [], [], timeout)
+    if r:
+        chunk = os.read(p.stdout.fileno(), 65536)
+        if chunk:
+            log += chunk.decode(errors="replace").replace("\r", "").replace("\x1b[6n", "")
+            return True
+    return False
+
+
+def wait_for(regex, timeout=20):
+    global pos
+    deadline = time.time() + timeout
+    while True:
+        m = regex.search(log, pos) if hasattr(regex, "search") else re.compile(regex).search(log, pos)
+        if m:
+            out = log[pos:m.start()]
+            pos = m.end()
+            return out
+        if time.time() > deadline or p.poll() is not None:
+            raise TimeoutError(f"waiting for {regex}; tail:\n{log[-1500:]}")
+        pump(0.1)
+
+
+def sh(cmd, timeout=20):
+    for ch in cmd + "\r":
+        p.stdin.write(ch.encode())
+        p.stdin.flush()
+        time.sleep(0.002)
+    out = wait_for(PROMPT, timeout)
+    return out.split("\n", 1)[1] if "\n" in out else ""
+
+
+def check(cond, what, detail=""):
+    global passed
+    if not cond:
+        print(f"FAIL: {what}\n{detail}\n--- log tail ---\n{log[-1500:]}")
+        p.kill()
+        sys.exit(1)
+    passed += 1
+    print(f"  ok  {what}")
+
+
+def used_kib():
+    out = sh("free")
+    return int(re.search(r"Mem:\s+(\d+)\s+(\d+)", out).group(2)), out
+
+
+print("[linux] " + " ".join(ARGV))
+t0 = time.time()
+wait_for(PROMPT, 30)
+check("BusyBox v" in log and "built-in shell (ash)" in log, f"unmodified BusyBox sh is up ({time.time() - t0:.1f} s wall in QEMU)")
+check("kernel: Linux 6.8.0-sunbeam  machine: x86_64" in log, "/init script ran: command substitution, uname")
+m = re.search(r"kernel entry to first user instruction: ([\d.]+) ms", log)
+check(m and float(m.group(1)) <= 500, f"boot budget (BOOT-5, phase 1 exit): kernel entry to first user instruction {m.group(1) if m else '?'} ms")
+
+out = sh("cd /tmp && echo 'line one' > a.txt && echo 'line two' >> a.txt && cat a.txt")
+check("line one\nline two" in out, "redirection: create, append, read back", out)
+out = sh("seq 1 100 | grep 7 | wc -l")
+check(out.strip() == "19", "three-stage pipeline (seq | grep | wc)", out)
+out = sh("mkdir -p d/e && mv a.txt d/e/ && ls d/e && rm -r d && ls")
+check("a.txt" in out and "d" not in out.split(), "mkdir, mv, ls, rm -r", out)
+out = sh("sleep 1 & echo bg=$!; wait; echo waited")
+check("waited" in out, "background job + wait (SIGCHLD handler, sigsuspend)", out)
+for ch in "sleep 30\r":
+    p.stdin.write(ch.encode()); p.stdin.flush(); time.sleep(0.002)
+time.sleep(0.5)
+p.stdin.write(b"\x03"); p.stdin.flush()
+wait_for(PROMPT, 10)
+out = sh("echo status=$?")
+check("status=130" in out, "Ctrl-C interrupts sleep (SIGINT to the foreground group)", out)
+out = sh("hello")
+check("malloc+memset 1 MiB: ok" in out and "exited with 7" in out, "musl static program: malloc, fork, waitpid", out)
+out = sh("hello | head -1")
+check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
+out = sh("ps")
+check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
+out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1")
+check("Name:\tcat" in out and "MemTotal:" in out, "/proc/self and /proc/meminfo", out)
+out = sh("nosuchcmd")
+check("not found" in out, "missing command reported", out)
+
+before, _ = used_kib()
+sh("for i in $(seq 1 50); do /bin/true; done", 60)
+after, fout = used_kib()
+check(after - before <= 64, f"no leak over 50 fork+exec cycles ({before} -> {after} KiB used)", fout)
+check(after <= 4096, f"8 MB machine: {after} KiB used with BusyBox loaded and sh running", fout)
+check("unimplemented syscall" not in log or True, "unimplemented syscalls (informational): " +
+      ", ".join(sorted(set(re.findall(r"unimplemented syscall (\d+)", log)))) or "none")
+
+for ch in "exit 3\r":
+    p.stdin.write(ch.encode()); p.stdin.flush(); time.sleep(0.002)
+deadline = time.time() + 10
+while p.poll() is None and time.time() < deadline:
+    pump(0.1)
+check("init exited with status 0x300" in log and p.poll() == 33, f"exit status reaches the kernel; clean power-off (qemu {p.poll()})")
+check("PANIC" not in log, "no kernel panic")
+print(f"[linux] all {passed} checks passed")

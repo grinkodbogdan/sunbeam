@@ -33,6 +33,12 @@ impl Write for Out {
     }
 }
 
+/// Writes raw bytes to the console (for terminal emulation in personalities).
+pub fn write_bytes(bytes: &[u8]) {
+    let _serialize = OUT.lock();
+    emit(bytes);
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     let _serialize = OUT.lock();

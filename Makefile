@@ -37,7 +37,7 @@ KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
-.PHONY: all check kernel run test all-arches test-all size clean
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash
 
 all: check kernel
 
@@ -67,6 +67,18 @@ ifeq ($(ARCH),esp32c3)
 else
 	python3 tools/qemu_test.py --arch $(ARCH)
 endif
+ifeq ($(ARCH),x86_64)
+	sh tools/mkinitramfs.sh
+	python3 tools/linux_test.py
+endif
+
+initramfs:
+	sh tools/mkinitramfs.sh
+
+linux: all initramfs
+	qemu-system-x86_64 -m 8M -display none -serial stdio -no-reboot \
+	    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel build/x86_64/sunbeam.bin \
+	    -initrd build/initramfs.cpio -append qemu_exit
 
 flash: all
 	espflash flash --chip $(ARCH) --monitor $(OUT)/sunbeam
@@ -77,6 +89,8 @@ all-arches: check
 test-all: all-arches
 	for a in x86_64 riscv64 aarch64 cortex-m riscv32; do python3 tools/qemu_test.py --arch $$a || exit 1; done
 	python3 tools/esp32c3_test.py
+	sh tools/mkinitramfs.sh
+	python3 tools/linux_test.py
 
 clean:
 	cargo clean

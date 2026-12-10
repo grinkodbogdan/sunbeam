@@ -7,6 +7,62 @@ numbers (ARCH-1, FW-2, ...) are unchanged.
 One trusted core (SBF) plus safe-Rust services boot on five
 architectures, from PCs to phones to microcontrollers:
 
+## Linux programs run on Sunbeam (phase 1)
+
+On x86-64, the **Linux personality** runs unmodified static Linux binaries:
+Ubuntu's own `busybox` (glibc) and musl programs. They run in 8 MB of RAM,
+on SBF's `VmSpace` and `user::run`, with the personality written in safe
+Rust only.
+
+```
+make ARCH=x86_64 && make linux        # boots to a BusyBox shell
+```
+
+```
+sunbeam:~# seq 1 100 | grep 7 | wc -l
+19
+sunbeam:~# sleep 1 & wait; echo done
+done
+sunbeam:~# free
+              total        used        free
+Mem:           7672        3044        4628
+```
+
+| Phase 1 exit criterion (spec section 11) | Result |
+|---|---|
+| Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl programs |
+| Boot budget met on QEMU x86-64 | **39.6 ms** from kernel entry to the first user instruction (initramfs unpack included) |
+
+`tools/linux_test.py` runs 18 checks, including no memory growth over
+50 fork+exec cycles. No unimplemented syscall is hit in the test session.
+
+What the personality provides (`personalities/linux`, ~2,300 lines, no
+`unsafe`):
+
+* **Processes:** fork/vfork/clone (no threads yet), execve (static ELF,
+  static-PIE, `#!` scripts), wait4, process groups and sessions.
+* **Memory:** program text is shared read-only from the RAM file system's
+  frames, so every BusyBox process shares one copy of its 2 MB. Data is
+  private. Stack, heap (brk) and mmap are demand-paged.
+* **Signals:** real delivery with rt_sigframe and rt_sigreturn, masks,
+  sigsuspend, SA_RESTART, and SIGCHLD/SIGPIPE/SIGINT behaving as on Linux.
+* **Files:** about 110 syscalls in total, covering files and directories,
+  pipes, a tty with termios (canonical and raw), poll, and `/proc` (`ps`,
+  `free`, `/proc/self`).
+
+SBF additions for user mode (x86-64, trusted):
+
+* Higher-half kernel with a direct map.
+* 4-level page tables, with NX, SMEP and SMAP when the CPU has them.
+* `VmSpace` with shared frames and fork.
+* `user::run`, which returns on a syscall or fault. FPU state, TLS and
+  the address space are saved across preemption in ring 3.
+
+The VFS (`services/kernel/src/vfs`) is a core service, so the NT
+personality can share it later.
+
+## Targets
+
 | Target | Profile | Board (QEMU) | Kernel RAM at shell | Code | Boot to shell | Checks |
 |---|---|---|---|---|---|---|
 | x86-64 (PCs) | Sunbeam | PC, Multiboot, 8 MB | 204 KiB | 41 KB | ~7 ms | 15/15 |
@@ -106,15 +162,16 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 | HW-2 page tables specified in SPARK | not yet (fixed boot-time identity maps) |
 | HW-3 weak-memory litmus tests | not yet (AArch64 and RISC-V boot, but no litmus suite) |
 | BOOT-4 own EFI executable | not yet (Multiboot on PCs) |
-| Phase 1: Linux personality (user mode, syscalls, VFS) | **next** |
+| Phase 1: Linux personality (user mode, syscalls, VFS) | **done on x86-64**: BusyBox in 8 MB, 39.6 ms to first user instruction |
+| Phase 1 on AArch64 / RISC-V | next: needs their VmSpace (page tables) and `user::run` backends |
 
 ## Known limitations
 
 * One CPU per system. SMP needs per-CPU run queues; `reschedule` relies
   on a single CPU.
-* No user mode yet. Kernel memory is identity-mapped with no W^X or
-  guard pages. Task stack overflow is detected by a canary check on each
-  switch.
+* User mode exists only on x86-64 so far. The kernel's own memory has
+  no W^X or guard pages yet; task stack overflow is detected by a canary
+  check on each switch.
 * x86-64 still uses the legacy PIC/PIT and a fixed COM1 entry, instead
   of x2APIC and ACPI discovery.
 * On Cortex-M the cycle counter starts with SysTick, so the boot chart
@@ -122,10 +179,12 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 
 ## Next steps
 
-1. Linux personality (phase 1): VmSpace with Sv39, AArch64 and x86-64
-   page tables, user mode, `UserPtr`, the first syscalls, and an
-   initramfs.
-2. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
-3. Sunbeam-M: MPU/PMP stack guards (M-6), tickless idle (M-10), and a first
-   real board.
-4. SMP bring-up (PSCI CPU_ON, SBI HSM, x86 INIT-SIPI).
+1. Linux personality on AArch64 (phones) and RISC-V: page tables and
+   `user::run` for those backends; the personality is architecture-neutral
+   apart from syscall numbers and the signal frame.
+2. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
+   more of /proc and /dev.
+3. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
+4. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
+   idle.
+5. SMP bring-up.

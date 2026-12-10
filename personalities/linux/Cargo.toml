@@ -1,0 +1,10 @@
+[package]
+name = "sunbeam-linux"
+description = "Linux personality: runs unmodified static Linux binaries. Safe Rust only (PERS-1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sbf = { path = "../../sbf" }
+sunbeam-kernel = { path = "../../services/kernel" }

@@ -44,10 +44,8 @@ static SBF_TSS: SyncCell<Tss> = SyncCell::new(Tss {
 });
 static GDT: SyncCell<[u64; 7]> = SyncCell::new([0; 7]);
 
-/// Segment selectors. User data precedes user code so SYSRET-style
-/// layouts (STAR) stay possible.
-pub(crate) const USER_DS: u64 = 0x18 | 3;
-pub(crate) const USER_CS: u64 = 0x20 | 3;
+// Selectors: 0x08 kernel code, 0x10 kernel data, 0x18 user data,
+// 0x20 user code (user.s pushes 0x1b / 0x23), 0x28 TSS.
 static IST_STACKS: SyncCell<IstStacks> = SyncCell::new(IstStacks([[0; IST_SIZE]; 2]));
 
 pub(crate) fn init() {

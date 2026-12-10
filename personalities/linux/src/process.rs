@@ -1,0 +1,424 @@
+//! Linux processes on SBF tasks.
+
+use crate::fd::FdTable;
+use crate::mm::{page_down, Mm};
+use crate::signal::{self, SigAction, SIGCHLD};
+use crate::{elf, syscall, tty};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use sbf::kprintln;
+use sbf::sync::SpinLock;
+use sbf::task::{self, WaitQueue};
+use sbf::user::{self, Exit, UserContext};
+use sbf::vm::{VmSpace, PAGE_SIZE};
+use sunbeam_kernel::vfs::errno::*;
+
+pub use crate::signal::NSIG;
+pub const SIGINT: u32 = 2;
+pub const SIGQUIT: u32 = 3;
+pub const SIGILL: u32 = 4;
+pub const SIGFPE: u32 = 8;
+pub const SIGSEGV: u32 = 11;
+pub const SIGPIPE: u32 = 13;
+
+/// Shared, externally visible state of a process (in the process table).
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: SpinLock<u32>,
+    pub pgid: SpinLock<u32>,
+    pub sid: SpinLock<u32>,
+    pub name: SpinLock<String>,
+    /// Wait status once the process has exited (zombie).
+    pub status: SpinLock<Option<i32>>,
+    /// argv joined with NULs (/proc/<pid>/cmdline).
+    pub cmdline: SpinLock<String>,
+    /// (virtual size, resident) in KiB, refreshed by the process itself.
+    pub mem_kb: SpinLock<(usize, usize)>,
+    pub pending: SpinLock<u64>,
+    pub blocked: SpinLock<u64>,
+    pub actions: SpinLock<[SigAction; NSIG]>,
+}
+
+impl ProcInfo {
+    /// A signal is waiting to be delivered: blocking calls return EINTR.
+    pub fn killed(&self) -> bool {
+        signal::deliverable(self) != 0
+    }
+}
+
+static PROCS: SpinLock<BTreeMap<u32, Arc<ProcInfo>>> = SpinLock::new(BTreeMap::new());
+/// Kernel task -> Linux pid, for /proc/self.
+static TASK_PID: SpinLock<BTreeMap<u32, u32>> = SpinLock::new(BTreeMap::new());
+
+pub fn current_pid() -> Option<u32> {
+    TASK_PID.lock().get(&task::current().as_u32()).copied()
+}
+static NEXT_PID: SpinLock<u32> = SpinLock::new(1);
+/// Woken whenever a process exits or a signal arrives.
+pub static EVENTS: WaitQueue = WaitQueue::new();
+
+pub fn lookup(pid: u32) -> Option<Arc<ProcInfo>> {
+    PROCS.lock().get(&pid).cloned()
+}
+
+pub fn all() -> Vec<Arc<ProcInfo>> {
+    PROCS.lock().values().cloned().collect()
+}
+
+fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAction; NSIG], blocked: u64) -> Arc<ProcInfo> {
+    let pid = {
+        let mut n = NEXT_PID.lock();
+        let p = *n;
+        *n += 1;
+        p
+    };
+    let info = Arc::new(ProcInfo {
+        pid,
+        ppid: SpinLock::new(ppid),
+        pgid: SpinLock::new(pgid.unwrap_or(pid)),
+        sid: SpinLock::new(if sid == 0 { pid } else { sid }),
+        name: SpinLock::new(String::from(name)),
+        status: SpinLock::new(None),
+        cmdline: SpinLock::new(String::new()),
+        mem_kb: SpinLock::new((0, 0)),
+        pending: SpinLock::new(0),
+        blocked: SpinLock::new(blocked),
+        actions: SpinLock::new(actions),
+    });
+    PROCS.lock().insert(pid, info.clone());
+    info
+}
+
+pub fn signal(target: &ProcInfo, sig: u32) {
+    signal::send(target, sig);
+}
+
+pub fn signal_group(pgid: u32, sig: u32) -> usize {
+    let targets: Vec<_> = all().into_iter().filter(|p| *p.pgid.lock() == pgid).collect();
+    for p in &targets {
+        signal(p, sig);
+    }
+    targets.len()
+}
+
+/// The private half of a process: owned by its task.
+pub struct Thread {
+    pub info: Arc<ProcInfo>,
+    pub space: VmSpace,
+    pub ctx: UserContext,
+    pub mm: Mm,
+    pub fds: FdTable,
+    pub cwd: String,
+    pub umask: u32,
+    pub clear_child_tid: usize,
+    /// Mask to restore after a handler interrupted rt_sigsuspend.
+    pub restore_mask: Option<u64>,
+}
+
+pub enum Action {
+    Return(isize),
+    /// execve replaced the image; do not touch the new registers.
+    Replaced,
+    Exit(i32),
+}
+
+impl Thread {
+    /// Makes sure [addr, addr+len) is mapped (faulting pages in).
+    fn ensure(&mut self, addr: usize, len: usize, write: bool) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(EFAULT)?;
+        let mut p = page_down(addr);
+        while p < end {
+            match self.space.perm_at(p) {
+                Some(perm) if write && !perm.write => return Err(EFAULT),
+                Some(_) => {}
+                None => {
+                    if !self.mm.fault(&mut self.space, p, write) {
+                        return Err(EFAULT);
+                    }
+                }
+            }
+            p += PAGE_SIZE;
+        }
+        Ok(())
+    }
+
+    pub fn read_mem(&mut self, addr: usize, len: usize) -> Result<Vec<u8>, Errno> {
+        if len > 64 << 20 {
+            return Err(EINVAL);
+        }
+        self.ensure(addr, len, false)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        v.resize(len, 0);
+        self.space.read(addr, &mut v).map_err(|_| EFAULT)?;
+        Ok(v)
+    }
+
+    pub fn write_mem(&mut self, addr: usize, data: &[u8]) -> Result<(), Errno> {
+        self.ensure(addr, data.len(), true)?;
+        self.space.write(addr, data).map_err(|_| EFAULT)
+    }
+
+    pub fn read_u64(&mut self, addr: usize) -> Result<u64, Errno> {
+        let b = self.read_mem(addr, 8)?;
+        Ok(u64::from_le_bytes(b.try_into().map_err(|_| EFAULT)?))
+    }
+
+    pub fn write_u64(&mut self, addr: usize, v: u64) -> Result<(), Errno> {
+        self.write_mem(addr, &v.to_le_bytes())
+    }
+
+    pub fn write_u32(&mut self, addr: usize, v: u32) -> Result<(), Errno> {
+        self.write_mem(addr, &v.to_le_bytes())
+    }
+
+    /// A NUL-terminated string from user memory (at most `max` bytes).
+    pub fn read_cstr(&mut self, addr: usize, max: usize) -> Result<String, Errno> {
+        let mut out = Vec::new();
+        let mut a = addr;
+        loop {
+            let chunk = (PAGE_SIZE - a % PAGE_SIZE).min(max + 1 - out.len());
+            let bytes = self.read_mem(a, chunk)?;
+            if let Some(i) = bytes.iter().position(|&b| b == 0) {
+                out.extend_from_slice(&bytes[..i]);
+                return String::from_utf8(out).map_err(|_| EINVAL);
+            }
+            out.extend_from_slice(&bytes);
+            if out.len() > max {
+                return Err(ENAMETOOLONG);
+            }
+            a += chunk;
+        }
+    }
+
+    /// NULL-terminated array of string pointers (argv / envp).
+    pub fn read_str_array(&mut self, addr: usize) -> Result<Vec<String>, Errno> {
+        let mut v = Vec::new();
+        if addr == 0 {
+            return Ok(v);
+        }
+        for i in 0..4096 {
+            let p = self.read_u64(addr + 8 * i)? as usize;
+            if p == 0 {
+                return Ok(v);
+            }
+            v.push(self.read_cstr(p, 128 * 1024)?);
+        }
+        Err(E2BIG)
+    }
+
+    pub fn abs_path(&self, p: &str) -> String {
+        sunbeam_kernel::vfs::normalize(&self.cwd, p)
+    }
+
+    pub fn refresh_stats(&self) {
+        let (own, shared) = self.space.resident();
+        let vsz: usize = self.mm.vmas.iter().map(|v| v.end - v.start).sum();
+        *self.info.mem_kb.lock() = (vsz / 1024, (own + shared) * PAGE_SIZE / 1024);
+    }
+
+    /// The process main loop: run user code, handle what comes back.
+    fn run(mut self) {
+        TASK_PID.lock().insert(task::current().as_u32(), self.info.pid);
+        self.refresh_stats();
+        if self.info.pid == 1 {
+            sbf::bootchart::mark("first userspace");
+            let us = sbf::time::uptime_us();
+            kprintln!("[linux] kernel entry to first user instruction: {}.{:03} ms (budget 500 ms)", us / 1000, us % 1000);
+        }
+        let mut calls: u32 = 0;
+        loop {
+            calls = calls.wrapping_add(1);
+            if calls % 32 == 0 {
+                self.refresh_stats();
+            }
+            if let Some(status) = signal::deliver(&mut self) {
+                return self.exit(status & 0x7F);
+            }
+            match user::run(&self.space, &mut self.ctx) {
+                Exit::Syscall => match syscall::dispatch(&mut self) {
+                    Action::Return(v) => {
+                        let nr = self.ctx.syscall_number();
+                        if v == -(EINTR as isize) && syscall::restartable(nr) && signal::restartable(&self.info) {
+                            // SA_RESTART: re-execute the syscall after the handler.
+                            let pc = self.ctx.pc();
+                            self.ctx.set_pc(pc - 2);
+                        } else {
+                            self.ctx.set_return(v as usize);
+                        }
+                    }
+                    Action::Replaced => {}
+                    Action::Exit(status) => return self.exit(status),
+                },
+                Exit::PageFault { addr, write, .. } => {
+                    if !self.mm.fault(&mut self.space, addr, write) {
+                        self.report("segmentation fault", addr);
+                        return self.exit(SIGSEGV as i32);
+                    }
+                }
+                Exit::Exception { vector, pc } => {
+                    let (what, sig) = match vector {
+                        0 => ("divide error", SIGFPE),
+                        6 => ("illegal instruction", SIGILL),
+                        _ => ("general protection fault", SIGSEGV),
+                    };
+                    self.report(what, pc);
+                    return self.exit(sig as i32);
+                }
+            }
+        }
+    }
+
+    fn report(&self, what: &str, addr: usize) {
+        kprintln!("[linux] pid {} ({}): {} at {:#x}, pc {:#x}", self.info.pid, self.info.name.lock().as_str(), what, addr, self.ctx.pc());
+    }
+
+    /// Ends the process with a wait status.
+    pub fn exit(self, status: i32) {
+        let pid = self.info.pid;
+        if self.clear_child_tid != 0 {
+            // (glibc's CLONE_CHILD_CLEARTID: irrelevant without threads)
+        }
+        for p in all() {
+            if *p.ppid.lock() == pid {
+                *p.ppid.lock() = 1;
+            }
+        }
+        *self.info.status.lock() = Some(status);
+        let info = self.info.clone();
+        let parent = *info.ppid.lock();
+        TASK_PID.lock().remove(&task::current().as_u32());
+        drop(self); // closes files, frees the address space
+        if let Some(p) = lookup(parent) {
+            signal::send(&p, SIGCHLD);
+        }
+        EVENTS.wake_all();
+        if pid == 1 {
+            kprintln!("\n[linux] init exited with status {:#x}; powering off", status);
+            sbf::power::shutdown();
+        }
+        let _ = info;
+    }
+}
+
+fn start_thread(t: Thread) -> Result<u32, Errno> {
+    let pid = t.info.pid;
+    let name: &'static str = "linux";
+    task::spawn(name, move || t.run()).map_err(|_| {
+        PROCS.lock().remove(&pid);
+        ENOMEM
+    })?;
+    Ok(pid)
+}
+
+pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u32, Errno> {
+    let image = elf::load(path, &argv, &envp, 0)?;
+    let info = new_info(0, None, 0, &image.name, [SigAction::default(); NSIG], 0);
+    *info.cmdline.lock() = argv.join("\0");
+    tty::set_foreground(info.pid);
+    let mut fds = FdTable::default();
+    let console = sunbeam_kernel::vfs::lookup("/dev/console", true)?;
+    let f = crate::fd::OpenFile::node(console, crate::fd::O_RDWR, String::from("/dev/console"));
+    for fd in 0..3 {
+        fds.set(fd, f.clone(), false);
+    }
+    start_thread(Thread {
+        info,
+        space: image.space,
+        ctx: image.ctx,
+        mm: image.mm,
+        fds,
+        cwd: String::from("/"),
+        umask: 0o022,
+        clear_child_tid: 0,
+        restore_mask: None,
+    })
+}
+
+/// fork()/vfork()/clone() without CLONE_VM.
+pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>) -> Result<u32, Errno> {
+    let space = t.space.fork().map_err(|_| ENOMEM)?;
+    let actions = *t.info.actions.lock();
+    let blocked = *t.info.blocked.lock();
+    let name = t.info.name.lock().clone();
+    let info = new_info(t.info.pid, Some(*t.info.pgid.lock()), *t.info.sid.lock(), &name, actions, blocked);
+    *info.cmdline.lock() = t.info.cmdline.lock().clone();
+    let mut ctx = t.ctx.clone();
+    ctx.set_return(0);
+    let mut child = Thread {
+        info,
+        space,
+        ctx,
+        mm: t.mm.clone(),
+        fds: t.fds.clone(),
+        cwd: t.cwd.clone(),
+        umask: t.umask,
+        clear_child_tid: 0,
+        restore_mask: None,
+    };
+    if let Some(p) = child_tid_ptr {
+        let pid = child.info.pid;
+        child.write_u32(p, pid)?;
+        child.clear_child_tid = p;
+    }
+    start_thread(child)
+}
+
+/// wait4(): returns (pid, status) of a matching zombie child.
+pub fn wait(t: &Thread, pid: i64, nohang: bool) -> Result<Option<(u32, i32)>, Errno> {
+    let me = t.info.pid;
+    let my_pgid = *t.info.pgid.lock();
+    let matches = |p: &ProcInfo| {
+        *p.ppid.lock() == me
+            && match pid {
+                -1 => true,
+                0 => *p.pgid.lock() == my_pgid,
+                p2 if p2 > 0 => p.pid as i64 == p2,
+                g => *p.pgid.lock() as i64 == -g,
+            }
+    };
+    loop {
+        let kids: Vec<_> = all().into_iter().filter(|p| matches(p)).collect();
+        if kids.is_empty() {
+            return Err(ECHILD);
+        }
+        if let Some(z) = kids.iter().find(|p| p.status.lock().is_some()) {
+            let status = z.status.lock().unwrap_or(0);
+            PROCS.lock().remove(&z.pid);
+            return Ok(Some((z.pid, status)));
+        }
+        if nohang {
+            return Ok(None);
+        }
+        if t.info.killed() {
+            return Err(EINTR);
+        }
+        EVENTS.wait_until(|| {
+            t.info.killed() || all().iter().any(|p| matches(p) && p.status.lock().is_some())
+        });
+    }
+}
+
+/// execve(): replaces the image of the calling process.
+pub fn exec(t: &mut Thread, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<(), Errno> {
+    let image = elf::load(path, &argv, &envp, 0)?;
+    t.space = image.space;
+    t.ctx = image.ctx;
+    t.mm = image.mm;
+    t.fds.close_on_exec();
+    *t.info.name.lock() = image.name;
+    *t.info.cmdline.lock() = argv.join("\0");
+    t.refresh_stats();
+    // Caught signals revert to default on exec; ignored stay ignored.
+    for a in t.info.actions.lock().iter_mut() {
+        if a.handler != 1 {
+            *a = SigAction::default();
+        }
+    }
+    Ok(())
+}
