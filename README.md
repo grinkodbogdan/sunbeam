@@ -1,103 +1,123 @@
-# Oxide: phase 0 core
+# Oxide
 
-The first working slice of the Oxide framekernel from *Oxide OS
-Architecture Specification, Draft 0.1*. Hardware target: x86-64. RAM
-target: 8 MB.
+A framekernel from the *Oxide OS Architecture Specification, Draft 0.1*.
+One trusted core (OXF) plus safe-Rust services boot on five
+architectures, from PCs to phones to microcontrollers:
 
-## Results (QEMU 8.2, TCG, `-m 8M`)
+| Target | Profile | Board (QEMU) | Kernel RAM at shell | Code | Boot to shell | Checks |
+|---|---|---|---|---|---|---|
+| x86-64 (PCs) | Oxide | PC, Multiboot, 8 MB | 204 KiB | 41 KB | ~7 ms | 15/15 |
+| AArch64 (phones) | Oxide | virt, GICv3, Cortex-A53, 8 MB | 164 KiB | 53 KB | ~10 ms | 15/15 |
+| RISC-V RV64 | Oxide | virt + OpenSBI, 8 MB | 148 KiB | 44 KB | ~6 ms | 15/15 |
+| Cortex-M4 (MCU) | Oxide-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
+| RISC-V RV32 (MCU) | Oxide-M | virt, M-mode, 4 MB | 69 KiB | 48 KB | ~6–8 ms | 14/14 |
 
-| | |
-|---|---|
-| Kernel image | 60 KB on disk; 144 KiB in memory incl. .bss (boot + 3 IST stacks, page tables) |
-| RAM in use at the shell prompt | **228 KiB** of 7,672 KiB managed (3%) |
-| Kernel entry → shell | **~6–7 ms** (budget 500 ms) |
-| Smallest RAM that passes the test suite | 4 MB (at 2 MB everything runs, but a 2 MiB test allocation can't fit) |
-| Trusted code | ~2,550 lines incl. assembly (budget 25 k) |
+All times were measured under QEMU TCG emulation, against a 500 ms
+budget. On RV64, OpenSBI additionally reserves 384 KiB of RAM for itself;
+the table counts only the kernel's own use.
 
-`make test` boots QEMU at 8 MB and runs 13 checks. They cover boot,
-memory accounting and the boot budget. They also run three tasks through
-sleep, wake, exit and reaping, and take a breakpoint exception and resume
-from it. The heap grows to 2 MiB and is freed again, and a 64 MiB request
-fails cleanly without bringing the kernel down. The last two checks are
-a clean power-off and the panic path.
+## What runs on every target
 
-## How 8 MB is respected
+The same source runs everywhere; only the arch backend differs:
 
-* Nothing is sized for the largest machine. The frame bitmap is placed at
-  boot in free RAM and costs 1 bit per 4 KiB (256 bytes for 8 MB).
-* The heap starts empty and grows in 64 KiB steps from the frame
-  allocator.
-* Low memory (0–640 KiB) is used too, except for frame 0.
-* Frames are zeroed when they are allocated, not up front.
-* Task stacks are 16 KiB each and are returned when a task dies.
-* `opt-level = "s"`, LTO, and no third-party crates.
+* **Boot.** Each backend builds one platform description (HW-1): from
+  Multiboot on PCs, a device tree on RISC-V and AArch64, or a static
+  board file on MCUs. Nothing above OXF knows which one booted it.
+* **Memory.** The frame allocator covers only the RAM that exists, with
+  one bit per frame. The heap grows on demand, and memory the firmware
+  reserved is kept out. The device tree is reclaimed after parsing.
+* **Preemptive scheduling.** Every interrupt ends with a preemption
+  point. On MMU-class CPUs the switch happens on the interrupted task's
+  own stack; on Cortex-M it goes through PendSV. The scheduling policy
+  (round-robin) is a safe-Rust service.
+* **Device capabilities.** Services claim devices from the platform
+  description and get a bounds-checked register window (MMIO, or port
+  I/O on x86) plus an `IrqLine`. One safe console service drives the
+  three UART types: 16550, PL011 and CMSDK.
+* **Kernel shell.** `mem`, `ps`, `boot`, `uptime`, `spawn`, `hog`,
+  `alloc`, `int3`, `about`, `panic`, `halt`, `reboot`.
+
+## Profiles
+
+* **Oxide** covers PCs, phones and RISC-V application processors. The
+  whole spec applies.
+* **Oxide-M** covers microcontrollers without an MMU. It uses the same
+  OXF API and the same service crates, with smaller granules (1 KiB
+  frames, 4 KiB stacks), and has no personalities or foreign drivers. See
+  [docs/oxide-m.md](docs/oxide-m.md), the spec addendum.
 
 ## Layout
 
 ```
-oxf/                    TRUSTED - the only code allowed `unsafe` (ARCH-1)
-  src/arch/x86_64/      boot.s (Multiboot -> long mode), trap.s, switch.s,
-                        GDT/TSS/IST, IDT, PIC, PIT, early serial
-  src/mem/              frame allocator (Segment = owned frames), heap
-  src/task.rs           tasks, WaitQueue, SchedPolicy trait
-  src/io.rs, irq.rs     IoPortRange / IrqLine capabilities
-services/kernel/        SAFE RUST ONLY - #![forbid(unsafe_code)]
-  src/sched.rs          round-robin policy (plugs into OXF)
-  src/drivers/          native 16550 UART driver (ports + IRQ via OXF)
-  src/shell.rs          kernel shell (phase-0 stand-in for userspace)
-boot/                   link crate: one function, part of the TCB
-tools/check_tcb.py      ARCH-1 / FW-2 / FW-4 build gate
-tools/qemu_test.py      automated boot test
-TCB.md                  trusted computing base register
+oxf/src/                 TRUSTED - the only code allowed `unsafe` (ARCH-1)
+  arch/mod.rs            the arch contract every backend implements
+  arch/x86_64/           Multiboot -> long mode, GDT/IDT, PIC/PIT
+  arch/aarch64/          EL1, MMU identity map, GICv3, generic timer, PSCI
+  arch/riscv/            RV64 S-mode (SBI) and RV32 M-mode (CLINT), PLIC
+  arch/cortex_m/         vectors, NVIC, SysTick, PendSV, MPS2 board file
+  fdt.rs                 device-tree parser (bounds-checked)
+  platform.rs, io.rs     platform description, device claims, Regs
+  mem/, task.rs, trap.rs frames, heap, tasks, preemption hooks
+services/kernel/         SAFE RUST ONLY - #![forbid(unsafe_code)]
+  drivers/console.rs     console service; drivers/uart.rs: 16550, PL011, CMSDK
+  sched.rs, shell.rs     round-robin policy, kernel shell
+boot/                    link crate (one function)
+linker/<arch>.ld         image layout per target
+tools/check_tcb.py       ARCH-1 / FW-2 / FW-4 build gate
+tools/qemu_test.py       boot test, any target
+docs/oxide-m.md          Oxide-M spec addendum
+TCB.md                   trusted computing base register
 ```
 
-The UART driver shows the framekernel split. It is ordinary safe Rust. It
-gets the COM1 ports and IRQ 4 as exclusive capabilities from OXF, and it
-cannot touch any other port or memory.
+Trusted code: about 4,900 lines including 12 assembly files, with 180
+`unsafe` sites, each with a justification (FW-4 budget: 25,000).
+Services: about 500 lines with no `unsafe`.
 
-## Build and run
+## Build and test
 
-Tested with Rust 1.97 (edition 2024), `ld.lld`, `objcopy`, `qemu-system-x86_64`.
+Requires Rust 1.97 with the matching `rust-src` (core and alloc are built
+from source), `ld.lld`, `objcopy`, and `qemu-system-{x86_64,aarch64,riscv64,riscv32,arm}`.
 
 ```
-make            # gate + build  -> build/oxide.mb
-make run        # interactive shell on the terminal (halt to exit)
-make test       # automated checks at 8 MB  (MEM=4M make test, etc.)
+make ARCH=aarch64           # gate + build build/aarch64/oxide
+make ARCH=cortex-m test     # boot in QEMU and run the checks
+make ARCH=riscv64 run       # interactive shell
+make test-all               # all five targets
 ```
 
-Shell commands: `mem`, `ps`, `boot`, `uptime`, `spawn [n]`, `alloc [KiB]`,
-`int3`, `about`, `panic`, `halt`, `reboot`.
+ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`.
 
-## Spec status (phase 0)
+## Spec status
 
-| Requirement | Status |
+| Item | Status |
 |---|---|
-| ARCH-1 forbid(unsafe) enforced, build fails otherwise | done (`make check`) |
-| ARCH-2 hardware only via OXF | done (UART via IoPortRange/IrqLine) |
-| ARCH-3 function calls, no IPC | done |
-| FW-1/FW-2 sound APIs, every unsafe justified | justified + gated; **no proofs yet** |
-| FW-3 no arch semantics in generic core | done; port I/O is an optional capability |
-| FW-4 small TCB | ~2.5 kLoC |
-| HW-1 single platform description | done (Multiboot → `platform`) |
-| BOOT-1/BOOT-5 boot chart, budget | done; CI check in `qemu_test.py` |
-| BOOT-4 own EFI executable | **not yet**: Multiboot used for phase 0 |
-| Phase 0 exit: frame allocator proven in SPARK | **not yet**: GNAT/gnatprove unavailable here |
+| Phase 0: OXF core, x86-64, safe services, boot to shell | done, except the SPARK proof of the frame allocator |
+| Phase 2: RISC-V and AArch64 backends, unified platform description | **done**: all ISAs boot to the same shell in tests |
+| ARCH-1/2/3, FW-1/3/4, HW-1, BOOT-1/3/5 | done; gated in the build |
+| FW-2 machine-checked proofs | **not yet**: every unsafe site has a reviewed justification |
+| HW-2 page tables specified in SPARK | not yet (fixed boot-time identity maps) |
+| HW-3 weak-memory litmus tests | not yet (AArch64 and RISC-V boot, but no litmus suite) |
+| BOOT-4 own EFI executable | not yet (Multiboot on PCs) |
+| Phase 1: Linux personality (user mode, syscalls, VFS) | **next** |
 
-## Known limitations (details in TCB.md)
+## Known limitations
 
-* Built against the host `core` (`x86_64-unknown-linux-gnu`, no_std).
-  The bare-metal target couldn't be downloaded in this environment.
-  Because of that, every interrupt runs on an IST stack and scheduling is
-  cooperative. Switching to `x86_64-unknown-none` enables preemption.
-* Single CPU, legacy PIC/PIT, identity map with no NX/W^X or guard pages,
-  RAM above 1 GiB ignored.
-* No user mode, syscalls, VFS or storage yet. Those are phase 1 (Linux
-  personality).
+* One CPU per system. SMP needs per-CPU run queues; `reschedule` relies
+  on a single CPU.
+* No user mode yet. Kernel memory is identity-mapped with no W^X or
+  guard pages. Task stack overflow is detected by a canary check on each
+  switch.
+* x86-64 still uses the legacy PIC/PIT and a fixed COM1 entry, instead
+  of x2APIC and ACPI discovery.
+* On Cortex-M the cycle counter starts with SysTick, so the boot chart
+  misses the first ~0.1 ms of reset code.
 
 ## Next steps
 
-1. Switch to `x86_64-unknown-none`, then add preemption (trap frames on
-   per-task stacks) and guard pages.
-2. Port the frame allocator to SPARK (phase 0 exit criterion).
-3. Add an EFI stub entry (BOOT-4) alongside Multiboot.
-4. Add a higher-half kernel, VmSpace/UserPtr, ring 3, and a first syscall.
+1. Linux personality (phase 1): VmSpace with Sv39, AArch64 and x86-64
+   page tables, user mode, `UserPtr`, the first syscalls, and an
+   initramfs.
+2. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
+3. Oxide-M: MPU/PMP stack guards (M-6), tickless idle (M-10), and a first
+   real board.
+4. SMP bring-up (PSCI CPU_ON, SBI HSM, x86 INIT-SIPI).
