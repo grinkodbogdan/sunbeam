@@ -1,7 +1,9 @@
 //! Linux processes on SBF tasks.
 
 use crate::fd::FdTable;
-use crate::mm::{page_down, Mm};
+#[cfg(target_pointer_width = "64")]
+use crate::mm::page_down;
+use crate::mm::Mm;
 use crate::signal::{self, SigAction, SIGCHLD};
 use crate::{abi, elf, syscall, tty};
 use alloc::collections::BTreeMap;
@@ -16,6 +18,10 @@ use sbf::vm::{VmSpace, PAGE_SIZE};
 use sunbeam_kernel::vfs::errno::*;
 
 pub use crate::signal::NSIG;
+/// Size of a user pointer.
+pub const PTR: usize = core::mem::size_of::<usize>();
+/// Whether user address spaces are translated (false on Sunbeam-M).
+pub const MMU: bool = sbf::vm::MMU;
 pub const SIGINT: u32 = 2;
 pub const SIGQUIT: u32 = 3;
 pub const SIGILL: u32 = 4;
@@ -41,6 +47,8 @@ pub struct ProcInfo {
     pub pending: SpinLock<u64>,
     pub blocked: SpinLock<u64>,
     pub actions: SpinLock<[SigAction; NSIG]>,
+    /// A vfork child has exec'd or exited: its parent may run again.
+    pub vfork_done: SpinLock<bool>,
 }
 
 impl ProcInfo {
@@ -88,6 +96,7 @@ fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAct
         pending: SpinLock::new(0),
         blocked: SpinLock::new(blocked),
         actions: SpinLock::new(actions),
+        vfork_done: SpinLock::new(false),
     });
     PROCS.lock().insert(pid, info.clone());
     info
@@ -127,7 +136,14 @@ pub enum Action {
 }
 
 impl Thread {
+    /// Without an MMU nothing faults in: `VmSpace` checks every access.
+    #[cfg(target_pointer_width = "32")]
+    fn ensure(&mut self, _addr: usize, _len: usize, _write: bool) -> Result<(), Errno> {
+        Ok(())
+    }
+
     /// Makes sure [addr, addr+len) is mapped (faulting pages in).
+    #[cfg(target_pointer_width = "64")]
     fn ensure(&mut self, addr: usize, len: usize, write: bool) -> Result<(), Errno> {
         if len == 0 {
             return Ok(());
@@ -179,12 +195,35 @@ impl Thread {
         self.write_mem(addr, &v.to_le_bytes())
     }
 
+    /// A user pointer or `long` (native width).
+    pub fn read_ptr(&mut self, addr: usize) -> Result<usize, Errno> {
+        let b = self.read_mem(addr, PTR)?;
+        let mut w = [0u8; PTR];
+        w.copy_from_slice(&b);
+        Ok(usize::from_le_bytes(w))
+    }
+
+    pub fn write_ptr(&mut self, addr: usize, v: usize) -> Result<(), Errno> {
+        self.write_mem(addr, &v.to_le_bytes())
+    }
+
+    /// Bytes readable from `a` without crossing into a possibly unmapped
+    /// page (MMU) or past the end of its region (no MMU).
+    fn readable_run(&self, a: usize) -> usize {
+        let page = PAGE_SIZE - a % PAGE_SIZE;
+        #[cfg(target_pointer_width = "32")]
+        if let Some((_, end, _)) = self.space.region(a) {
+            return page.min(end - a);
+        }
+        page
+    }
+
     /// A NUL-terminated string from user memory (at most `max` bytes).
     pub fn read_cstr(&mut self, addr: usize, max: usize) -> Result<String, Errno> {
         let mut out = Vec::new();
         let mut a = addr;
         loop {
-            let chunk = (PAGE_SIZE - a % PAGE_SIZE).min(max + 1 - out.len());
+            let chunk = self.readable_run(a).min(max + 1 - out.len());
             let bytes = self.read_mem(a, chunk)?;
             if let Some(i) = bytes.iter().position(|&b| b == 0) {
                 out.extend_from_slice(&bytes[..i]);
@@ -205,7 +244,7 @@ impl Thread {
             return Ok(v);
         }
         for i in 0..4096 {
-            let p = self.read_u64(addr + 8 * i)? as usize;
+            let p = self.read_ptr(addr + PTR * i)?;
             if p == 0 {
                 return Ok(v);
             }
@@ -297,6 +336,7 @@ impl Thread {
             }
         }
         *self.info.status.lock() = Some(status);
+        *self.info.vfork_done.lock() = true;
         let info = self.info.clone();
         let parent = *info.ppid.lock();
         TASK_PID.lock().remove(&task::current().as_u32());
@@ -347,9 +387,30 @@ pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u3
     })
 }
 
-/// fork()/vfork()/clone() without CLONE_VM.
-pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>) -> Result<u32, Errno> {
+/// fork()/vfork()/clone() without CLONE_VM. With an MMU every variant
+/// copies the address space (a vfork parent need not wait).
+#[cfg(target_pointer_width = "64")]
+pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>, _vfork: bool) -> Result<u32, Errno> {
     let space = t.space.fork().map_err(|_| ENOMEM)?;
+    spawn_child(t, space, child_tid_ptr)
+}
+
+/// Without an MMU only vfork exists: the child borrows the parent's
+/// memory (stack included) and the parent sleeps until the child execs or
+/// exits, as on Linux. fork() fails with ENOSYS, as on uClinux.
+#[cfg(target_pointer_width = "32")]
+pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>, vfork: bool) -> Result<u32, Errno> {
+    if !vfork {
+        return Err(ENOSYS);
+    }
+    let space = t.space.share();
+    let pid = spawn_child(t, space, child_tid_ptr)?;
+    let child = lookup(pid).ok_or(ECHILD)?;
+    EVENTS.wait_until(|| *child.vfork_done.lock());
+    Ok(pid)
+}
+
+fn spawn_child(t: &mut Thread, space: VmSpace, child_tid_ptr: Option<usize>) -> Result<u32, Errno> {
     let actions = *t.info.actions.lock();
     let blocked = *t.info.blocked.lock();
     let name = t.info.name.lock().clone();
@@ -418,6 +479,10 @@ pub fn exec(t: &mut Thread, path: &str, argv: Vec<String>, envp: Vec<String>) ->
     t.ctx = image.ctx;
     t.mm = image.mm;
     t.fds.close_on_exec();
+    if !*t.info.vfork_done.lock() {
+        *t.info.vfork_done.lock() = true;
+        EVENTS.wake_all();
+    }
     *t.info.name.lock() = image.name;
     *t.info.cmdline.lock() = argv.join("\0");
     t.refresh_stats();

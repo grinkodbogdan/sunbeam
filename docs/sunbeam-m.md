@@ -14,7 +14,9 @@ drivers run on the phone's AArch64 application processor and on its
 Cortex-M sensor hub.
 
 Microcontrollers have no MMU, so the parts of the main spec that rely on
-address-space isolation do not apply. Sunbeam-M keeps everything else.
+address translation do not apply. Sunbeam-M keeps everything else, and
+where the CPU has a protection unit (RISC-V PMP, ARM MPU) it still
+isolates user programs: see the micro Linux personality (section 5).
 
 ## 2. What carries over and what does not
 
@@ -25,8 +27,8 @@ address-space isolation do not apply. Sunbeam-M keeps everything else.
 | FW-1…FW-4: sound, justified, small trusted core | yes | **yes** (one SBF codebase) |
 | HW-1: one platform description | device tree / Multiboot | device tree or **static board file** |
 | Kernel services (scheduler, drivers, console) | yes | **same crate, same source** |
-| VmSpace, user mode, UserPtr | yes | no (no MMU) |
-| Linux / Android / Windows personalities | yes | **no** |
+| VmSpace, user mode, UserPtr | yes | **region-based** VmSpace, U-mode confined by PMP (RV32 with atomics) |
+| Linux / Android / Windows personalities | yes | **micro Linux personality** (opt-in, RV32; no fork, static-PIE programs) |
 | Foreign (Linux) drivers via DDE, IOMMU | yes | **no**: native safe-Rust drivers only |
 | BOOT-4 own EFI executable | yes | n/a (reset vector) |
 | Boot budget 200–500 ms | yes | **≤ 50 ms** reset to shell (M-9) |
@@ -61,20 +63,30 @@ no-access region. Until then, the per-switch stack canary MUST stay on.
 **M-7** Drivers MUST be native safe Rust using `platform::Device`
 capabilities. Foreign driver components (spec section 6) are not supported.
 
-**M-8** Applications in the first version are safe-Rust tasks linked into
-the image. Separately loaded, MPU-isolated application images MAY follow.
+**M-8** Applications are safe-Rust tasks linked into the image, or (with
+the micro Linux personality) separately loaded Linux programs confined by
+the protection unit.
 
 **M-9** Reset to shell (or first application) MUST be at most 50 ms.
 
 **M-10** Idle MUST use WFI. Tickless idle (programming the next deadline
 instead of a fixed tick) SHOULD follow for battery-powered devices.
 
+**M-11** User programs without an MMU MUST run in the CPU's least
+privileged mode with the protection unit programmed so that they reach
+only their own regions. When the unit has no slot left for another
+region, the allocation MUST fail; a region MUST never be widened or left
+out to make room.
+
+**M-12** The micro Linux personality MUST be opt-in at build time, so an
+MCU image without it pays nothing for it (M-4).
+
 ## 4. Current implementation
 
 | Target | Board (QEMU) | Kernel RAM after boot | Code (flash) | Boot to shell |
 |---|---|---|---|---|
 | Cortex-M4 (thumbv7em) | Arm MPS2 AN386 | **20 KiB** | 39 KB | ~4–10 ms |
-| RV32IMAC, M-mode | virt (`-bios none`) | **69 KiB** | 48 KB | ~6–8 ms |
+| RV32IMAC, M-mode | virt (`-bios none`) | **73 KiB** | 51 KB | ~6–8 ms |
 | **ESP32-C3** (RV32IMC) | XIAO ESP32C3, DevKitM-1 (C3 model; hardware run pending) | **20 KiB** | 41 KB | 34 ms in the model |
 
 Board details and flashing: [boards/esp32.md](boards/esp32.md).
@@ -84,7 +96,53 @@ sleep and wake, reaping, heap growth, clean out-of-memory, the debug
 exception, panic, and halt. The only exception is the 8 MB check, which
 does not apply to MCUs.
 
-## 5. Open questions
+## 5. Micro Linux personality (no MMU)
+
+`make ARCH=riscv32 LINUX=1` builds `build/riscv32/sunbeam-linux`: the
+same Linux personality as on the MMU targets, in its no-MMU variant.
+`make ARCH=riscv32 linux` boots it with the micro initramfs;
+`tools/micro_linux_test.py` runs 22 checks (17 of them from `/init`
+itself) in 4 MB of RAM.
+
+It runs the way Linux does on MMU-less CPUs (uClinux):
+
+* **Programs** are static-PIE ELF32 (RV32IMAC, soft-float, ILP32). The
+  loader puts the whole image, the signal trampoline and the stack into
+  one region at whatever address is free; the program applies its own
+  relative relocations, as musl's `rcrt1` does. There is no
+  execute-in-place yet: every process gets its own copy of its code.
+* **Processes**: `vfork` (the child borrows the parent's memory until it
+  execs or exits; the parent sleeps meanwhile), `execve`, `waitid`.
+  `fork` fails with ENOSYS.
+* **Memory**: `mmap` hands out whole page-aligned regions (file mappings
+  are private copies), `munmap` frees whole mappings, `brk` never grows
+  (C libraries fall back to mmap). Nothing is demand-paged.
+* **The RV32 ABI** has only 64-bit-time calls (`clock_gettime64`,
+  `clock_nanosleep_time64`, `ppoll_time64`), `statx` instead of `stat`,
+  `waitid` instead of `wait4`, `_llseek` and `mmap2`.
+* **Isolation**: `VmSpace` (`sbf/src/vm_nommu.rs`) is a set of
+  reference-counted regions at physical addresses. Before every entry to
+  U-mode, SBF programs them into PMP as TOR pairs (16 entries: up to 8
+  merged runs). Nothing else matches, so a stray user access faults and
+  the process gets SIGSEGV: the test kills children that read kernel
+  memory or their parent's memory.
+
+Measured on QEMU virt (RV32IMAC, 4 MB): 14–15 ms from kernel entry to the
+first user instruction; 3.8 MB of RAM still free with `/init` running;
+no memory growth over 30 vfork+exec+exit cycles. The image costs about
+104 KB more code than the plain kernel (155 KB against 51 KB).
+
+Test programs come from `userspace/micro`: a small C runtime of raw
+system calls (no libc) built with `riscv64-unknown-elf-gcc` (rv32imac
+multilib) and linked static-PIE by `ld.lld`. musl's riscv32 port would
+run the same way and bring BusyBox, built for NOMMU.
+
+Not yet: the ESP32-C3 (no atomics, and the personality needs them),
+Cortex-M (unprivileged Thread mode with MPU regions, the ARM Linux
+FDPIC/flat ABI), threads, execute-in-place, and more than 8 regions per
+process.
+
+## 6. Open questions
 
 1. First real boards: **decided.** ESP32-C3 (XIAO ESP32C3, DevKitM-1) is
    supported. ESP32-S3 (XIAO ESP32S3, WROOM-1 N16R8) is next and needs an

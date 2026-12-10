@@ -1,8 +1,10 @@
-//! Linux x86-64 system calls.
+//! Linux system calls, by their x86-64 numbers (`abi::normalize` maps the
+//! others). Structure layouts with `long` or pointer fields use the
+//! native width (`PTR`).
 
 use crate::fd::*;
 use crate::mm::page_up;
-use crate::process::{self, Action, Thread, SIGPIPE};
+use crate::process::{self, Action, Thread, PTR, SIGPIPE};
 use crate::signal::SigAction;
 use crate::tty;
 use alloc::string::String;
@@ -75,7 +77,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
         39 | 186 => Ok(t.info.pid as isize),
         40 => sys_sendfile(t, a[0], a[1], a[2], a[3]),
         56 => sys_clone(t, a[0], a[1], a[2], a[3], a[4]),
-        57 | 58 => process::fork(t, None).map(|p| p as isize),
+        57 | 58 => process::fork(t, None, nr == 58).map(|p| p as isize),
         59 => return sys_execve(t, a[0], a[1], a[2]),
         60 | 231 => return Action::Exit((a[0] as i32 & 0xFF) << 8),
         61 => sys_wait4(t, a[0] as i32 as i64, a[1], a[2]),
@@ -159,7 +161,11 @@ pub fn dispatch(t: &mut Thread) -> Action {
         293 => sys_pipe(t, a[0], a[1]),
         302 => sys_prlimit(t, a[1], a[2], a[3]),
         318 => sys_getrandom(t, a[0], a[1]),
-        332 | 334 => Err(ENOSYS), // statx (glibc falls back), rseq
+        332 => sys_statx(t, a[0] as i32 as isize, a[1], a[2], a[4]),
+        334 => Err(ENOSYS), // rseq
+        247 => sys_waitid(t, a[0], a[1], a[2], a[3]),
+        // Internal numbers above 1000: calls only 32-bit ABIs have.
+        1001 => sys_llseek(t, a[0], ((a[1] as u64) << 32 | a[2] as u64) as i64, a[3], a[4]),
         _ => {
             unimplemented(nr);
             Err(ENOSYS)
@@ -324,15 +330,15 @@ fn iovecs(t: &mut Thread, iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>,
     if cnt > 1024 {
         return Err(EINVAL);
     }
-    let raw = t.read_mem(iov, cnt * 16)?;
+    let raw = t.read_mem(iov, cnt * 2 * PTR)?;
+    let word = |b: &[u8]| {
+        let mut w = [0u8; PTR];
+        w.copy_from_slice(&b[..PTR]);
+        usize::from_le_bytes(w)
+    };
     Ok(raw
-        .chunks(16)
-        .map(|c| {
-            (
-                u64::from_le_bytes(c[0..8].try_into().unwrap_or([0; 8])) as usize,
-                u64::from_le_bytes(c[8..16].try_into().unwrap_or([0; 8])) as usize,
-            )
-        })
+        .chunks(2 * PTR)
+        .map(|c| (word(&c[..PTR]), word(&c[PTR..])))
         .collect())
 }
 
@@ -390,27 +396,64 @@ fn sys_lseek(t: &mut Thread, fd: usize, off: i64, whence: usize) -> R {
     Ok(new as isize)
 }
 
-fn sys_stat(t: &mut Thread, dirfd: isize, pathp: usize, buf: usize, flags: usize) -> R {
+/// stat()/statx() target: a path relative to dirfd, or dirfd itself with
+/// AT_EMPTY_PATH and an empty path.
+fn stat_at(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize) -> Result<vfs::Stat, Errno> {
     let p = t.read_cstr(pathp, 4096)?;
     if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        return sys_fstat(t, dirfd as usize, buf);
+        return fd_stat(t, dirfd as usize);
     }
     let path = resolve_at(t, dirfd, &p)?;
-    let node = vfs::lookup(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    t.write_mem(buf, &abi::stat_bytes(&node.stat()))?;
-    Ok(0)
+    Ok(vfs::lookup(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?.stat())
 }
 
-fn sys_fstat(t: &mut Thread, fd: usize, buf: usize) -> R {
+fn fd_stat(t: &Thread, fd: usize) -> Result<vfs::Stat, Errno> {
     let f = t.fds.get(fd)?;
-    let st = match &f.kind {
+    Ok(match &f.kind {
         Kind::Node(n) => n.stat(),
         _ => vfs::Stat { ino: 0, mode: S_IFIFO | 0o600, size: 0, nlink: 1, rdev: 0 },
-    };
+    })
+}
+
+fn sys_stat(t: &mut Thread, dirfd: isize, pathp: usize, buf: usize, flags: usize) -> R {
+    let st = stat_at(t, dirfd, pathp, flags)?;
     t.write_mem(buf, &abi::stat_bytes(&st))?;
     Ok(0)
 }
 
+fn sys_fstat(t: &mut Thread, fd: usize, buf: usize) -> R {
+    let st = fd_stat(t, fd)?;
+    t.write_mem(buf, &abi::stat_bytes(&st))?;
+    Ok(0)
+}
+
+/// statx: the same 256-byte layout on every architecture (and the only
+/// stat call 32-bit RISC-V has).
+fn sys_statx(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, buf: usize) -> R {
+    const STATX_BASIC_STATS: u32 = 0x7FF;
+    let st = stat_at(t, dirfd, pathp, flags)?;
+    let mut b = [0u8; 256];
+    let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+    put(0, &STATX_BASIC_STATS.to_le_bytes());
+    put(4, &4096u32.to_le_bytes()); // blksize
+    put(16, &st.nlink.to_le_bytes());
+    put(28, &(st.mode as u16).to_le_bytes());
+    put(32, &st.ino.to_le_bytes());
+    put(40, &st.size.to_le_bytes());
+    put(48, &st.size.div_ceil(512).to_le_bytes());
+    put(128, &((st.rdev >> 8) as u32 & 0xFFF).to_le_bytes()); // rdev major
+    put(132, &(st.rdev as u32 & 0xFF).to_le_bytes()); // rdev minor
+    t.write_mem(buf, &b)?;
+    Ok(0)
+}
+
+/// _llseek (32-bit ABIs): the 64-bit offset comes in two halves and the
+/// result goes to memory.
+fn sys_llseek(t: &mut Thread, fd: usize, off: i64, result: usize, whence: usize) -> R {
+    let pos = sys_lseek(t, fd, off, whence)?;
+    t.write_u64(result, pos as u64)?;
+    Ok(0)
+}
 fn sys_statfs(t: &mut Thread, buf: usize) -> R {
     let fs = sbf::mem::frame::stats();
     let mut b = [0u8; 120];
@@ -756,6 +799,43 @@ fn sys_ppoll(t: &mut Thread, fds: usize, n: usize, tsp: usize) -> R {
 
 // ---------------------------------------------------------------- memory
 
+/// Without an MMU: every mapping is a fresh region (file mappings are
+/// private copies), so no address hint or MAP_FIXED can be honoured.
+#[cfg(target_pointer_width = "32")]
+fn sys_mmap(t: &mut Thread, _addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: usize) -> R {
+    if len == 0 || off % PAGE_SIZE != 0 {
+        return Err(EINVAL);
+    }
+    let perm = Perm { write: prot & 2 != 0, exec: prot & 4 != 0 };
+    let fixed = flags & (0x10 | 0x10_0000) != 0;
+    let node = if flags & 0x20 != 0 {
+        None
+    } else {
+        let f = t.fds.get(fd as i32 as usize)?;
+        let Kind::Node(node) = &f.kind else { return Err(ENODEV) };
+        if node.dev().is_some() || node.is_dir() {
+            return Err(ENODEV);
+        }
+        Some(node.clone())
+    };
+    let at = t.mm.map(&mut t.space, len, perm, fixed)?;
+    if let Some(node) = node {
+        let mut buf = vec![0u8; len.min(node.size().saturating_sub(off as u64) as usize)];
+        let n = node.read_at(off as u64, &mut buf)?;
+        t.space.write(at, &buf[..n]).map_err(|_| EFAULT)?;
+    }
+    Ok(at as isize)
+}
+
+#[cfg(target_pointer_width = "32")]
+fn sys_munmap(t: &mut Thread, addr: usize, len: usize) -> R {
+    if len == 0 {
+        return Err(EINVAL);
+    }
+    t.mm.unmap(&mut t.space, addr).map(|_| 0)
+}
+
+#[cfg(target_pointer_width = "64")]
 fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, fd: usize, off: usize) -> R {
     if len == 0 || off % PAGE_SIZE != 0 {
         return Err(EINVAL);
@@ -795,6 +875,7 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
     Ok(at as isize)
 }
 
+#[cfg(target_pointer_width = "64")]
 fn sys_munmap(t: &mut Thread, addr: usize, len: usize) -> R {
     if addr % PAGE_SIZE != 0 || len == 0 {
         return Err(EINVAL);
@@ -806,7 +887,8 @@ fn sys_munmap(t: &mut Thread, addr: usize, len: usize) -> R {
 }
 
 fn sys_mprotect(t: &mut Thread, addr: usize, len: usize, prot: usize) -> R {
-    if addr % PAGE_SIZE != 0 {
+    // (Without an MMU, mappings are frame-aligned regions.)
+    if crate::process::MMU && addr % PAGE_SIZE != 0 {
         return Err(EINVAL);
     }
     let perm = Perm { write: prot & 2 != 0, exec: prot & 4 != 0 };
@@ -831,7 +913,7 @@ fn sys_clone(t: &mut Thread, flags: usize, newsp: usize, ptid: usize, ctid: usiz
     if flags & CLONE_SETTLS != 0 {
         t.ctx.set_tls(tls);
     }
-    let r = process::fork(t, (flags & CLONE_CHILD_SETTID != 0).then_some(ctid));
+    let r = process::fork(t, (flags & CLONE_CHILD_SETTID != 0).then_some(ctid), flags & CLONE_VFORK != 0);
     t.ctx.set_sp(saved.0);
     t.ctx.set_tls(saved.1);
     let pid = r?;
@@ -864,6 +946,39 @@ fn sys_wait4(t: &mut Thread, pid: i64, status: usize, options: usize) -> R {
         }
         None => Ok(0),
     }
+}
+
+/// waitid(idtype, id, infop, options): the only wait call on 32-bit
+/// RISC-V. Fills a siginfo_t for SIGCHLD.
+fn sys_waitid(t: &mut Thread, idtype: usize, id: usize, infop: usize, options: usize) -> R {
+    const WNOHANG: usize = 1;
+    const WEXITED: usize = 4;
+    const SIGCHLD: u32 = 17;
+    if options & WEXITED == 0 {
+        return Err(EINVAL); // only exit events are tracked
+    }
+    let pid: i64 = match idtype {
+        0 => -1,                  // P_ALL
+        1 => id as i32 as i64,    // P_PID
+        2 => -(id as i32 as i64), // P_PGID (0: own group)
+        _ => return Err(EINVAL),
+    };
+    let r = process::wait(t, pid, options & WNOHANG != 0)?;
+    if infop != 0 {
+        let mut b = [0u8; 128];
+        if let Some((p, st)) = r {
+            // si_signo, si_errno, si_code, then the union (pointer-aligned):
+            // si_pid, si_uid, si_status.
+            let (code, status) = if st & 0x7F == 0 { (1u32, (st >> 8) & 0xFF) } else { (2u32, st & 0x7F) };
+            let u = if PTR == 8 { 16 } else { 12 };
+            b[0..4].copy_from_slice(&SIGCHLD.to_le_bytes());
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[u..u + 4].copy_from_slice(&p.to_le_bytes());
+            b[u + 8..u + 12].copy_from_slice(&(status as u32).to_le_bytes());
+        }
+        t.write_mem(infop, &b)?;
+    }
+    Ok(0)
 }
 
 fn sys_kill(t: &mut Thread, pid: i64, sig: u32) -> R {
@@ -913,18 +1028,29 @@ fn sys_sigaction(t: &mut Thread, sig: usize, act: usize, oact: usize) -> R {
         return Err(EINVAL);
     }
     let old = t.info.actions.lock()[sig];
+    // struct sigaction: handler, flags (long), [restorer,] mask (64 bits).
+    let mask_at = if abi::SIGACTION_HAS_RESTORER { 3 * PTR } else { 2 * PTR };
+    let size = mask_at + 8;
     if oact != 0 {
         let mut b = [0u8; 32];
-        b[..8].copy_from_slice(&(old.handler as u64).to_le_bytes());
-        b[8..16].copy_from_slice(&old.flags.to_le_bytes());
-        b[16..24].copy_from_slice(&(old.restorer as u64).to_le_bytes());
-        b[24..].copy_from_slice(&old.mask.to_le_bytes());
-        t.write_mem(oact, &b)?;
+        b[..PTR].copy_from_slice(&old.handler.to_le_bytes());
+        b[PTR..2 * PTR].copy_from_slice(&(old.flags as usize).to_le_bytes());
+        if abi::SIGACTION_HAS_RESTORER {
+            b[2 * PTR..3 * PTR].copy_from_slice(&old.restorer.to_le_bytes());
+        }
+        b[mask_at..mask_at + 8].copy_from_slice(&old.mask.to_le_bytes());
+        t.write_mem(oact, &b[..size])?;
     }
     if act != 0 {
-        let b = t.read_mem(act, 32)?;
-        let g = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
-        let new = SigAction { handler: g(0) as usize, flags: g(8), restorer: g(16) as usize, mask: g(24) };
+        let b = t.read_mem(act, size)?;
+        let w = |o: usize| {
+            let mut x = [0u8; PTR];
+            x.copy_from_slice(&b[o..o + PTR]);
+            usize::from_le_bytes(x)
+        };
+        let mask = u64::from_le_bytes(b[mask_at..mask_at + 8].try_into().unwrap_or([0; 8]));
+        let restorer = if abi::SIGACTION_HAS_RESTORER { w(2 * PTR) } else { 0 };
+        let new = SigAction { handler: w(0), flags: w(PTR) as u64, restorer, mask };
         t.info.actions.lock()[sig] = new;
         if new.handler == 1 || (new.handler == 0 && crate::signal::default_ignored(sig as u32)) {
             *t.info.pending.lock() &= !(1u64 << (sig - 1)); // discard what is now ignored
@@ -966,17 +1092,21 @@ fn sys_pause(t: &mut Thread) -> R {
     Err(EINTR)
 }
 
+/// Sleeps at least `ms` (task sleeps count whole ticks from a tick that
+/// has partly passed, so the deadline is checked on the microsecond
+/// clock), waking every 20 ms to notice signals.
 fn sleep_interruptible(t: &Thread, ms: u64) -> bool {
-    let mut left = ms;
-    while left > 0 {
+    let deadline = sbf::time::uptime_us() + ms * 1000;
+    loop {
+        let now = sbf::time::uptime_us();
+        if now >= deadline {
+            return true;
+        }
         if t.info.killed() {
             return false;
         }
-        let step = left.min(20);
-        task::sleep_ms(step);
-        left -= step;
+        task::sleep_ms((deadline - now).div_ceil(1000).min(20));
     }
-    true
 }
 
 fn sys_nanosleep(t: &mut Thread, req: usize, _rem: usize) -> R {
@@ -1030,14 +1160,14 @@ fn sys_gettimeofday(t: &mut Thread, tv: usize) -> R {
 fn sys_time(t: &mut Thread, at: usize) -> R {
     let s = sbf::time::uptime_us() / 1_000_000;
     if at != 0 {
-        t.write_u64(at, s)?;
+        t.write_ptr(at, s as usize)?;
     }
     Ok(s as isize)
 }
 
 fn sys_times(t: &mut Thread, buf: usize) -> R {
     if buf != 0 {
-        t.write_mem(buf, &[0u8; 32])?;
+        t.write_mem(buf, &[0u8; 4 * PTR])?; // struct tms: four clock_t (long)
     }
     Ok(sbf::time::ticks() as isize)
 }
@@ -1045,14 +1175,18 @@ fn sys_times(t: &mut Thread, buf: usize) -> R {
 fn sys_sysinfo(t: &mut Thread, buf: usize) -> R {
     let fs = sbf::mem::frame::stats();
     let page = sbf::mem::frame::FRAME_SIZE as u64;
+    // struct sysinfo: uptime, loads[3], totalram, freeram, sharedram,
+    // bufferram, totalswap, freeswap (longs), procs (u16), totalhigh,
+    // freehigh (longs), mem_unit (u32), padding: 112 bytes on LP64, 64 on ILP32.
     let mut b = [0u8; 112];
-    let mut put = |o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    let size = if PTR == 8 { 112 } else { 64 };
+    let mut put = |o: usize, v: u64| b[o..o + PTR].copy_from_slice(&(v as usize).to_le_bytes());
     put(0, sbf::time::uptime_us() / 1_000_000);
-    put(32, fs.managed as u64 * page);
-    put(40, fs.free as u64 * page);
-    b[80..82].copy_from_slice(&(process::all().len() as u16).to_le_bytes());
-    b[104..108].copy_from_slice(&1u32.to_le_bytes());
-    t.write_mem(buf, &b).map(|_| 0)
+    put(4 * PTR, fs.managed as u64 * page);
+    put(5 * PTR, fs.free as u64 * page);
+    b[10 * PTR..10 * PTR + 2].copy_from_slice(&(process::all().len() as u16).to_le_bytes());
+    b[13 * PTR..13 * PTR + 4].copy_from_slice(&1u32.to_le_bytes());
+    t.write_mem(buf, &b[..size]).map(|_| 0)
 }
 
 fn sys_prlimit(t: &mut Thread, res: usize, new: usize, old: usize) -> R {

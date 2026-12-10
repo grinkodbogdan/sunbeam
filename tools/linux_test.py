@@ -2,7 +2,7 @@
 """Linux personality test: boots Sunbeam with an initramfs in 8 MB and
 drives an unmodified, statically linked BusyBox shell.
 
-    linux_test.py [--arch x86_64|aarch64]
+    linux_test.py [--arch x86_64|aarch64|riscv64]
 """
 import argparse
 import os
@@ -15,7 +15,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
 ap = argparse.ArgumentParser()
-ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64", "riscv64"])
 ARCH = ap.parse_args().arch
 INITRD = os.path.join(ROOT, "build", ARCH, "initramfs.cpio")
 COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot"]
@@ -23,12 +23,21 @@ if ARCH == "x86_64":
     ARGV = ["qemu-system-x86_64", *COMMON, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
     EXIT_OK = 33
-else:
+elif ARCH == "aarch64":
     # QEMU does not hand an initrd to ELF kernels, so the generic loader
     # places it in RAM and the command line says where (initrd=ADDR,SIZE).
     ADDR = 0x40500000
     ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
             "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
+            "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
+            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
+    EXIT_OK = 0
+else:
+    # OpenSBI below 0x80200000, the kernel at 0x80200000, QEMU's device
+    # tree near the top of the 8 MB: the initrd goes in between.
+    ADDR = 0x80300000
+    ARGV = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", *COMMON,
+            "-kernel", os.path.join(ROOT, "build/riscv64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
             "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
     EXIT_OK = 0

@@ -8,11 +8,17 @@
 //!   the ESP-IDF bootloader (Sunbeam-M). Static board file, interrupt
 //!   matrix, SYSTIMER, ESP UART + USB Serial/JTAG.
 //!
-//! Translation is off (satp = 0 / M-mode): physical addresses are kernel
-//! pointers. Sv39/Sv48 paging arrives with VmSpace.
+//! RV64 runs in the higher half: boot code turns on Sv39 with a direct map
+//! of physical 0-4 GiB at `PHYS_OFFSET` (gigapages, see rv64s.inc), and
+//! user address spaces use the lower half (`paging`, `user`). RV32 runs
+//! with translation off (M-mode): physical addresses are kernel pointers.
 
 pub(crate) mod console;
 pub(crate) mod cpu;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod paging;
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) mod user;
 
 #[cfg(not(feature = "esp32c3"))]
 #[path = "chip_virt.rs"]
@@ -28,11 +34,13 @@ use crate::trap;
 // One assembly unit: the mode header defines macros used by all three.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(concat!(
-    include_str!("rv64s.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s")
+    include_str!("rv64s.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s"),
+    include_str!("user.s"), include_str!("fp64.s")
 ));
 #[cfg(all(target_arch = "riscv32", not(feature = "esp32c3")))]
 core::arch::global_asm!(concat!(
-    include_str!("rv32m.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s")
+    include_str!("rv32m.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s"),
+    include_str!("user.s")
 ));
 #[cfg(all(target_arch = "riscv32", feature = "esp32c3"))]
 core::arch::global_asm!(concat!(
@@ -58,18 +66,21 @@ pub(crate) use xcsr;
 #[cfg(target_arch = "riscv64")]
 mod mode {
     pub(crate) const NAME: &str = "riscv64";
-    pub(crate) const MAX_PHYS: u64 = 1 << 56;
+    /// The boot root direct-maps the first 4 GiB.
+    pub(crate) const MAX_PHYS: u64 = 1 << 32;
     pub(crate) const STATUS_IE: usize = 1 << 1; // SIE
+    /// Kernel virtual address of physical address 0 (Sv39 upper half).
+    pub(crate) const PHYS_OFFSET: usize = 0xFFFF_FFC0_0000_0000;
 }
 #[cfg(target_arch = "riscv32")]
 mod mode {
     pub(crate) const NAME: &str = "riscv32";
     pub(crate) const MAX_PHYS: u64 = 1 << 32;
     pub(crate) const STATUS_IE: usize = 1 << 3; // MIE
+    /// Physical addresses are kernel pointers here (no translation).
+    pub(crate) const PHYS_OFFSET: usize = 0;
 }
-pub(crate) use mode::{MAX_PHYS, NAME};
-/// Physical addresses are kernel pointers here (no direct-map offset).
-pub(crate) const PHYS_OFFSET: usize = 0;
+pub(crate) use mode::{MAX_PHYS, NAME, PHYS_OFFSET};
 
 unsafe extern "C" {
     fn sbf_switch(save_sp: *mut usize, load_sp: usize);
@@ -122,6 +133,19 @@ extern "C" fn sbf_rv_trap(f: &mut Frame) {
 }
 
 pub(crate) fn init_cpu() {
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Drop the boot identity map: the lower half now belongs to user
+        // space. Enable the FP unit for user code (sstatus.FS = Initial);
+        // the kernel is built without F/D and never touches it.
+        // SAFETY: we run in the higher half, which the entries cleared here
+        // do not cover; the boot root is never freed.
+        unsafe {
+            let root = &mut *(crate::mem::phys_to_virt(kernel_root()) as *mut [u64; 512]);
+            root[..256].fill(0);
+            core::arch::asm!("sfence.vma", "csrs sstatus, {}", in(reg) 1usize << 13);
+        }
+    }
     chip::init_cpu();
 }
 
@@ -153,6 +177,7 @@ pub(crate) unsafe fn init_task_stack(top: usize, arg: usize) -> usize {
     sp
 }
 
+#[cfg(target_arch = "riscv32")]
 unsafe extern "C" {
     static __kernel_start: u8;
     static __kernel_end: u8;
@@ -160,6 +185,41 @@ unsafe extern "C" {
 
 /// Physical range of the kernel image (linker-script symbols; only their
 /// addresses are taken).
+#[cfg(target_arch = "riscv32")]
 pub(crate) fn kernel_image() -> (usize, usize) {
     (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+}
+
+// Physical addresses of low (boot) symbols. Higher-half code cannot reach
+// them PC-relative (+-2 GiB), so they are stored as absolute data words.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".section .rodata",
+    ".balign 8",
+    ".global sbf_phys_symbols",
+    "sbf_phys_symbols:",
+    ".quad __kernel_start, __kernel_end, sbf_rv_boot_root",
+);
+
+#[cfg(target_arch = "riscv64")]
+unsafe extern "C" {
+    static sbf_phys_symbols: [u64; 3];
+}
+
+#[cfg(target_arch = "riscv64")]
+fn phys_symbol(i: usize) -> usize {
+    // SAFETY: a read-only table emitted above and filled in by the linker.
+    unsafe { core::ptr::addr_of!(sbf_phys_symbols).read()[i] as usize }
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn kernel_image() -> (usize, usize) {
+    (phys_symbol(0), phys_symbol(1))
+}
+
+/// Physical address of the boot root: the kernel half every user root
+/// copies, and the active root when no user address space is.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn kernel_root() -> usize {
+    phys_symbol(2)
 }

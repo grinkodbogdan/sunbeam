@@ -30,3 +30,23 @@
     rdtime t2
     bnez a0, .Lpark
 .endm
+.macro ENABLE_MMU
+.endm
+
+# User-mode entry/exit (user.s): machine CSRs; UserRegs keeps 8-byte slots
+# on every width, RV32 uses the low word.
+.equ CSR_XSTATUS, 0x300
+.equ CSR_XTVEC, 0x305
+.equ CSR_XSCRATCH, 0x340
+.equ CSR_XEPC, 0x341
+.equ CSR_XCAUSE, 0x342
+.equ CSR_XTVAL, 0x343
+.equ XSTATUS_IE, 1 << 3             # MIE
+.equ XSTATUS_PIE, 1 << 7            # MPIE
+.equ XSTATUS_PP, 3 << 11            # MPP (clear = U)
+.macro ULD rd, n, base
+    lw \rd, \n*8(\base)
+.endm
+.macro UST rs, n, base
+    sw \rs, \n*8(\base)
+.endm

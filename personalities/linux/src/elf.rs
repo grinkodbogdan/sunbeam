@@ -1,18 +1,26 @@
-//! ELF64 loader for static x86-64 Linux executables (and `#!` scripts).
+//! ELF loader for static Linux executables (and `#!` scripts): ELF64 on
+//! the MMU targets, ELF32 on Sunbeam-M.
 //!
-//! Read-only segments are mapped straight from the file's page frames, so
-//! every process running the same program shares one copy of its code.
-//! Writable segments get private pages. Dynamically linked programs
-//! (PT_INTERP) are not supported yet.
+//! With an MMU, read-only segments are mapped straight from the file's
+//! page frames, so every process running the same program shares one copy
+//! of its code, and writable segments get private pages. Without one
+//! (`load_nommu`), the program must be position-independent (static-PIE):
+//! the whole image, its stack and the signal trampoline go into one
+//! region at whatever address the kernel finds, and the program relocates
+//! itself (as musl's rcrt1 does). Dynamically linked programs (PT_INTERP)
+//! are not supported yet.
 
-use crate::mm::{page_down, page_up, Mm, STACK_TOP};
+use crate::mm::{page_down, page_up, Mm};
 use alloc::string::{String, ToString};
+#[cfg(target_pointer_width = "64")]
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use sbf::user::UserContext;
-use sbf::vm::{Perm, SharedFrames, VmSpace, PAGE_SIZE};
-use sunbeam_kernel::vfs::{self, errno::*, S_IFMT, S_IFREG};
+#[cfg(target_pointer_width = "64")]
+use sbf::vm::SharedFrames;
+use sbf::vm::{Perm, VmSpace, PAGE_SIZE};
+use sunbeam_kernel::vfs::{self, errno::*, Inode, S_IFMT, S_IFREG};
 
 pub struct Image {
     pub space: VmSpace,
@@ -24,9 +32,14 @@ pub struct Image {
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
+#[cfg_attr(target_pointer_width = "32", allow(dead_code))]
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
+#[cfg(target_pointer_width = "64")]
 const PIE_BASE: usize = 0x5555_5555_4000;
+/// ELFCLASS64 or ELFCLASS32: the native word size.
+const CLASS: u8 = if usize::BITS == 64 { 2 } else { 1 };
+const WORD: usize = core::mem::size_of::<usize>();
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -40,11 +53,79 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 struct Phdr {
     kind: u32,
+    #[cfg_attr(target_pointer_width = "32", allow(dead_code))] // one RWX region without an MMU
     flags: u32,
     offset: usize,
     vaddr: usize,
     filesz: usize,
     memsz: usize,
+}
+
+struct Elf {
+    etype: u16,
+    entry: usize,
+    phoff: usize,
+    phentsize: usize,
+    phdrs: Vec<Phdr>,
+}
+
+/// A native-width field (u32 in ELF32, u64 in ELF64).
+fn word_at(b: &[u8], o: usize) -> usize {
+    if WORD == 8 { u64_at(b, o) as usize } else { u32_at(b, o) as usize }
+}
+
+fn parse(path: &str, node: &Inode, head: &[u8]) -> Result<Elf, Errno> {
+    let n = head.len();
+    if n < (if WORD == 8 { 64 } else { 52 }) || &head[..4] != b"\x7fELF" || head[4] != CLASS || head[5] != 1 || u16_at(head, 18) != crate::abi::ELF_MACHINE {
+        return Err(ENOEXEC);
+    }
+    let etype = u16_at(head, 16);
+    if etype != ET_EXEC && etype != ET_DYN {
+        return Err(ENOEXEC);
+    }
+    // e_entry, e_phoff, then e_phentsize/e_phnum after e_shoff, e_flags, e_ehsize.
+    let entry = word_at(head, 24);
+    let phoff = word_at(head, 24 + WORD);
+    let ph = 24 + 3 * WORD + 6;
+    let phentsize = u16_at(head, ph) as usize;
+    let phnum = u16_at(head, ph + 2) as usize;
+    let min_ent = if WORD == 8 { 56 } else { 32 };
+    if phentsize < min_ent || phnum == 0 || phnum > 64 {
+        return Err(ENOEXEC);
+    }
+    let mut table = vec![0u8; phentsize * phnum];
+    if node.read_at(phoff as u64, &mut table)? != table.len() {
+        return Err(ENOEXEC);
+    }
+    let phdrs: Vec<Phdr> = (0..phnum)
+        .map(|i| {
+            let b = &table[i * phentsize..];
+            if WORD == 8 {
+                Phdr {
+                    kind: u32_at(b, 0),
+                    flags: u32_at(b, 4),
+                    offset: u64_at(b, 8) as usize,
+                    vaddr: u64_at(b, 16) as usize,
+                    filesz: u64_at(b, 32) as usize,
+                    memsz: u64_at(b, 40) as usize,
+                }
+            } else {
+                Phdr {
+                    kind: u32_at(b, 0),
+                    offset: u32_at(b, 4) as usize,
+                    vaddr: u32_at(b, 8) as usize,
+                    filesz: u32_at(b, 16) as usize,
+                    memsz: u32_at(b, 20) as usize,
+                    flags: u32_at(b, 24),
+                }
+            }
+        })
+        .collect();
+    if phdrs.iter().any(|p| p.kind == PT_INTERP) {
+        sbf::kprintln!("[linux] {}: dynamically linked programs are not supported yet", path);
+        return Err(ENOEXEC);
+    }
+    Ok(Elf { etype, entry, phoff, phentsize, phdrs })
 }
 
 fn vm_err(_: sbf::vm::VmError) -> Errno {
@@ -81,41 +162,18 @@ pub fn load(path: &str, argv: &[String], envp: &[String], depth: u32) -> Result<
         return load(&interp, &args, envp, depth + 1);
     }
 
-    if n < 64 || &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 || u16_at(head, 18) != crate::abi::ELF_MACHINE {
-        return Err(ENOEXEC);
-    }
-    let etype = u16_at(head, 16);
-    if etype != ET_EXEC && etype != ET_DYN {
-        return Err(ENOEXEC);
-    }
-    let entry = u64_at(head, 24) as usize;
-    let phoff = u64_at(head, 32) as usize;
-    let phentsize = u16_at(head, 54) as usize;
-    let phnum = u16_at(head, 56) as usize;
-    if phentsize < 56 || phnum == 0 || phnum > 64 {
-        return Err(ENOEXEC);
-    }
-    let mut table = vec![0u8; phentsize * phnum];
-    if node.read_at(phoff as u64, &mut table)? != table.len() {
-        return Err(ENOEXEC);
-    }
-    let phdrs: Vec<Phdr> = (0..phnum)
-        .map(|i| {
-            let b = &table[i * phentsize..];
-            Phdr {
-                kind: u32_at(b, 0),
-                flags: u32_at(b, 4),
-                offset: u64_at(b, 8) as usize,
-                vaddr: u64_at(b, 16) as usize,
-                filesz: u64_at(b, 32) as usize,
-                memsz: u64_at(b, 40) as usize,
-            }
-        })
-        .collect();
-    if phdrs.iter().any(|p| p.kind == PT_INTERP) {
-        sbf::kprintln!("[linux] {}: dynamically linked programs are not supported yet", path);
-        return Err(ENOEXEC);
-    }
+    let elf = parse(path, &node, head)?;
+    let name = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a).to_string()).unwrap_or_default();
+    #[cfg(target_pointer_width = "32")]
+    return load_nommu(path, &node, elf, argv, envp, name);
+    #[cfg(target_pointer_width = "64")]
+    load_mmu(path, &node, elf, argv, envp, name)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn load_mmu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String], name: String) -> Result<Image, Errno> {
+    let Elf { etype, entry, phoff, phentsize, phdrs } = elf;
+    let phnum = phdrs.len();
     let bias = if etype == ET_DYN { PIE_BASE } else { 0 };
 
     // Program text is shared from the file's frames; a file written at run
@@ -141,7 +199,7 @@ pub fn load(path: &str, argv: &[String], envp: &[String], depth: u32) -> Result<
         let perm = Perm { write: p.flags & 2 != 0, exec: p.flags & 1 != 0 };
         let start = page_down(va);
         let end = page_up(va + p.memsz);
-        if end > STACK_TOP / 2 {
+        if end > crate::mm::STACK_TOP / 2 {
             return Err(ENOEXEC);
         }
         if p.offset == 0 {
@@ -194,10 +252,72 @@ pub fn load(path: &str, argv: &[String], envp: &[String], depth: u32) -> Result<
         mm.remove(s, e);
         mm.add(s, e, p);
     }
-    let execfn = path.to_string();
-    let sp = build_stack(&mut space, &mut mm, argv, envp, &execfn, phdr_addr, phentsize, phnum, entry + bias)?;
-    let name = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a).to_string()).unwrap_or_default();
-    Ok(Image { space, ctx: UserContext::new(entry + bias, sp), mm, name })
+    let top = crate::mm::STACK_TOP;
+    let st = stack_layout(top, argv, envp, path, phdr_addr, phentsize, phnum, entry + bias)?;
+    let low = page_down(st.sp);
+    space.map_zeroed(low, top - low, Perm::RW).map_err(vm_err)?;
+    crate::abi::map_sigpage(&mut space).map_err(vm_err)?;
+    space.write(st.sp, &st.table).map_err(vm_err)?;
+    space.write(st.strings_at, &st.strings).map_err(vm_err)?;
+    Ok(Image { space, ctx: UserContext::new(entry + bias, st.sp), mm, name })
+}
+
+/// Without an MMU: one region holds the image (at its link-time layout,
+/// shifted), the signal trampoline, and the stack on top.
+#[cfg(target_pointer_width = "32")]
+fn load_nommu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String], name: String) -> Result<Image, Errno> {
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    if elf.etype != ET_DYN {
+        sbf::kprintln!("[linux] {}: not position-independent (link with -static-pie): no MMU to place it", path);
+        return Err(ENOEXEC);
+    }
+    let loads: Vec<&Phdr> = elf.phdrs.iter().filter(|p| p.kind == PT_LOAD && p.memsz > 0).collect();
+    let lo = page_down(loads.iter().map(|p| p.vaddr).min().ok_or(ENOEXEC)?);
+    let hi = loads.iter().map(|p| p.vaddr.checked_add(p.memsz)).try_fold(0usize, |m, e| e.map(|e| m.max(e))).ok_or(ENOEXEC)?;
+    let stack = elf
+        .phdrs
+        .iter()
+        .find(|p| p.kind == PT_GNU_STACK && p.memsz > 0)
+        .map_or(crate::mm::STACK_SIZE, |p| page_up(p.memsz).min(crate::mm::STACK_MAX));
+    let tramp_off = (hi - lo + 15) & !15;
+    let tramp = crate::abi::sigtramp_code();
+    let image_len = tramp_off + tramp.len();
+    let total = page_up(image_len) + stack;
+
+    let mut space = VmSpace::new().map_err(vm_err)?;
+    let region = space.alloc(total, Perm::RWX).map_err(vm_err)?;
+    let base = region - lo;
+    let mut buf = vec![0u8; 4096];
+    for p in &loads {
+        if p.filesz > p.memsz {
+            return Err(ENOEXEC);
+        }
+        let mut done = 0;
+        while done < p.filesz {
+            let k = (p.filesz - done).min(buf.len());
+            if node.read_at((p.offset + done) as u64, &mut buf[..k])? != k {
+                return Err(ENOEXEC);
+            }
+            space.write(base + p.vaddr + done, &buf[..k]).map_err(vm_err)?;
+            done += k;
+        }
+    }
+    let sigtramp = region + tramp_off;
+    space.write(sigtramp, &tramp).map_err(vm_err)?;
+    let phdr_addr = match elf.phdrs.iter().find(|p| p.kind == PT_PHDR) {
+        Some(p) => base + p.vaddr,
+        None => loads.iter().find(|p| p.offset == 0).map_or(0, |p| base + p.vaddr + elf.phoff),
+    };
+    let top = region + total;
+    let st = stack_layout(top, argv, envp, path, phdr_addr, elf.phentsize, elf.phdrs.len(), base + elf.entry)?;
+    if st.sp < region + page_up(image_len) {
+        return Err(E2BIG);
+    }
+    space.write(st.sp, &st.table).map_err(vm_err)?;
+    space.write(st.strings_at, &st.strings).map_err(vm_err)?;
+    let mut mm = Mm::new(sigtramp);
+    mm.add(region, top, Perm::RWX);
+    Ok(Image { space, ctx: UserContext::new(base + elf.entry, st.sp), mm, name })
 }
 
 fn random_bytes() -> [u8; 16] {
@@ -212,11 +332,19 @@ fn random_bytes() -> [u8; 16] {
     out
 }
 
-/// Lays out argc/argv/envp/auxv on the new stack; returns the initial sp.
+struct StackImage {
+    sp: usize,
+    /// argc, argv, envp, auxv: native words at `sp`.
+    table: Vec<u8>,
+    strings_at: usize,
+    strings: Vec<u8>,
+}
+
+/// Lays out argc/argv/envp/auxv below `top` (strings and random bytes at
+/// the very top); returns where everything goes.
 #[allow(clippy::too_many_arguments)]
-fn build_stack(
-    space: &mut VmSpace,
-    mm: &mut Mm,
+fn stack_layout(
+    top: usize,
     argv: &[String],
     envp: &[String],
     execfn: &str,
@@ -224,13 +352,12 @@ fn build_stack(
     phent: usize,
     phnum: usize,
     entry: usize,
-) -> Result<usize, Errno> {
+) -> Result<StackImage, Errno> {
     let strings: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1 + 7 + 16;
     if strings > 128 * 1024 {
         return Err(E2BIG);
     }
-    // Strings and random bytes at the very top.
-    let mut top = STACK_TOP;
+    let mut top = top;
     let mut blob: Vec<u8> = Vec::new();
     let mut place = |bytes: &[u8], blob: &mut Vec<u8>| -> usize {
         blob.splice(0..0, bytes.iter().copied());
@@ -248,31 +375,31 @@ fn build_stack(
     let arg_p: Vec<usize> = argv.iter().map(|s| put_str(s, &mut blob)).collect();
     let random_p = place(&random_bytes(), &mut blob);
 
-    let hwcap = crate::abi::hwcap();
-    let aux: [(u64, u64); 17] = [
-        (3, phdr as u64),
-        (4, phent as u64),
-        (5, phnum as u64),
-        (6, PAGE_SIZE as u64),
+    let hwcap = crate::abi::hwcap() as usize;
+    let aux: [(usize, usize); 17] = [
+        (3, phdr),
+        (4, phent),
+        (5, phnum),
+        (6, PAGE_SIZE),
         (7, 0),
         (8, 0),
-        (9, entry as u64),
+        (9, entry),
         (11, 0),
         (12, 0),
         (13, 0),
         (14, 0),
-        (15, platform_p as u64),
+        (15, platform_p),
         (16, hwcap),
         (17, 100),
         (23, 0),
-        (25, random_p as u64),
-        (31, execfn_p as u64),
+        (25, random_p),
+        (31, execfn_p),
     ];
-    let mut words: Vec<u64> = Vec::new();
-    words.push(argv.len() as u64);
-    words.extend(arg_p.iter().map(|&p| p as u64));
+    let mut words: Vec<usize> = Vec::new();
+    words.push(argv.len());
+    words.extend(arg_p.iter().copied());
     words.push(0);
-    words.extend(env_p.iter().map(|&p| p as u64));
+    words.extend(env_p.iter().copied());
     words.push(0);
     for (k, v) in aux {
         words.push(k);
@@ -280,17 +407,10 @@ fn build_stack(
     }
     words.push(0);
     words.push(0);
-    let sp = (top - words.len() * 8) & !0xF;
-
-    let low = page_down(sp);
-    space.map_zeroed(low, STACK_TOP - low, Perm::RW).map_err(vm_err)?;
-    crate::abi::map_sigpage(space).map_err(vm_err)?;
-    let mut table = Vec::with_capacity(words.len() * 8);
+    let sp = (top - words.len() * WORD) & !0xF;
+    let mut table = Vec::with_capacity(words.len() * WORD);
     for w in &words {
         table.extend_from_slice(&w.to_le_bytes());
     }
-    space.write(sp, &table).map_err(vm_err)?;
-    space.write(top, &blob).map_err(vm_err)?;
-    let _ = mm;
-    Ok(sp)
+    Ok(StackImage { sp, table, strings_at: top, strings: blob })
 }

@@ -10,6 +10,8 @@ use sunbeam_kernel::vfs::{errno::*, Stat};
 pub const ELF_MACHINE: u16 = 62;
 pub const PLATFORM: &str = "x86_64";
 pub const UNAME_MACHINE: &str = "x86_64";
+/// struct sigaction has sa_restorer (between sa_flags and sa_mask).
+pub const SIGACTION_HAS_RESTORER: bool = true;
 /// Length of the `syscall` instruction (for restarts).
 const SYSCALL_LEN: usize = 2;
 

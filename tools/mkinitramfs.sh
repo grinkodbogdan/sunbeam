@@ -2,11 +2,18 @@
 # Builds the initramfs for one architecture: BusyBox (static), its applet
 # links, a C test program and /init.
 #
-#   tools/mkinitramfs.sh [x86_64|aarch64]      -> build/<arch>/initramfs.cpio
+#   tools/mkinitramfs.sh [x86_64|aarch64|riscv64|riscv32]  -> build/<arch>/initramfs.cpio
 #
 # BusyBox comes from $BUSYBOX if set. Otherwise x86_64 uses the host's
-# /bin/busybox (busybox-static) and aarch64 downloads busybox-static:arm64
-# with apt (needs `dpkg --add-architecture arm64` and an arm64 apt source).
+# /bin/busybox (busybox-static); aarch64 and riscv64 use Ubuntu's
+# busybox-static for that architecture: `apt-get download` if an apt source
+# for it is configured, else the same version straight from the Ubuntu
+# ports archive. The C test program needs musl-gcc (x86_64) or the
+# <arch>-linux-gnu-gcc cross compiler with its static glibc.
+#
+# riscv32 (Sunbeam-M, no MMU) gets the micro initramfs instead: /init and
+# /bin/child from userspace/micro, static-PIE ELF32 built with
+# riscv64-unknown-elf-gcc (rv32imac/ilp32 multilib) and linked by ld.lld.
 set -e
 ARCH=${1:-x86_64}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,21 +21,51 @@ OUT="$ROOT/build/$ARCH/initramfs.cpio"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 
+if [ "$ARCH" = riscv32 ]; then
+    SRC="$ROOT/userspace/micro"
+    CC="riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32 -Os -fPIE -fvisibility=hidden -ffreestanding -fno-builtin -nostdlib -mno-relax -Wall"
+    LIBGCC=$(riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32 -print-libgcc-file-name)
+    OBJ="$ROOT/build/$ARCH/micro"
+    mkdir -p "$OBJ" "$STAGE/bin" "$STAGE/etc" "$STAGE/tmp"
+    $CC -c -o "$OBJ/crt.o" "$SRC/crt.S"
+    $CC -c -o "$OBJ/rt.o" "$SRC/rt.c"
+    for p in init child; do
+        $CC -c -o "$OBJ/$p.o" "$SRC/$p.c"
+        ld.lld -m elf32lriscv -static -pie --no-dynamic-linker -z text --gc-sections -s \
+            -o "$OBJ/$p" "$OBJ/crt.o" "$OBJ/rt.o" "$OBJ/$p.o" "$LIBGCC"
+    done
+    cp "$OBJ/init" "$STAGE/init"
+    cp "$OBJ/child" "$STAGE/bin/child"
+    echo "Welcome to Sunbeam-M: Linux programs without an MMU." > "$STAGE/etc/motd"
+    mkdir -p "$(dirname "$OUT")"
+    (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet > "$OUT")
+    echo "initramfs ($ARCH): $(du -k "$OUT" | cut -f1) KiB -> $OUT"
+    exit 0
+fi
+
 case "$ARCH" in
 x86_64)
     BB=${BUSYBOX:-/bin/busybox}
     CC="musl-gcc -static -O2"
     ;;
-aarch64)
-    BB=${BUSYBOX:-$ROOT/build/aarch64/busybox}
+aarch64|riscv64)
+    BB=${BUSYBOX:-$ROOT/build/$ARCH/busybox}
+    DEBARCH=$ARCH
+    [ "$ARCH" = aarch64 ] && DEBARCH=arm64
     if [ ! -x "$BB" ]; then
         DL=$(mktemp -d)
-        (cd "$DL" && apt-get download busybox-static:arm64 >/dev/null && dpkg-deb -x busybox-static_*.deb x)
+        if ! (cd "$DL" && apt-get download "busybox-static:$DEBARCH" >/dev/null 2>&1); then
+            VER=$(dpkg-query -W -f '${Version}' busybox-static 2>/dev/null | sed 's/^[0-9]*://')
+            [ -n "$VER" ] || { echo "mkinitramfs: install busybox-static (its version picks the $DEBARCH package)" >&2; exit 1; }
+            curl -sfL -o "$DL/busybox-static_${VER}_$DEBARCH.deb" \
+                "http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_${VER}_$DEBARCH.deb"
+        fi
+        (cd "$DL" && dpkg-deb -x busybox-static_*.deb x)
         mkdir -p "$(dirname "$BB")"
         cp "$DL/x/usr/bin/busybox" "$BB"
         rm -rf "$DL"
     fi
-    CC="aarch64-linux-gnu-gcc -static -O2"
+    CC="$ARCH-linux-gnu-gcc -static -O2"
     ;;
 *)
     echo "mkinitramfs: unsupported arch $ARCH" >&2

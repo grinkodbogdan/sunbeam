@@ -16,7 +16,7 @@ const ESP_UART: usize = 1;
 
 fn set(d: &DeviceDesc, kind: usize) {
     if let RegSpace::Mmio { base, .. } = d.regs {
-        BASE.store(base as usize, Ordering::Relaxed);
+        BASE.store(crate::mem::phys_to_virt(base as usize), Ordering::Relaxed);
         SHIFT.store(d.reg_shift as usize, Ordering::Relaxed);
         KIND.store(kind, Ordering::Relaxed);
         EARLY.store(true, Ordering::Release);

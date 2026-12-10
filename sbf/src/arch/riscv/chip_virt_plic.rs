@@ -16,7 +16,7 @@ pub(crate) fn present() -> bool {
 
 pub(crate) fn init() {
     let base = crate::platform::with(|b| b.intc[0]) as usize;
-    BASE.store(base, Ordering::Relaxed);
+    BASE.store(if base == 0 { 0 } else { crate::mem::phys_to_virt(base) }, Ordering::Relaxed);
     if base != 0 {
         // SAFETY: the PLIC register block from the device tree is owned by
         // SBF; threshold 0 lets every enabled source through.

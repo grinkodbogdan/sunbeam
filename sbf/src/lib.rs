@@ -37,7 +37,13 @@ pub mod profile;
 pub mod sync;
 pub mod task;
 pub mod time;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64",
+          all(target_arch = "riscv32", target_has_atomic = "ptr")))]
 pub mod user;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+pub mod vm;
+/// Sunbeam-M: user memory without an MMU (regions at physical addresses).
+/// Needs atomics (reference-counted regions): not on the ESP32-C3's RV32IMC.
+#[cfg(all(target_arch = "riscv32", target_has_atomic = "ptr"))]
+#[path = "vm_nommu.rs"]
 pub mod vm;

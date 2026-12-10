@@ -9,7 +9,7 @@
 
 use crate::arch::user as au;
 use crate::sync::IrqGuard;
-use crate::vm::{VmSpace, USER_TOP};
+use crate::vm::VmSpace;
 use alloc::boxed::Box;
 
 /// Saved user registers, FPU/SIMD state and TLS base of one thread.
@@ -101,14 +101,24 @@ impl UserContext {
 pub fn run(space: &VmSpace, ctx: &mut UserContext) -> Exit {
     assert!(!crate::trap::in_interrupt(), "user::run from interrupt context");
     let r = &mut *ctx.regs;
-    if r.pc() >= USER_TOP || r.sp() >= USER_TOP {
-        return Exit::Exception { kind: ExceptionKind::Other(u32::MAX), pc: r.pc() };
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        if r.pc() >= crate::vm::USER_TOP || r.sp() >= crate::vm::USER_TOP {
+            return Exit::Exception { kind: ExceptionKind::Other(u32::MAX), pc: r.pc() };
+        }
+        r.root = space.root_phys() as u64;
     }
-    r.root = space.root_phys() as u64;
+    // No MMU: pc and sp are plain addresses; the protection image lets
+    // U-mode reach only the regions of `space`, so a bad pc or sp faults
+    // in U-mode like any other stray access.
+    #[cfg(target_arch = "riscv32")]
+    {
+        r.pmp = au::Pmp::from_runs(space.runs());
+    }
     let _irq = IrqGuard::new();
-    // SAFETY: `space` is borrowed for the whole call, so its root and every
-    // frame it maps stay alive while user code runs; pc/sp are user
-    // addresses (checked above).
+    // SAFETY: `space` is borrowed for the whole call, so its root (or its
+    // regions) and every frame it maps stay alive while user code runs;
+    // pc/sp are user addresses (checked above) or confined by protection.
     let reason = unsafe { au::enter(r) };
     if reason == au::REASON_SYSCALL {
         return Exit::Syscall;
