@@ -81,7 +81,7 @@ pub fn load(path: &str, argv: &[String], envp: &[String], depth: u32) -> Result<
         return load(&interp, &args, envp, depth + 1);
     }
 
-    if n < 64 || &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 || u16_at(head, 18) != 62 {
+    if n < 64 || &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 || u16_at(head, 18) != crate::abi::ELF_MACHINE {
         return Err(ENOEXEC);
     }
     let etype = u16_at(head, 16);
@@ -243,12 +243,12 @@ fn build_stack(
         place(&b, blob)
     };
     let execfn_p = put_str(execfn, &mut blob);
-    let platform_p = put_str("x86_64", &mut blob);
+    let platform_p = put_str(crate::abi::PLATFORM, &mut blob);
     let env_p: Vec<usize> = envp.iter().map(|s| put_str(s, &mut blob)).collect();
     let arg_p: Vec<usize> = argv.iter().map(|s| put_str(s, &mut blob)).collect();
     let random_p = place(&random_bytes(), &mut blob);
 
-    let hwcap = core::arch::x86_64::__cpuid(1).edx as u64;
+    let hwcap = crate::abi::hwcap();
     let aux: [(u64, u64); 17] = [
         (3, phdr as u64),
         (4, phent as u64),
@@ -284,6 +284,7 @@ fn build_stack(
 
     let low = page_down(sp);
     space.map_zeroed(low, STACK_TOP - low, Perm::RW).map_err(vm_err)?;
+    crate::abi::map_sigpage(space).map_err(vm_err)?;
     let mut table = Vec::with_capacity(words.len() * 8);
     for w in &words {
         table.extend_from_slice(&w.to_le_bytes());

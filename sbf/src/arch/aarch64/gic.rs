@@ -10,17 +10,17 @@ static GICR: AtomicUsize = AtomicUsize::new(0);
 fn rd(base: &AtomicUsize, off: usize) -> u32 {
     // SAFETY: GIC register blocks from the device tree are owned by SBF
     // and mapped as device memory by boot.s.
-    unsafe { ((base.load(Ordering::Relaxed) + off) as *const u32).read_volatile() }
+    unsafe { ((crate::mem::phys_to_virt(base.load(Ordering::Relaxed)) + off) as *const u32).read_volatile() }
 }
 
 fn wr(base: &AtomicUsize, off: usize, v: u32) {
     // SAFETY: as in rd.
-    unsafe { ((base.load(Ordering::Relaxed) + off) as *mut u32).write_volatile(v) }
+    unsafe { ((crate::mem::phys_to_virt(base.load(Ordering::Relaxed)) + off) as *mut u32).write_volatile(v) }
 }
 
 fn wr64(base: &AtomicUsize, off: usize, v: u64) {
     // SAFETY: as in rd.
-    unsafe { ((base.load(Ordering::Relaxed) + off) as *mut u64).write_volatile(v) }
+    unsafe { ((crate::mem::phys_to_virt(base.load(Ordering::Relaxed)) + off) as *mut u64).write_volatile(v) }
 }
 
 const SGI_FRAME: usize = 0x1_0000;

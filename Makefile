@@ -37,6 +37,8 @@ KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
+LINUX_ARCHES := x86_64 aarch64
+
 .PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash
 
 all: check kernel
@@ -69,18 +71,27 @@ ifeq ($(ARCH),esp32c3)
 else
 	python3 tools/qemu_test.py --arch $(ARCH)
 endif
-ifeq ($(ARCH),x86_64)
-	sh tools/mkinitramfs.sh
-	python3 tools/linux_test.py
+ifneq ($(filter $(ARCH),$(LINUX_ARCHES)),)
+	sh tools/mkinitramfs.sh $(ARCH)
+	python3 tools/linux_test.py --arch $(ARCH)
 endif
 
 initramfs:
-	sh tools/mkinitramfs.sh
+	sh tools/mkinitramfs.sh $(ARCH)
 
+INITRD := build/$(ARCH)/initramfs.cpio
+INITRD_ADDR := 0x40500000
 linux: all initramfs
+ifeq ($(ARCH),x86_64)
 	qemu-system-x86_64 -m 8M -display none -serial stdio -no-reboot \
 	    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel build/x86_64/sunbeam.bin \
-	    -initrd build/initramfs.cpio -append qemu_exit
+	    -initrd $(INITRD) -append qemu_exit
+else
+	qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -m 8M -display none \
+	    -serial stdio -no-reboot -kernel build/aarch64/sunbeam \
+	    -device loader,file=$(INITRD),addr=$(INITRD_ADDR),force-raw=on \
+	    -append "qemu_exit initrd=$(INITRD_ADDR),$$(stat -c %s $(INITRD))"
+endif
 
 flash: all
 	espflash flash --chip $(ARCH) --monitor $(OUT)/sunbeam
@@ -91,8 +102,8 @@ all-arches: check
 test-all: all-arches
 	for a in x86_64 riscv64 aarch64 cortex-m riscv32; do python3 tools/qemu_test.py --arch $$a || exit 1; done
 	python3 tools/esp32c3_test.py
-	sh tools/mkinitramfs.sh
-	python3 tools/linux_test.py
+	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel && \
+	    sh tools/mkinitramfs.sh $$a && python3 tools/linux_test.py --arch $$a || exit 1; done
 
 clean:
 	cargo clean

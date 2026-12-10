@@ -3,7 +3,7 @@
 use crate::fd::FdTable;
 use crate::mm::{page_down, Mm};
 use crate::signal::{self, SigAction, SIGCHLD};
-use crate::{elf, syscall, tty};
+use crate::{abi, elf, syscall, tty};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use sbf::kprintln;
 use sbf::sync::SpinLock;
 use sbf::task::{self, WaitQueue};
-use sbf::user::{self, Exit, UserContext};
+use sbf::user::{self, ExceptionKind, Exit, UserContext};
 use sbf::vm::{VmSpace, PAGE_SIZE};
 use sunbeam_kernel::vfs::errno::*;
 
@@ -19,6 +19,8 @@ pub use crate::signal::NSIG;
 pub const SIGINT: u32 = 2;
 pub const SIGQUIT: u32 = 3;
 pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGBUS: u32 = 7;
 pub const SIGFPE: u32 = 8;
 pub const SIGSEGV: u32 = 11;
 pub const SIGPIPE: u32 = 13;
@@ -241,31 +243,36 @@ impl Thread {
                 return self.exit(status & 0x7F);
             }
             match user::run(&self.space, &mut self.ctx) {
-                Exit::Syscall => match syscall::dispatch(&mut self) {
+                Exit::Syscall => {
+                    let native = self.ctx.syscall_number();
+                    let arg0 = self.ctx.arg(0);
+                    match syscall::dispatch(&mut self) {
                     Action::Return(v) => {
-                        let nr = self.ctx.syscall_number();
+                        let nr = abi::normalize(native, [0; 6]).map_or(usize::MAX, |n| n.0);
                         if v == -(EINTR as isize) && syscall::restartable(nr) && signal::restartable(&self.info) {
                             // SA_RESTART: re-execute the syscall after the handler.
-                            let pc = self.ctx.pc();
-                            self.ctx.set_pc(pc - 2);
+                            abi::restart(&mut self.ctx, native, arg0);
                         } else {
                             self.ctx.set_return(v as usize);
                         }
                     }
                     Action::Replaced => {}
                     Action::Exit(status) => return self.exit(status),
-                },
+                    }
+                }
                 Exit::PageFault { addr, write, .. } => {
                     if !self.mm.fault(&mut self.space, addr, write) {
                         self.report("segmentation fault", addr);
                         return self.exit(SIGSEGV as i32);
                     }
                 }
-                Exit::Exception { vector, pc } => {
-                    let (what, sig) = match vector {
-                        0 => ("divide error", SIGFPE),
-                        6 => ("illegal instruction", SIGILL),
-                        _ => ("general protection fault", SIGSEGV),
+                Exit::Exception { kind, pc } => {
+                    let (what, sig) = match kind {
+                        ExceptionKind::DivideError => ("divide error", SIGFPE),
+                        ExceptionKind::IllegalInstruction => ("illegal instruction", SIGILL),
+                        ExceptionKind::Breakpoint => ("breakpoint", SIGTRAP),
+                        ExceptionKind::Alignment => ("alignment fault", SIGBUS),
+                        ExceptionKind::Other(_) => ("general protection fault", SIGSEGV),
                     };
                     self.report(what, pc);
                     return self.exit(sig as i32);

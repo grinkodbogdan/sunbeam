@@ -1,39 +1,41 @@
 //! Linux personality (UNTRUSTED, compiler-confined; PERS-1).
 //!
-//! Runs unmodified, statically linked x86-64 Linux programs on top of
+//! Runs unmodified, statically linked x86-64 and AArch64 Linux programs on top of
 //! SBF's `VmSpace` and `user::run`. Each Linux process is one kernel task
 //! whose closure owns the address space and register context and loops
 //! around `user::run`, dispatching system calls.
 //!
 //! Phase 1 scope: single-threaded processes; fork/vfork, execve, wait4;
 //! files, directories, pipes and the console tty; brk/mmap with demand
-//! paging; signals with default actions (no user handlers yet).
+//! paging; signals with handlers.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod abi;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod elf;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod fd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod mm;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod process;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod procfs;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod signal;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod syscall;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod tty;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
 /// Returns false when there is no initramfs (the kernel shell runs instead).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn start() -> bool {
     use alloc::string::{String, ToString};
     use alloc::vec;
@@ -92,7 +94,7 @@ pub fn start() -> bool {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn start() -> bool {
     false
 }

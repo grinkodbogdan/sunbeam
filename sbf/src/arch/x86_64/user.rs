@@ -3,6 +3,7 @@
 //! preemption paths for traps taken in ring 3.
 
 use super::{cpu, gdt, trap::TrapFrame};
+use crate::user::{ExceptionKind, Exit};
 
 /// Must match the offsets used in user.s.
 #[repr(C, align(16))]
@@ -20,13 +21,13 @@ pub(crate) struct UserRegs {
     pub(crate) fault_addr: u64,
 }
 
-pub(crate) const RAX: usize = 0;
-pub(crate) const RDX: usize = 3;
-pub(crate) const RSI: usize = 4;
-pub(crate) const RDI: usize = 5;
-pub(crate) const R8: usize = 7;
-pub(crate) const R9: usize = 8;
-pub(crate) const R10: usize = 9;
+const RAX: usize = 0;
+const RDX: usize = 3;
+const RSI: usize = 4;
+const RDI: usize = 5;
+const R8: usize = 7;
+const R9: usize = 8;
+const R10: usize = 9;
 
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
@@ -62,6 +63,74 @@ impl UserRegs {
         r.fpu[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
         r.fpu[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
         r
+    }
+
+    // Linux x86-64 convention: number in rax, args in rdi rsi rdx r10 r8 r9.
+    pub(crate) fn syscall_number(&self) -> usize {
+        self.gpr[RAX] as usize
+    }
+    pub(crate) fn arg(&self, i: usize) -> usize {
+        self.gpr[[RDI, RSI, RDX, R10, R8, R9][i]] as usize
+    }
+    pub(crate) fn set_return(&mut self, v: usize) {
+        self.gpr[RAX] = v as u64;
+    }
+    pub(crate) fn pc(&self) -> usize {
+        self.rip as usize
+    }
+    pub(crate) fn set_pc(&mut self, v: usize) {
+        self.rip = v as u64;
+    }
+    pub(crate) fn sp(&self) -> usize {
+        self.rsp as usize
+    }
+    pub(crate) fn set_sp(&mut self, v: usize) {
+        self.rsp = v as u64;
+    }
+    pub(crate) fn tls(&self) -> usize {
+        self.fs_base as usize
+    }
+    pub(crate) fn set_tls(&mut self, v: usize) {
+        self.fs_base = v as u64;
+    }
+    pub(crate) fn gprs(&self) -> &[u64] {
+        &self.gpr
+    }
+    pub(crate) fn gprs_mut(&mut self) -> &mut [u64] {
+        &mut self.gpr
+    }
+    pub(crate) fn flags(&self) -> u64 {
+        self.rflags
+    }
+    pub(crate) fn set_flags(&mut self, f: u64) {
+        self.rflags = f;
+    }
+    pub(crate) fn fpu(&self) -> &[u8] {
+        &self.fpu
+    }
+    /// Reserved MXCSR bits are cleared so FXRSTOR cannot fault in the kernel.
+    pub(crate) fn set_fpu(&mut self, image: &[u8]) {
+        let n = image.len().min(512);
+        self.fpu[..n].copy_from_slice(&image[..n]);
+        let mut mxcsr = u32::from_le_bytes(self.fpu[24..28].try_into().unwrap_or([0; 4]));
+        mxcsr &= 0xFFBF;
+        self.fpu[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        self.fpu[28..32].copy_from_slice(&0u32.to_le_bytes());
+    }
+}
+
+pub(crate) fn decode_exception(r: &UserRegs) -> Exit {
+    let pc = r.rip as usize;
+    match r.fault_vector {
+        14 => {
+            let e = r.fault_error;
+            Exit::PageFault { addr: r.fault_addr as usize, write: e & 2 != 0, exec: e & 16 != 0, present: e & 1 != 0 }
+        }
+        0 => Exit::Exception { kind: ExceptionKind::DivideError, pc },
+        3 => Exit::Exception { kind: ExceptionKind::Breakpoint, pc },
+        6 => Exit::Exception { kind: ExceptionKind::IllegalInstruction, pc },
+        17 => Exit::Exception { kind: ExceptionKind::Alignment, pc },
+        v => Exit::Exception { kind: ExceptionKind::Other(v as u32), pc },
     }
 }
 

@@ -7,13 +7,15 @@ on PCs, phones and microcontrollers. Requirement numbers (ARCH-1, FW-2,
 
 ## Linux programs run on Sunbeam (phase 1)
 
-On x86-64, the **Linux personality** runs unmodified static Linux binaries:
-Ubuntu's own `busybox` (glibc) and musl programs. They run in 8 MB of RAM,
-on SBF's `VmSpace` and `user::run`, with the personality written in safe
-Rust only.
+On x86-64 (PCs) and AArch64 (phones), the **Linux personality** runs
+unmodified static Linux binaries: Ubuntu's own `busybox` (glibc) for each
+architecture, plus C programs built with musl or glibc. They run in 8 MB
+of RAM, on SBF's `VmSpace` and `user::run`, with the personality written
+in safe Rust only. One personality serves both architectures.
 
 ```
-make ARCH=x86_64 && make linux        # boots to a BusyBox shell
+make ARCH=x86_64 linux                # boots to a BusyBox shell on a PC
+make ARCH=aarch64 linux               # the same on an ARM64 phone-class machine
 ```
 
 ```
@@ -29,12 +31,14 @@ Mem:           7672        3044        4628
 | Phase 1 exit criterion (spec section 11) | Result |
 |---|---|
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl programs |
-| Boot budget met on QEMU x86-64 | **39.6 ms** from kernel entry to the first user instruction (initramfs unpack included) |
+| Boot budget met on QEMU | **22 ms** (x86-64) and **22–32 ms** (AArch64) from kernel entry to the first user instruction, initramfs unpack included |
 
-`tools/linux_test.py` runs 18 checks, including no memory growth over
-50 fork+exec cycles. No unimplemented syscall is hit in the test session.
+`tools/linux_test.py --arch x86_64|aarch64` runs the same 18 checks on
+both, including no memory growth over 50 fork+exec cycles. With BusyBox
+loaded and `sh` running, 3.0 MB (x86-64) and 3.2 MB (AArch64) of the
+8 MB are in use. No unimplemented syscall is hit in the test session.
 
-What the personality provides (`personalities/linux`, ~2,300 lines, no
+What the personality provides (`personalities/linux`, ~3,100 lines, no
 `unsafe`):
 
 * **Processes:** fork/vfork/clone (no threads yet), execve (static ELF,
@@ -47,14 +51,25 @@ What the personality provides (`personalities/linux`, ~2,300 lines, no
 * **Files:** about 110 syscalls in total, covering files and directories,
   pipes, a tty with termios (canonical and raw), poll, and `/proc` (`ps`,
   `free`, `/proc/self`).
+* **Per-architecture ABI** (`src/abi/`): AArch64 syscall numbers are
+  translated to one internal table; each architecture supplies its
+  `struct stat`, signal frame (AArch64 adds an FP/SIMD record and a shared
+  sigreturn trampoline page, the role of the vDSO), syscall restart rule,
+  ELF machine and auxv `HWCAP`.
 
-SBF additions for user mode (x86-64, trusted):
+SBF additions for user mode (trusted):
 
-* Higher-half kernel with a direct map.
-* 4-level page tables, with NX, SMEP and SMAP when the CPU has them.
+* Higher-half kernel with a direct map on both architectures.
+* x86-64: 4-level page tables, with NX, SMEP and SMAP when the CPU has
+  them. AArch64: 39-bit TTBR0/TTBR1 split, user pages with UXN/PXN and
+  ASID-free switching.
 * `VmSpace` with shared frames and fork.
-* `user::run`, which returns on a syscall or fault. FPU state, TLS and
-  the address space are saved across preemption in ring 3.
+* `user::run`, which returns on a syscall or fault with an
+  architecture-neutral `Exit`. FPU/SIMD state, TLS (FS base or
+  TPIDR_EL0) and the address space are saved across preemption from user
+  mode.
+* The initrd comes from Multiboot, the device tree's `/chosen`
+  (`linux,initrd-start/end`), or `initrd=ADDR,SIZE` on the command line.
 
 The VFS (`services/kernel/src/vfs`) is a core service, so the NT
 personality can share it later.
@@ -112,7 +127,7 @@ The same source runs everywhere; only the arch backend differs:
 sbf/src/                 TRUSTED - the only code allowed `unsafe` (ARCH-1)
   arch/mod.rs            the arch contract every backend implements
   arch/x86_64/           Multiboot -> long mode, GDT/IDT, PIC/PIT
-  arch/aarch64/          EL1, MMU identity map, GICv3, generic timer, PSCI
+  arch/aarch64/          EL1 higher half, EL0 user mode, GICv3, generic timer, PSCI
   arch/riscv/            RV64 S-mode (SBI) and RV32 M-mode (CLINT), PLIC
   arch/cortex_m/         vectors, NVIC, SysTick, PendSV, MPS2 board file
   fdt.rs                 device-tree parser (bounds-checked)
@@ -142,7 +157,8 @@ from source), `ld.lld`, `objcopy`, and `qemu-system-{x86_64,aarch64,riscv64,risc
 make ARCH=aarch64           # gate + build build/aarch64/sunbeam
 make ARCH=cortex-m test     # boot in QEMU and run the checks
 make ARCH=riscv64 run       # interactive shell
-make test-all               # all five targets
+make ARCH=aarch64 linux     # BusyBox shell on AArch64 in 8 MB
+make test-all               # every target plus BusyBox on x86-64 and AArch64
 ```
 
 ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
@@ -160,14 +176,14 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 | HW-2 page tables specified in SPARK | not yet (fixed boot-time identity maps) |
 | HW-3 weak-memory litmus tests | not yet (AArch64 and RISC-V boot, but no litmus suite) |
 | BOOT-4 own EFI executable | not yet (Multiboot on PCs) |
-| Phase 1: Linux personality (user mode, syscalls, VFS) | **done on x86-64**: BusyBox in 8 MB, 39.6 ms to first user instruction |
-| Phase 1 on AArch64 / RISC-V | next: needs their VmSpace (page tables) and `user::run` backends |
+| Phase 1: Linux personality (user mode, syscalls, VFS) | **done on x86-64 and AArch64**: BusyBox in 8 MB, ~22 ms to first user instruction |
+| Phase 1 on RISC-V | next: needs its VmSpace (Sv39) and `user::run` backend |
 
 ## Known limitations
 
 * One CPU per system. SMP needs per-CPU run queues; `reschedule` relies
   on a single CPU.
-* User mode exists only on x86-64 so far. The kernel's own memory has
+* User mode exists on x86-64 and AArch64, not yet RISC-V. The kernel's own memory has
   no W^X or guard pages yet; task stack overflow is detected by a canary
   check on each switch.
 * x86-64 still uses the legacy PIC/PIT and a fixed COM1 entry, instead
@@ -177,9 +193,8 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 
 ## Next steps
 
-1. Linux personality on AArch64 (phones) and RISC-V: page tables and
-   `user::run` for those backends; the personality is architecture-neutral
-   apart from syscall numbers and the signal frame.
+1. Linux personality on RISC-V: Sv39 page tables and `user::run`, plus
+   an `abi/riscv64.rs` (it shares AArch64's asm-generic syscall table).
 2. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
    more of /proc and /dev.
 3. SPARK frame allocator and the page-table spec (phase 0 exit, HW-2).
@@ -196,5 +211,5 @@ its own legal review.
 
 The CI workflow (`.github/workflows/ci.yml`) runs `make test-all` on every
 push: the build gate, all six targets in QEMU or the C3 model, and the
-BusyBox test.
+BusyBox test on x86-64 and AArch64.
 

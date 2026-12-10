@@ -1,6 +1,7 @@
 // AArch64 exception vectors (TRUSTED). Kernel runs at EL1h, so traps land
 // on the current task's stack and sbf_a64_trap may switch tasks.
-// Frame: x0..x30, elr, spsr, pad = 34 * 8 bytes.
+// Frame: x0..x30, elr, spsr, sp_el0 = 34 * 8 bytes. Exceptions from EL0
+// arrive on the kernel stack below sbf_user_enter's frame (see user.s).
 
 .section .text
 .macro VEC kind
@@ -49,10 +50,12 @@ sbf_a64_trap_common:
     mrs     x2, elr_el1
     mrs     x3, spsr_el1
     stp     x30, x2, [sp, #240]
-    str     x3, [sp, #256]
+    mrs     x2, sp_el0
+    stp     x3, x2, [sp, #256]
     mov     x1, sp
     bl      sbf_a64_trap
-    ldr     x3, [sp, #256]
+    ldp     x3, x2, [sp, #256]
+    msr     sp_el0, x2
     ldp     x30, x2, [sp, #240]
     msr     elr_el1, x2
     msr     spsr_el1, x3

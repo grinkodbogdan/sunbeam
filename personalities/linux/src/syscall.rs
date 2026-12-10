@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use sbf::sync::SpinLock;
 use sbf::task;
 use sbf::vm::{Perm, PAGE_SIZE};
+use crate::abi;
 use sunbeam_kernel::vfs::{self, errno::*, Dev, FileData, Inode, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG};
 
 type R = Result<isize, Errno>;
@@ -22,8 +23,10 @@ const AT_EMPTY_PATH: usize = 0x1000;
 const IO_CHUNK: usize = 64 * 1024;
 
 pub fn dispatch(t: &mut Thread) -> Action {
-    let nr = t.ctx.syscall_number();
-    let a: [usize; 6] = core::array::from_fn(|i| t.ctx.arg(i));
+    let args: [usize; 6] = core::array::from_fn(|i| t.ctx.arg(i));
+    let Some((nr, a)) = abi::normalize(t.ctx.syscall_number(), args) else {
+        return Action::Return(-(ENOSYS as isize));
+    };
     let r = match nr {
         0 => sys_read(t, a[0], a[1], a[2]),
         1 => sys_write(t, a[0], a[1], a[2]),
@@ -125,7 +128,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
         137 => sys_statfs(t, a[1]),
         138 => sys_statfs(t, a[1]),
         157 => sys_prctl(t, a[0], a[1]),
-        158 => sys_arch_prctl(t, a[0], a[1]),
+        158 => abi::arch_prctl(t, a[0], a[1]),
         160 => Ok(0), // setrlimit
         201 => sys_time(t, a[0]),
         202 => Err(ENOSYS), // futex: single-threaded processes only
@@ -387,20 +390,6 @@ fn sys_lseek(t: &mut Thread, fd: usize, off: i64, whence: usize) -> R {
     Ok(new as isize)
 }
 
-fn stat_bytes(st: &vfs::Stat) -> [u8; 144] {
-    let mut b = [0u8; 144];
-    let mut put = |o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
-    put(0, &1u64.to_le_bytes());
-    put(8, &st.ino.to_le_bytes());
-    put(16, &(st.nlink as u64).to_le_bytes());
-    put(24, &st.mode.to_le_bytes());
-    put(40, &st.rdev.to_le_bytes());
-    put(48, &st.size.to_le_bytes());
-    put(56, &4096u64.to_le_bytes());
-    put(64, &st.size.div_ceil(512).to_le_bytes());
-    b
-}
-
 fn sys_stat(t: &mut Thread, dirfd: isize, pathp: usize, buf: usize, flags: usize) -> R {
     let p = t.read_cstr(pathp, 4096)?;
     if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
@@ -408,7 +397,7 @@ fn sys_stat(t: &mut Thread, dirfd: isize, pathp: usize, buf: usize, flags: usize
     }
     let path = resolve_at(t, dirfd, &p)?;
     let node = vfs::lookup(&path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    t.write_mem(buf, &stat_bytes(&node.stat()))?;
+    t.write_mem(buf, &abi::stat_bytes(&node.stat()))?;
     Ok(0)
 }
 
@@ -418,7 +407,7 @@ fn sys_fstat(t: &mut Thread, fd: usize, buf: usize) -> R {
         Kind::Node(n) => n.stat(),
         _ => vfs::Stat { ino: 0, mode: S_IFIFO | 0o600, size: 0, nlink: 1, rdev: 0 },
     };
-    t.write_mem(buf, &stat_bytes(&st))?;
+    t.write_mem(buf, &abi::stat_bytes(&st))?;
     Ok(0)
 }
 
@@ -1012,7 +1001,7 @@ fn sys_clock_nanosleep(t: &mut Thread, flags: usize, req: usize, rem: usize) -> 
 
 fn sys_uname(t: &mut Thread, buf: usize) -> R {
     let mut b = [0u8; 65 * 6];
-    for (i, s) in ["Linux", "sunbeam", "6.8.0-sunbeam", "#1 Sunbeam framekernel", "x86_64", "(none)"].iter().enumerate() {
+    for (i, s) in ["Linux", "sunbeam", "6.8.0-sunbeam", "#1 Sunbeam framekernel", abi::UNAME_MACHINE, "(none)"].iter().enumerate() {
         b[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
     }
     t.write_mem(buf, &b).map(|_| 0)
@@ -1089,20 +1078,6 @@ fn sys_prctl(t: &mut Thread, opt: usize, arg: usize) -> R {
         *t.info.name.lock() = n;
     }
     Ok(0)
-}
-
-fn sys_arch_prctl(t: &mut Thread, code: usize, addr: usize) -> R {
-    match code {
-        0x1002 => {
-            t.ctx.set_tls(addr);
-            Ok(0)
-        }
-        0x1003 => {
-            let v = t.ctx.tls() as u64;
-            t.write_u64(addr, v).map(|_| 0)
-        }
-        _ => Err(EINVAL),
-    }
 }
 
 fn sys_getrandom(t: &mut Thread, buf: usize, len: usize) -> R {

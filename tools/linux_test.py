@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Phase 1 test: boots Sunbeam x86-64 with the initramfs in 8 MB and drives
-an unmodified BusyBox (glibc-static) shell through the Linux personality."""
+"""Linux personality test: boots Sunbeam with an initramfs in 8 MB and
+drives an unmodified, statically linked BusyBox shell.
+
+    linux_test.py [--arch x86_64|aarch64]
+"""
+import argparse
 import os
 import re
 import select
@@ -10,10 +14,24 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
-ARGV = ["qemu-system-x86_64", "-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot",
-        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"),
-        "-initrd", os.path.join(ROOT, "build/initramfs.cpio"), "-append", "qemu_exit"]
+ap = argparse.ArgumentParser()
+ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+ARCH = ap.parse_args().arch
+INITRD = os.path.join(ROOT, "build", ARCH, "initramfs.cpio")
+COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot"]
+if ARCH == "x86_64":
+    ARGV = ["qemu-system-x86_64", *COMMON, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
+    EXIT_OK = 33
+else:
+    # QEMU does not hand an initrd to ELF kernels, so the generic loader
+    # places it in RAM and the command line says where (initrd=ADDR,SIZE).
+    ADDR = 0x40500000
+    ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
+            "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
+            "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
+            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
+    EXIT_OK = 0
 
 p = subprocess.Popen(ARGV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 log = ""
@@ -70,11 +88,11 @@ def used_kib():
     return int(re.search(r"Mem:\s+(\d+)\s+(\d+)", out).group(2)), out
 
 
-print("[linux] " + " ".join(ARGV))
+print(f"[linux {ARCH}] " + " ".join(ARGV))
 t0 = time.time()
 wait_for(PROMPT, 30)
 check("BusyBox v" in log and "built-in shell (ash)" in log, f"unmodified BusyBox sh is up ({time.time() - t0:.1f} s wall in QEMU)")
-check("kernel: Linux 6.8.0-sunbeam  machine: x86_64" in log, "/init script ran: command substitution, uname")
+check(f"kernel: Linux 6.8.0-sunbeam  machine: {ARCH}" in log, "/init script ran: command substitution, uname")
 m = re.search(r"kernel entry to first user instruction: ([\d.]+) ms", log)
 check(m and float(m.group(1)) <= 500, f"boot budget (BOOT-5, phase 1 exit): kernel entry to first user instruction {m.group(1) if m else '?'} ms")
 
@@ -94,7 +112,7 @@ wait_for(PROMPT, 10)
 out = sh("echo status=$?")
 check("status=130" in out, "Ctrl-C interrupts sleep (SIGINT to the foreground group)", out)
 out = sh("hello")
-check("malloc+memset 1 MiB: ok" in out and "exited with 7" in out, "musl static program: malloc, fork, waitpid", out)
+check("malloc+memset 1 MiB: ok" in out and "exited with 7" in out, "static C program: malloc, fork, waitpid", out)
 out = sh("hello | head -1")
 check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
 out = sh("ps")
@@ -117,6 +135,6 @@ for ch in "exit 3\r":
 deadline = time.time() + 10
 while p.poll() is None and time.time() < deadline:
     pump(0.1)
-check("init exited with status 0x300" in log and p.poll() == 33, f"exit status reaches the kernel; clean power-off (qemu {p.poll()})")
+check("init exited with status 0x300" in log and p.poll() == EXIT_OK, f"exit status reaches the kernel; clean power-off (qemu exit {p.poll()})")
 check("PANIC" not in log, "no kernel panic")
-print(f"[linux] all {passed} checks passed")
+print(f"[linux {ARCH}] all {passed} checks passed")

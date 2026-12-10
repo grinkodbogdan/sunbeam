@@ -8,16 +8,10 @@
 pub mod frame;
 pub mod heap;
 
-unsafe extern "C" {
-    static __kernel_start: u8;
-    static __kernel_end: u8;
-}
-
 /// Physical RAM range `[start, end)` occupied by the kernel (data, bss,
 /// stacks; on MMU-class targets also the code).
 pub fn kernel_image() -> (usize, usize) {
-    // Linker-script symbols: only their addresses are taken (no read).
-    (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+    crate::arch::kernel_image()
 }
 
 /// Kernel pointer for a physical address (inside the direct map).

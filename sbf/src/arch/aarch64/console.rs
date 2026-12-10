@@ -9,7 +9,7 @@ static EARLY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn early_init(d: &DeviceDesc) {
     if let RegSpace::Mmio { base, .. } = d.regs {
-        BASE.store(base as usize, Ordering::Relaxed);
+        BASE.store(crate::mem::phys_to_virt(base as usize), Ordering::Relaxed);
         EARLY.store(true, Ordering::Release);
     }
 }

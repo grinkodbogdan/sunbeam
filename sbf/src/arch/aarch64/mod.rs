@@ -7,7 +7,9 @@
 pub(crate) mod console;
 pub(crate) mod cpu;
 mod gic;
+pub(crate) mod paging;
 pub(crate) mod power;
+pub(crate) mod user;
 
 use crate::fdt::Fdt;
 use crate::platform::{BootData, DeviceKind};
@@ -18,12 +20,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 core::arch::global_asm!(include_str!("boot.s"));
 core::arch::global_asm!(include_str!("vectors.s"));
 core::arch::global_asm!(include_str!("switch.s"));
+core::arch::global_asm!(include_str!("user.s"));
 
 pub(crate) const NAME: &str = "aarch64";
-/// boot.s maps the first 4 GiB.
+/// boot.s direct-maps the first 4 GiB.
 pub(crate) const MAX_PHYS: u64 = 1 << 32;
-/// Physical addresses are kernel pointers here (no direct-map offset).
-pub(crate) const PHYS_OFFSET: usize = 0;
+/// Kernel virtual address of physical address 0 (TTBR1 direct map).
+pub(crate) const PHYS_OFFSET: usize = 0xFFFF_FF80_0000_0000;
 
 /// Virtual timer PPI.
 const TIMER_INTID: u32 = 27;
@@ -63,7 +66,30 @@ struct Frame {
     x: [u64; 31],
     elr: u64,
     spsr: u64,
-    _pad: u64,
+    sp_el0: u64,
+}
+
+impl Frame {
+    fn words(&self) -> [u64; 34] {
+        let mut w = [0u64; 34];
+        w[..31].copy_from_slice(&self.x);
+        w[31] = self.elr;
+        w[32] = self.spsr;
+        w[33] = self.sp_el0;
+        w
+    }
+}
+
+fn handle_irqs() {
+    while let Some(intid) = gic::ack() {
+        if intid == TIMER_INTID {
+            timer::rearm();
+            trap::tick();
+        } else {
+            trap::irq(intid);
+        }
+        gic::eoi(intid);
+    }
 }
 
 // SAFETY: unique symbol name, called only by sbf_a64_trap_common with the
@@ -74,18 +100,26 @@ extern "C" fn sbf_a64_trap(kind: u64, f: &mut Frame) {
     match kind {
         5 => {
             // IRQ, current EL with SP_ELx
-            while let Some(intid) = gic::ack() {
-                if intid == TIMER_INTID {
-                    timer::rearm();
-                    trap::tick();
-                } else {
-                    trap::irq(intid);
-                }
-                gic::eoi(intid);
-            }
+            handle_irqs();
             trap::exit();
             trap::preempt_point(); // may switch tasks; we resume here later
             return;
+        }
+        9 => {
+            // IRQ from EL0
+            handle_irqs();
+            trap::exit();
+            user::preempt_from_user();
+            return;
+        }
+        8 | 10 | 11 => {
+            // synchronous exception (SVC, fault), FIQ or SError from EL0
+            let (esr, far): (u64, u64);
+            // SAFETY: reading the syndrome/fault-address registers has no side effects.
+            unsafe { asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far) };
+            trap::exit();
+            let reason = if kind == 8 && esr >> 26 == 0x15 { user::REASON_SYSCALL } else { user::REASON_EXCEPTION };
+            user::exit_to_kernel(&f.words(), esr, far, reason)
         }
         4 => {
             let esr: u64;
@@ -106,7 +140,41 @@ extern "C" fn sbf_a64_trap(kind: u64, f: &mut Frame) {
     }
 }
 
+// Physical addresses of low (boot) symbols. High-half code cannot reach
+// them with adrp (+-4 GiB), so they are stored as absolute data words.
+core::arch::global_asm!(
+    ".section .rodata",
+    ".balign 8",
+    ".global sbf_phys_symbols",
+    "sbf_phys_symbols:",
+    ".quad __kernel_start, __kernel_end, sbf_empty_l1, sbf_boot_l1",
+);
+
+unsafe extern "C" {
+    static sbf_phys_symbols: [u64; 4];
+}
+
+fn phys_symbol(i: usize) -> usize {
+    // SAFETY: a read-only table emitted above and filled in by the linker.
+    unsafe { core::ptr::addr_of!(sbf_phys_symbols).read()[i] as usize }
+}
+
+pub(crate) fn kernel_image() -> (usize, usize) {
+    (phys_symbol(0), phys_symbol(1))
+}
+
+/// Physical address of the empty level-1 table used as TTBR0 when no
+/// user address space is active.
+pub(crate) fn empty_user_root() -> usize {
+    phys_symbol(2)
+}
+
 pub(crate) fn init_cpu() {
+    // Drop the boot identity map: TTBR0 now belongs to user space.
+    // SAFETY: we run from the TTBR1 half; the empty table maps nothing.
+    unsafe {
+        asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb ish", "isb", in(reg) empty_user_root());
+    }
     gic::init();
 }
 

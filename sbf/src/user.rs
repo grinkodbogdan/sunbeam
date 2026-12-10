@@ -12,10 +12,20 @@ use crate::sync::IrqGuard;
 use crate::vm::{VmSpace, USER_TOP};
 use alloc::boxed::Box;
 
-/// Saved user registers, FPU state and TLS base of one thread.
+/// Saved user registers, FPU/SIMD state and TLS base of one thread.
 #[derive(Clone)]
 pub struct UserContext {
     regs: Box<au::UserRegs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExceptionKind {
+    IllegalInstruction,
+    DivideError,
+    Breakpoint,
+    Alignment,
+    /// Architecture-specific code (x86 vector, AArch64 exception class).
+    Other(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +34,8 @@ pub enum Exit {
     Syscall,
     /// Page fault at `addr`.
     PageFault { addr: usize, write: bool, exec: bool, present: bool },
-    /// Any other CPU exception (vector number, faulting pc).
-    Exception { vector: u8, pc: usize },
+    /// Any other CPU exception.
+    Exception { kind: ExceptionKind, pc: usize },
 }
 
 impl UserContext {
@@ -34,64 +44,56 @@ impl UserContext {
     }
 
     pub fn pc(&self) -> usize {
-        self.regs.rip as usize
+        self.regs.pc()
     }
     pub fn set_pc(&mut self, v: usize) {
-        self.regs.rip = v as u64;
+        self.regs.set_pc(v)
     }
     pub fn sp(&self) -> usize {
-        self.regs.rsp as usize
+        self.regs.sp()
     }
     pub fn set_sp(&mut self, v: usize) {
-        self.regs.rsp = v as u64;
+        self.regs.set_sp(v)
     }
-    /// Thread pointer (x86-64: FS base, set by arch_prctl).
+    /// Thread pointer (x86-64 FS base, AArch64 TPIDR_EL0).
     pub fn tls(&self) -> usize {
-        self.regs.fs_base as usize
+        self.regs.tls()
     }
     pub fn set_tls(&mut self, v: usize) {
-        self.regs.fs_base = v as u64;
+        self.regs.set_tls(v)
     }
-
-    /// x86-64 Linux convention: number in rax, args in rdi rsi rdx r10 r8 r9.
+    /// System call number in the architecture's Linux convention.
     pub fn syscall_number(&self) -> usize {
-        self.regs.gpr[au::RAX] as usize
+        self.regs.syscall_number()
     }
     pub fn arg(&self, i: usize) -> usize {
-        let r = [au::RDI, au::RSI, au::RDX, au::R10, au::R8, au::R9];
-        self.regs.gpr[r[i]] as usize
+        self.regs.arg(i)
     }
     pub fn set_return(&mut self, v: usize) {
-        self.regs.gpr[au::RAX] = v as u64;
+        self.regs.set_return(v)
     }
-
-    /// x86-64 general registers: rax rbx rcx rdx rsi rdi rbp r8..r15.
-    /// (For signal frames and debuggers; a personality may set any value:
-    /// SBF re-checks pc/sp and sanitizes flags before entering user mode.)
-    pub fn gprs(&self) -> [u64; 15] {
-        self.regs.gpr
+    /// General registers (x86-64: rax rbx rcx rdx rsi rdi rbp r8..r15;
+    /// AArch64: x0..x30). For signal frames and debuggers; SBF re-checks
+    /// pc/sp and sanitizes flags before entering user mode.
+    pub fn gprs(&self) -> &[u64] {
+        self.regs.gprs()
     }
-    pub fn set_gprs(&mut self, g: [u64; 15]) {
-        self.regs.gpr = g;
+    pub fn gprs_mut(&mut self) -> &mut [u64] {
+        self.regs.gprs_mut()
     }
+    /// RFLAGS / PSTATE.
     pub fn flags(&self) -> u64 {
-        self.regs.rflags
+        self.regs.flags()
     }
     pub fn set_flags(&mut self, f: u64) {
-        self.regs.rflags = f;
+        self.regs.set_flags(f)
     }
-    /// x87/SSE state in FXSAVE format.
-    pub fn fpu(&self) -> [u8; 512] {
-        self.regs.fpu
+    /// FPU/SIMD state (x86-64: FXSAVE image; AArch64: q0-q31, fpcr, fpsr).
+    pub fn fpu(&self) -> &[u8] {
+        self.regs.fpu()
     }
-    /// Sets the FXSAVE image; reserved MXCSR bits are cleared so the
-    /// restore cannot fault in the kernel.
-    pub fn set_fpu(&mut self, image: &[u8; 512]) {
-        self.regs.fpu = *image;
-        let mut mxcsr = u32::from_le_bytes(self.regs.fpu[24..28].try_into().unwrap_or([0; 4]));
-        mxcsr &= 0xFFBF;
-        self.regs.fpu[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-        self.regs.fpu[28..32].copy_from_slice(&0u32.to_le_bytes());
+    pub fn set_fpu(&mut self, image: &[u8]) {
+        self.regs.set_fpu(image)
     }
 }
 
@@ -99,23 +101,17 @@ impl UserContext {
 pub fn run(space: &VmSpace, ctx: &mut UserContext) -> Exit {
     assert!(!crate::trap::in_interrupt(), "user::run from interrupt context");
     let r = &mut *ctx.regs;
-    if r.rip as usize >= USER_TOP || r.rsp as usize >= USER_TOP {
-        return Exit::Exception { vector: 13, pc: r.rip as usize };
+    if r.pc() >= USER_TOP || r.sp() >= USER_TOP {
+        return Exit::Exception { kind: ExceptionKind::Other(u32::MAX), pc: r.pc() };
     }
     r.root = space.root_phys() as u64;
     let _irq = IrqGuard::new();
     // SAFETY: `space` is borrowed for the whole call, so its root and every
-    // frame it maps stay alive while user code runs; rip/rsp are lower-half
-    // (checked above).
+    // frame it maps stay alive while user code runs; pc/sp are user
+    // addresses (checked above).
     let reason = unsafe { au::enter(r) };
     if reason == au::REASON_SYSCALL {
         return Exit::Syscall;
     }
-    let v = r.fault_vector as u8;
-    if v == 14 {
-        let e = r.fault_error;
-        Exit::PageFault { addr: r.fault_addr as usize, write: e & 2 != 0, exec: e & 16 != 0, present: e & 1 != 0 }
-    } else {
-        Exit::Exception { vector: v, pc: r.rip as usize }
-    }
+    au::decode_exception(r)
 }

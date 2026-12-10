@@ -152,3 +152,14 @@ pub(crate) unsafe fn init_task_stack(top: usize, arg: usize) -> usize {
     }
     sp
 }
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+}
+
+/// Physical range of the kernel image (linker-script symbols; only their
+/// addresses are taken).
+pub(crate) fn kernel_image() -> (usize, usize) {
+    (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+}

@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 use sbf::vm::{Perm, VmSpace, PAGE_SIZE};
 use sunbeam_kernel::vfs::errno::*;
 
-pub const STACK_TOP: usize = 0x0000_7FFF_FFFF_F000;
+pub const STACK_TOP: usize = sbf::vm::USER_TOP - PAGE_SIZE;
 pub const STACK_SIZE: usize = 8 << 20;
-pub const MMAP_TOP: usize = 0x0000_7F00_0000_0000;
+/// x86-64: 0x7F00_0000_0000; AArch64 (39-bit): 0x7F_0000_0000.
+pub const MMAP_TOP: usize = sbf::vm::USER_TOP - sbf::vm::USER_TOP / 128;
 const BRK_MAX: usize = 256 << 20;
 
 #[derive(Clone, Copy, Debug)]

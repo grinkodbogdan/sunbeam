@@ -50,6 +50,8 @@ struct Node<'a> {
     status: &'a [u8],
     method: &'a [u8],
     bootargs: &'a [u8],
+    initrd_start: &'a [u8],
+    initrd_end: &'a [u8],
     timebase: u32,
     reg_shift: u32,
     addr_cells: u32,
@@ -140,6 +142,8 @@ impl<'a> Fdt<'a> {
                         b"status" => n.status = cstr(val),
                         b"method" => n.method = cstr(val),
                         b"bootargs" => n.bootargs = cstr(val),
+                        b"linux,initrd-start" => n.initrd_start = val,
+                        b"linux,initrd-end" => n.initrd_end = val,
                         b"timebase-frequency" => n.timebase = be32(val, 0).unwrap_or(0),
                         b"reg-shift" => n.reg_shift = be32(val, 0).unwrap_or(0),
                         b"#address-cells" => n.addr_cells = be32(val, 0).unwrap_or(2),
@@ -194,6 +198,17 @@ impl<'a> Fdt<'a> {
         }
         if depth == 1 && n.name == b"chosen" {
             b.set_cmdline(n.bootargs);
+            let num = |v: &[u8]| if v.is_empty() { None } else { cells(v, 0, (v.len() / 4) as u32) };
+            let range = match (num(n.initrd_start), num(n.initrd_end)) {
+                (Some(s), Some(e)) => Some((s, e)),
+                // Boot loaders that cannot edit the tree (QEMU's generic
+                // loader): "initrd=<start>,<size>" on the command line.
+                _ => cmdline_initrd(n.bootargs),
+            };
+            if let Some((s, e)) = range.filter(|&(s, e)| e > s) {
+                b.initrd = Some((s, e));
+                b.add_reserved(s, e - s);
+            }
             return;
         }
         if depth == 1 && n.name == b"cpus" && n.timebase != 0 {
@@ -238,4 +253,21 @@ impl<'a> Fdt<'a> {
             b.poweroff = if n.method == b"smc" { PowerOff::PsciSmc } else { PowerOff::PsciHvc };
         }
     }
+}
+
+fn parse_num(s: &[u8]) -> Option<u64> {
+    let (digits, radix) = match s {
+        [b'0', b'x' | b'X', rest @ ..] => (rest, 16),
+        _ => (s, 10),
+    };
+    let t = core::str::from_utf8(digits).ok()?;
+    u64::from_str_radix(t, radix).ok()
+}
+
+fn cmdline_initrd(args: &[u8]) -> Option<(u64, u64)> {
+    let arg = args.split(|&c| c == b' ').find_map(|a| a.strip_prefix(b"initrd="))?;
+    let mut it = arg.splitn(2, |&c| c == b',');
+    let start = parse_num(it.next()?)?;
+    let size = parse_num(it.next()?)?;
+    Some((start, start.checked_add(size)?))
 }

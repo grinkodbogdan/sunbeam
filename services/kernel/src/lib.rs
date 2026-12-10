@@ -11,7 +11,7 @@ extern crate alloc;
 pub mod drivers;
 mod sched;
 mod shell;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod vfs;
 
 use sbf::{bootchart, kprintln, task};
