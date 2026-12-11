@@ -37,6 +37,12 @@ fn pte(pa: usize, flags: u64) -> u64 {
 /// here), A and D preset so the hardware never needs to update them.
 /// Device registers: Sv39 has no memory types without Svpbmt; the
 /// platform's physical memory attributes make device ranges uncached.
+/// Uncached normal memory for DMA buffers: these CPUs snoop device
+/// accesses, so ordinary cached memory is coherent already.
+pub(crate) fn uncached_flags(f: u64) -> u64 {
+    f
+}
+
 pub(crate) fn device_flags(f: u64) -> u64 {
     f
 }

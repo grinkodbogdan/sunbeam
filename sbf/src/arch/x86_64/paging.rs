@@ -26,6 +26,12 @@ fn nx_supported() -> bool {
 }
 
 /// Device registers: uncached (PCD | PWT).
+/// Uncached normal memory for DMA buffers: these CPUs snoop device
+/// accesses, so ordinary cached memory is coherent already.
+pub(crate) fn uncached_flags(f: u64) -> u64 {
+    f
+}
+
 pub(crate) fn device_flags(f: u64) -> u64 {
     f | (1 << 4) | (1 << 3)
 }

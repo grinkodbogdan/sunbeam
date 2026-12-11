@@ -182,3 +182,66 @@ impl Drop for IrqClaim {
 pub fn device_tree() -> Option<&'static [u8]> {
     platform::dtb()
 }
+
+/// Physically contiguous memory a driver host gives its devices (and, on
+/// Linux in a driver host, its whole RAM: then any page it hands a device
+/// has a real physical address). Owned by the driver host; freed with it.
+pub struct DmaBuf {
+    seg: crate::mem::frame::Segment,
+    uncached: bool,
+}
+
+impl DmaBuf {
+    pub fn phys(&self) -> u64 {
+        self.seg.start() as u64
+    }
+    pub fn len(&self) -> usize {
+        self.seg.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.seg.is_empty()
+    }
+    pub fn uncached(&self) -> bool {
+        self.uncached
+    }
+}
+
+/// Allocates `bytes` (rounded up to pages) of zeroed, contiguous memory.
+/// Uncached buffers are flushed from the caches first.
+pub fn alloc_dma(bytes: usize, uncached: bool) -> Option<Arc<DmaBuf>> {
+    let frames = bytes.div_ceil(PAGE as usize);
+    if frames == 0 || frames > (256 << 20) / PAGE as usize {
+        return None;
+    }
+    let seg = crate::mem::frame::alloc_segment(frames, crate::mem::frame::Purpose::Other)?;
+    #[cfg(target_arch = "aarch64")]
+    if uncached {
+        crate::arch::cpu::flush_dcache(crate::mem::phys_to_virt(seg.start()), seg.len());
+    }
+    Some(Arc::new(DmaBuf { seg, uncached }))
+}
+
+/// A firmware call on a driver host's behalf (Qualcomm's SCM: remote
+/// processors, secure buffers, GPU zap shaders). Only SMCCC calls to the
+/// SoC vendor's service ("SiP", owner 2) are passed on; the rest of the
+/// firmware (PSCI: CPUs, power off) stays the kernel's.
+pub fn firmware_call(a: [u64; 8]) -> Option<[u64; 4]> {
+    let owner = (a[0] >> 24) & 0x3F;
+    if owner != 2 {
+        return None;
+    }
+    // Only where firmware takes SMCs (PSCI over SMC: there is an EL3); on
+    // machines without one, SMC is an undefined instruction.
+    if !platform::with(|b| matches!(b.poweroff, platform::PowerOff::PsciSmc)) {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: a SiP call the driver host asked for; the kernel's own
+        // state is not the SiP service's (PSCI and the secure monitor's
+        // standard services are refused above).
+        Some(unsafe { crate::arch::cpu::smc(a) })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    None
+}

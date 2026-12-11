@@ -110,11 +110,25 @@ enum Backing {
     Device(DeviceOwner, usize),
 }
 
+/// Page-table flags for a page: device registers uncached and ordered, DMA
+/// memory cached or uncached as allocated, everything else normal memory.
+fn page_flags(b: &Backing, perm: Perm) -> u64 {
+    let f = paging::leaf_flags(perm.write, perm.exec);
+    match b {
+        Backing::Device(DeviceOwner::Dma(d), _) if d.uncached() => paging::uncached_flags(f),
+        Backing::Device(DeviceOwner::Dma(_), _) => f,
+        Backing::Device(..) => paging::device_flags(paging::leaf_flags(perm.write, false)),
+        _ => f,
+    }
+}
+
 /// What keeps a device window claimed while it is mapped.
 #[derive(Clone)]
 enum DeviceOwner {
     Pci(#[allow(dead_code)] Arc<crate::pci::PciClaim>),
     Mmio(#[allow(dead_code)] Arc<crate::hw::MmioClaim>),
+    /// A driver host's DMA memory: RAM, mapped cached or uncached.
+    Dma(Arc<crate::hw::DmaBuf>),
 }
 
 struct Page {
@@ -175,10 +189,7 @@ impl VmSpace {
             tables.push(s);
             Some(pa)
         };
-        let mut flags = paging::leaf_flags(page.perm.write, page.perm.exec);
-        if matches!(page.backing, Backing::Device(..)) {
-            flags = paging::device_flags(flags);
-        }
+        let flags = page_flags(&page.backing, page.perm);
         // SAFETY: the root and every table come from this VmSpace and live as
         // long as it; the frame is owned by `page` (or a device window its
         // claim keeps reserved), which we store below.
@@ -244,6 +255,23 @@ impl VmSpace {
         Ok(())
     }
 
+    /// Maps `len` bytes of a DMA buffer from `offset` at `va`.
+    pub fn map_dma(&mut self, va: usize, buf: &Arc<crate::hw::DmaBuf>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
+        check_range(va, len)?;
+        if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || offset + len > buf.len() {
+            return Err(VmError::BadAddress);
+        }
+        if (va..va + len).step_by(PAGE_SIZE).any(|p| self.pages.contains_key(&p)) {
+            return Err(VmError::AlreadyMapped);
+        }
+        let perm = Perm { write, exec: false };
+        for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
+            let pa = buf.phys() as usize + offset + i * PAGE_SIZE;
+            self.install(p, Page { backing: Backing::Device(DeviceOwner::Dma(buf.clone()), pa), perm })?;
+        }
+        Ok(())
+    }
+
     /// Maps `len` bytes of a claimed register window from `offset` at `va`
     /// (device memory: uncached, never copied on fork).
     pub fn map_mmio(&mut self, va: usize, claim: &Arc<crate::hw::MmioClaim>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
@@ -287,8 +315,9 @@ impl VmSpace {
                 }
                 let p = self.pages.get_mut(&k).ok_or(VmError::NotMapped)?;
                 p.perm = perm;
+                let flags = page_flags(&p.backing, perm);
                 // SAFETY: k is mapped in this space.
-                unsafe { paging::set_flags(self.root.start(), k, paging::device_flags(paging::leaf_flags(perm.write, false))) };
+                unsafe { paging::set_flags(self.root.start(), k, flags) };
                 continue;
             }
             let shared = matches!(self.pages[&k].backing, Backing::Shared(..));
@@ -326,7 +355,7 @@ impl VmSpace {
             let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
             let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
             let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
-            if matches!(p.backing, Backing::Device(..)) {
+            if matches!(p.backing, Backing::Device(DeviceOwner::Pci(_) | DeviceOwner::Mmio(_), _)) {
                 return Err(VmError::PermissionDenied); // registers are not buffers
             }
             let k = (PAGE_SIZE - off).min(buf.len() - done);

@@ -116,6 +116,8 @@ _start:
     orr     x2, x2, #(1 << 0)             // M: MMU on
     orr     x2, x2, #(1 << 2)             // C: data cache
     orr     x2, x2, #(1 << 12)            // I: instruction cache
+    orr     x2, x2, #(1 << 26)            // UCI: EL0 may clean/invalidate caches by address (driver hosts' DMA)
+    orr     x2, x2, #(1 << 15)            // UCT: EL0 may read CTR_EL0 (cache line sizes)
     bic     x2, x2, #(1 << 1)             // A: no alignment faults
     bic     x2, x2, #(1 << 19)            // WXN off (user W^X is handled per page)
     msr     sctlr_el1, x2

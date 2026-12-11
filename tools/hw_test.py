@@ -75,6 +75,8 @@ mon.recv(65536)
 mon.send(b"system_powerdown\n")
 out = before + wait_for(PROMPT, 30)
 for line in ["open /dev/sunbeam-hw", "device tree (FDT magic)", "RAM refused", "interrupt controller refused",
+             "DMA memory: 1 MiB, physical address in RAM", "DMA memory mapped, zeroed, writable", "uncached DMA memory mapped",
+             "kernel copies to/from DMA memory", "firmware calls outside the SoC vendor's service refused (PSCI stays the kernel's)",
              "PL061 window claimed", "second claim of the same window refused", "window mapped",
              "PL061 identification registers read", "GPIO interrupt (SPI 7) forwarded",
              "power key interrupt arrived as an eventfd event", "line unmasked after handling"]:

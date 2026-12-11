@@ -19,7 +19,7 @@
 # left out and its errors go to OUT.triage instead of failing the build.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-src=$1
+src=$(cd "$1" 2>/dev/null && pwd -P || echo "$1") # real path: make matches its targets by name
 out=$2
 COMMIT=d0f76a77e8c2ca68bd7d96190b8da09040eab072
 if ! git -C "$src" rev-parse --git-dir >/dev/null 2>&1; then
@@ -92,6 +92,6 @@ if [ -n "${SBPORT_OVERLAY:-}" ]; then
     done
 fi
 make -C tools/lkl CROSS_COMPILE="$CROSS" -j"$(nproc)" "$src/tools/lkl/lib/lkl.o" "$src/tools/lkl/liblkl.a" >"$out.log" 2>&1 || { tail -30 "$out.log"; exit 1; }
-"${CROSS}gcc" -static -O2 -Wall -Wno-format-truncation -I tools/lkl/include -o "$out" "$here/linuxdrv.c" "$here/dthost.c" tools/lkl/liblkl.a -lpthread -lrt
+"${CROSS}gcc" -static -O2 -Wall -Wno-format-truncation -Wno-unused-result -I tools/lkl/include -o "$out" "$here/linuxdrv.c" "$here/dthost.c" tools/lkl/liblkl.a -lpthread -lrt
 "${CROSS}strip" "$out"
 echo "linuxdrv: $out ($(du -h "$out" | cut -f1))"

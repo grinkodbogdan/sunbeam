@@ -26,6 +26,12 @@ pub(crate) fn device_flags(f: u64) -> u64 {
     f & !(ATTR_NORMAL | SH_INNER)
 }
 
+/// Normal memory, not cached (MAIR attribute 2): DMA buffers shared with
+/// devices that do not snoop.
+pub(crate) fn uncached_flags(f: u64) -> u64 {
+    (f & !(7 << 2)) | (2 << 2)
+}
+
 pub(crate) fn leaf_flags(write: bool, exec: bool) -> u64 {
     let mut f = VALID | TABLE | ATTR_NORMAL | AP_EL0 | SH_INNER | AF | NG | PXN;
     if !write {

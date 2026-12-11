@@ -7,7 +7,10 @@
 //! * register windows (SBHW_MAP, then mmap at the window's physical
 //!   address): device registers and no-map carve-outs, never RAM;
 //! * interrupts (SBHW_IRQ): an eventfd per line, which fires once per
-//!   interrupt with the line masked until SBHW_IRQ_MASK unmasks it.
+//!   interrupt with the line masked until SBHW_IRQ_MASK unmasks it;
+//! * DMA memory (SBHW_DMA, then mmap at its physical address): contiguous
+//!   RAM with known physical addresses, cached or uncached;
+//! * firmware calls (SBHW_SMC): SMCCC calls to the SoC vendor's service.
 //!
 //! Everything claimed is released when the file is closed (or the driver
 //! host dies). The node exists when the kernel is booted with `hw=1`.
@@ -26,6 +29,9 @@ const SBHW_MAP: usize = 0xC018_5301; // _IOWR('S', 1, {u64 pa, len, mmap offset}
 const SBHW_IRQ: usize = 0x4008_5302; // _IOW('S', 2, {u32 intid, i32 eventfd})
 const SBHW_IRQ_MASK: usize = 0x4008_5303; // _IOW('S', 3, {u32 intid, u32 masked})
 const SBHW_IRQ_FREE: usize = 0x4004_5304; // _IOW('S', 4, u32 intid)
+const SBHW_DMA: usize = 0xC018_5305; // _IOWR('S', 5, {u64 size, u32 flags, u32 _, u64 pa})
+const SBHW_SMC: usize = 0xC060_5306; // _IOWR('S', 6, {u64 in[8], u64 out[4]})
+const DMA_UNCACHED: u32 = 1;
 
 pub fn enabled() -> bool {
     sbf::platform::cmdline_has("hw=1")
@@ -46,6 +52,7 @@ struct Irq {
 
 struct Hw {
     windows: SpinLock<Vec<Arc<MmioClaim>>>,
+    dma: SpinLock<Vec<Arc<sbf::hw::DmaBuf>>>,
     irqs: SpinLock<Vec<Irq>>,
     pos: SpinLock<usize>,
 }
@@ -54,7 +61,12 @@ pub fn open() -> Result<Arc<dyn Special>, Errno> {
     if !enabled() {
         return Err(ENXIO);
     }
-    Ok(Arc::new(Hw { windows: SpinLock::new(Vec::new()), irqs: SpinLock::new(Vec::new()), pos: SpinLock::new(0) }))
+    Ok(Arc::new(Hw {
+        windows: SpinLock::new(Vec::new()),
+        dma: SpinLock::new(Vec::new()),
+        irqs: SpinLock::new(Vec::new()),
+        pos: SpinLock::new(0),
+    }))
 }
 
 impl Drop for Hw {
@@ -142,6 +154,22 @@ impl Special for Hw {
                 if masked != 0 { i.claim.mask() } else { i.claim.unmask() }
                 Ok(0)
             }
+            SBHW_DMA => {
+                let a = t.read_mem(arg, 24)?;
+                let (size, flags) = (u64_at(&a, 0), u32_at(&a, 8));
+                let b = sbf::hw::alloc_dma(size as usize, flags & DMA_UNCACHED != 0).ok_or(ENOMEM)?;
+                t.write_mem(arg + 16, &b.phys().to_le_bytes())?;
+                self.dma.lock().push(b);
+                Ok(0)
+            }
+            SBHW_SMC => {
+                let a = t.read_mem(arg, 64)?;
+                let args: [u64; 8] = core::array::from_fn(|i| u64_at(&a, 8 * i));
+                let r = sbf::hw::firmware_call(args).ok_or(EPERM)?;
+                let out: Vec<u8> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
+                t.write_mem(arg + 64, &out)?;
+                Ok(0)
+            }
             SBHW_IRQ_FREE => {
                 let intid = u32_at(&t.read_mem(arg, 4)?, 0);
                 self.irqs.lock().retain(|i| i.claim.number() != intid);
@@ -154,6 +182,9 @@ impl Special for Hw {
 
     /// mmap at a claimed window's physical address (or inside it).
     fn mmap(&self, off: u64, len: usize) -> Result<Mapping, Errno> {
+        if let Some(b) = self.dma.lock().iter().find(|b| off >= b.phys() && off + len as u64 <= b.phys() + b.len() as u64) {
+            return Ok(Mapping::Dma { buf: b.clone(), offset: (off - b.phys()) as usize });
+        }
         let ws = self.windows.lock();
         let w = ws
             .iter()

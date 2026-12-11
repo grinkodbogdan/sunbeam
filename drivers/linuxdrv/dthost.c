@@ -13,6 +13,11 @@
  *   readl/writel        -> loads/stores in the mapping
  *   request_irq(GIC n)  -> SBHW_IRQ: an eventfd, a thread that raises the
  *                          Linux interrupt; end of interrupt unmasks it
+ *   Linux's RAM         -> SBHW_DMA: contiguous memory with real physical
+ *                          addresses, so devices can DMA to any page and
+ *                          IOMMU drivers can map them
+ *   coherent DMA        -> an uncached SBHW_DMA pool
+ *   SCM / SMCCC calls   -> SBHW_SMC (Sunbeam passes on SiP calls only)
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +44,10 @@ struct sbhw_mask { uint32_t intid, masked; };
 #define SBHW_IRQ _IOW('S', 2, struct sbhw_irq)
 #define SBHW_IRQ_MASK _IOW('S', 3, struct sbhw_mask)
 #define SBHW_IRQ_FREE _IOW('S', 4, uint32_t)
+struct sbhw_dma { uint64_t size; uint32_t flags, pad; uint64_t pa; };
+struct sbhw_smc { uint64_t in[8], out[4]; };
+#define SBHW_DMA _IOWR('S', 5, struct sbhw_dma)
+#define SBHW_SMC _IOWR('S', 6, struct sbhw_smc)
 
 static int hw = -1;
 int dthost_verbose;
@@ -52,9 +61,13 @@ static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *(*base_ioremap)(long, int);
 static int (*base_iomem_access)(const volatile void *, void *, int, int);
 
+static struct { uint8_t *va; uint64_t pa, len; } ram, pool;
+
 static void *dt_ioremap(long addr, int size)
 {
 	uint64_t pa = (uint64_t)addr, end = pa + (uint64_t)size;
+	if (pool.va && pa >= pool.pa && end <= pool.pa + pool.len)
+		return pool.va + (pa - pool.pa);
 	pthread_mutex_lock(&win_lock);
 	for (int i = 0; i < nwin; i++)
 		if (pa >= win[i].pa && end <= win[i].pa + win[i].len) {
@@ -178,12 +191,125 @@ static void dt_irq_release(int hwirq)
 	irqs[hwirq].efd = 0;
 }
 
+/* ---- memory with physical addresses ---- */
+
+static int dma_region(uint64_t size, int uncached, uint8_t **va, uint64_t *pa)
+{
+	struct sbhw_dma d = { size, uncached ? 1u : 0u, 0, 0 };
+	if (ioctl(hw, SBHW_DMA, &d) < 0)
+		return -1;
+	void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, hw, (off_t)d.pa);
+	if (p == MAP_FAILED)
+		return -1;
+	*va = p;
+	*pa = d.pa;
+	return 0;
+}
+
+static void *(*base_page_alloc)(unsigned long);
+
+/* Linux's RAM (LKL asks once, at boot). */
+static void *dt_page_alloc(unsigned long size)
+{
+	if (ram.va || dma_region(size, 0, &ram.va, &ram.pa) < 0) {
+		printf("linuxdrv: no DMA memory from Sunbeam (%s); devices cannot DMA\n", strerror(errno));
+		return base_page_alloc ? base_page_alloc(size) : NULL;
+	}
+	ram.len = size;
+	printf("linuxdrv: Linux RAM %lu MiB at physical %#llx\n", size >> 20, (unsigned long long)ram.pa);
+	return ram.va;
+}
+
+static unsigned long dt_mem_phys(void *va)
+{
+	return va == ram.va && ram.va ? ram.pa : 0;
+}
+
+static int dt_dma_pool(unsigned long *pa, unsigned long *size)
+{
+	if (!pool.va && dma_region(16 << 20, 1, &pool.va, &pool.pa) < 0)
+		return -1;
+	pool.len = 16 << 20;
+	*pa = pool.pa;
+	*size = pool.len;
+	return 0;
+}
+
+static void dt_smc(const unsigned long *in, unsigned long *out)
+{
+	struct sbhw_smc s;
+	for (int i = 0; i < 8; i++)
+		s.in[i] = in[i];
+	if (ioctl(hw, SBHW_SMC, &s) < 0) {
+		out[0] = (unsigned long)-1; /* SMCCC_RET_NOT_SUPPORTED */
+		return;
+	}
+	for (int i = 0; i < 4; i++)
+		out[i] = s.out[i];
+}
+
+/* ---- a shell over USB (when the board's USB controller runs as a gadget
+ * serial port: /dev/ttyGS0 in Linux, /dev/ttyACM0 on the PC) ---- */
+
+static int sh_in = -1, sh_out = -1;
+
+/* Before Linux starts: a fork now is of a one-thread process. */
+static void spawn_shell(void)
+{
+	int in[2], out[2];
+	if (pipe(in) || pipe(out))
+		return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(in[0], 0);
+		dup2(out[1], 1);
+		dup2(out[1], 2);
+		close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+		execl("/bin/sh", "sh", "-i", (char *)NULL);
+		_exit(127);
+	}
+	close(in[0]);
+	close(out[1]);
+	if (pid < 0) {
+		close(in[1]);
+		close(out[0]);
+		return;
+	}
+	sh_in = in[1];
+	sh_out = out[0];
+	fcntl(sh_out, F_SETFL, fcntl(sh_out, F_GETFL) | O_NONBLOCK);
+}
+
+static int usb_tty = -1;
+
+/* One step of the relay between Linux's gadget serial port and the shell. */
+static void usb_shell_step(void)
+{
+	if (sh_in < 0)
+		return;
+	if (usb_tty < 0) {
+		usb_tty = lkl_sys_open("/devtmpfs/ttyGS0", LKL_O_RDWR | LKL_O_NONBLOCK | LKL_O_NOCTTY, 0);
+		if (usb_tty < 0)
+			return;
+		printf("linuxdrv: USB serial up: a shell on the PC's /dev/ttyACM0\n");
+		write(sh_in, "\n", 1);
+	}
+	char buf[512];
+	long n = lkl_sys_read(usb_tty, buf, sizeof buf);
+	if (n > 0)
+		write(sh_in, buf, (size_t)n);
+	ssize_t m = read(sh_out, buf, sizeof buf);
+	if (m > 0)
+		lkl_sys_write(usb_tty, buf, m);
+}
+
 /* ---- setup ---- */
 
 extern void *lkl_dtb;
 
 int dthost_init(struct lkl_host_operations *ops)
 {
+	spawn_shell();
 	hw = open("/dev/sunbeam-hw", O_RDWR);
 	if (hw < 0) {
 		printf("linuxdrv: /dev/sunbeam-hw: %s (boot Sunbeam with hw=1)\n", strerror(errno));
@@ -206,6 +332,11 @@ int dthost_init(struct lkl_host_operations *ops)
 	ops->irq_request = dt_irq_request;
 	ops->irq_mask = dt_irq_mask;
 	ops->irq_release = dt_irq_release;
+	base_page_alloc = ops->page_alloc;
+	ops->page_alloc = dt_page_alloc;
+	ops->mem_phys = dt_mem_phys;
+	ops->dma_pool = dt_dma_pool;
+	ops->smc = dt_smc;
 	printf("linuxdrv: device tree from Sunbeam: %zu bytes\n", n);
 	return 0;
 }
@@ -216,7 +347,8 @@ int dthost_init(struct lkl_host_operations *ops)
  * and no DMA yet. */
 const char *dthost_cmdline(void)
 {
-	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive sunbeam_nodma";
+	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive "
+	       "sunbeam_strip=dmas,dma-names,interconnects,interconnect-names";
 }
 
 /* What bound: every device on the platform and AMBA buses with a driver. */
@@ -299,6 +431,7 @@ void dthost_watch_input(int seconds)
 	printf("linuxdrv: watching input for %d s\n", seconds);
 	int x = -1, y = -1, down = 0, moved = 0;
 	for (long t = 0; t < seconds * 20L; t++) {
+		usb_shell_step();
 		if (t % 40 == 39) {
 			int before = n;
 			n = open_new_inputs(fds, n);

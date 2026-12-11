@@ -72,6 +72,8 @@ pub enum Mapping {
     Device { claim: Arc<sbf::pci::PciClaim>, bar: usize, offset: usize },
     /// A claimed device-tree register window (/dev/sunbeam-hw).
     Mmio { claim: Arc<sbf::hw::MmioClaim>, offset: usize },
+    /// DMA memory of a driver host (/dev/sunbeam-hw).
+    Dma { buf: Arc<sbf::hw::DmaBuf>, offset: usize },
     /// Fresh pages the process may only read and the kernel fills (a
     /// Binder receive area); the owner is told where they went.
     KernelFilled(Arc<dyn KernelFilled>),

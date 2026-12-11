@@ -1,8 +1,8 @@
 diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
-index ffb706aa7..2d6a26860 100644
+index ffb706aa7..bd7477c71 100644
 --- a/arch/lkl/Kconfig
 +++ b/arch/lkl/Kconfig
-@@ -15,6 +15,10 @@ config LKL
+@@ -15,6 +15,15 @@ config LKL
  	select GENERIC_STRNLEN_USER
  	select HAVE_ARCH_KASAN
  	select TRACING
@@ -10,14 +10,23 @@ index ffb706aa7..2d6a26860 100644
 +	select OF_EARLY_FLATTREE
 +	select IRQ_DOMAIN
 +	select ARM_AMBA
++	select HAS_DMA
++	select ARCH_HAS_SYNC_DMA_FOR_DEVICE
++	select ARCH_HAS_SYNC_DMA_FOR_CPU
++	select DMA_GLOBAL_POOL
++	select HAVE_ARM_SMCCC
  
  config LKL_FUZZING
  	bool "LLVM fuzzing instrumentation"
-@@ -196,3 +200,4 @@ config LKL_HOST_MEMMOVE
+@@ -196,3 +205,8 @@ config LKL_HOST_MEMMOVE
  	help
  	  Set to "y" if LKL should call the host memmove hook instead of
  	  performing memory moves manually.
 +source "arch/lkl/Kconfig.platforms"
++
++menu "Power management options"
++source "kernel/power/Kconfig"
++endmenu
 diff --git a/arch/lkl/Kconfig.platforms b/arch/lkl/Kconfig.platforms
 new file mode 100644
 index 000000000..e37d8b28a
@@ -315,6 +324,40 @@ index 003ca5a75..03ff7b897 100644
  
  ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
  LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/drivers/pci.c b/arch/lkl/drivers/pci.c
+index f4e969fb8..e4111b19f 100644
+--- a/arch/lkl/drivers/pci.c
++++ b/arch/lkl/drivers/pci.c
+@@ -195,6 +195,12 @@ static int __init setup_pci_device(char *str)
+ 
+ early_param("lkl_pci", setup_pci_device);
+ 
++int pcibios_device_add(struct pci_dev *dev)
++{
++	set_dma_ops(&dev->dev, &lkl_dma_ops);
++	return 0;
++}
++
+ const struct dma_map_ops lkl_dma_ops = {
+ 	.alloc = lkl_dma_alloc,
+ 	.free = lkl_dma_free,
+diff --git a/arch/lkl/include/asm/dma-mapping.h b/arch/lkl/include/asm/dma-mapping.h
+index 56a673267..b87c614c9 100644
+--- a/arch/lkl/include/asm/dma-mapping.h
++++ b/arch/lkl/include/asm/dma-mapping.h
+@@ -4,9 +4,11 @@
+ 
+ extern const struct dma_map_ops lkl_dma_ops;
+ 
++/* PCI devices get lkl_dma_ops (pcibios_device_add); device-tree devices
++ * use dma-direct on LKL's physically addressed RAM (dma.c). */
+ static inline const struct dma_map_ops *get_arch_dma_ops(void)
+ {
+-	return &lkl_dma_ops;
++	return NULL;
+ }
+ 
+ #endif
 diff --git a/arch/lkl/include/asm/irq.h b/arch/lkl/include/asm/irq.h
 index e2fbe1a5c..f7059115b 100644
 --- a/arch/lkl/include/asm/irq.h
@@ -330,11 +373,59 @@ index e2fbe1a5c..f7059115b 100644
  
  void run_irqs(void);
  void set_irq_pending(int irq);
+diff --git a/arch/lkl/include/asm/page-nommu.h b/arch/lkl/include/asm/page-nommu.h
+index b0249c000..8f326bd9a 100644
+--- a/arch/lkl/include/asm/page-nommu.h
++++ b/arch/lkl/include/asm/page-nommu.h
+@@ -60,6 +60,10 @@ typedef struct page *pgtable_t;
+ 
+ extern unsigned long memory_start;
+ extern unsigned long memory_end;
++/* physical address - virtual address of LKL's RAM: 0 unless the host gives
++ * LKL memory with real physical addresses (a Sunbeam driver host does, so
++ * devices can DMA to it and IOMMUs can map it). */
++extern long lkl_phys_delta;
+ 
+ #endif /* !__ASSEMBLY__ */
+ 
+@@ -71,8 +75,8 @@ extern unsigned long memory_end;
+ 
+ #ifndef __ASSEMBLY__
+ 
+-#define __va(x) ((void *)((unsigned long) (x)))
+-#define __pa(x) ((unsigned long) (x))
++#define __va(x) ((void *)((unsigned long) (x) - lkl_phys_delta))
++#define __pa(x) ((unsigned long) (x) + lkl_phys_delta)
+ 
+ static inline unsigned long virt_to_pfn(const void *kaddr)
+ {
+@@ -92,7 +96,7 @@ static inline void *pfn_to_virt(unsigned long pfn)
+ #define page_to_phys(page)      ((dma_addr_t)page_to_pfn(page) << PAGE_SHIFT)
+ #endif
+ 
+-#define	virt_addr_valid(kaddr)	(((void *)(kaddr) >= (void *)PAGE_OFFSET) && \
++#define	virt_addr_valid(kaddr)	(((void *)(kaddr) >= (void *)memory_start) && \
+ 				((void *)(kaddr) < (void *)memory_end))
+ 
+ #endif /* __ASSEMBLY__ */
+diff --git a/arch/lkl/include/asm/page.h b/arch/lkl/include/asm/page.h
+index 1cd62f60a..57763412a 100644
+--- a/arch/lkl/include/asm/page.h
++++ b/arch/lkl/include/asm/page.h
+@@ -3,7 +3,7 @@
+ #define _ASM_LKL_PAGE_H
+ 
+ #ifndef CONFIG_MMU
+-#define ARCH_PFN_OFFSET	(memory_start >> PAGE_SHIFT)
++#define ARCH_PFN_OFFSET	((memory_start + lkl_phys_delta) >> PAGE_SHIFT)
+ #include <asm/page-nommu.h>
+ #else // CONFIG_MMU
+ #include <asm/page-mmu.h>
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 673a05951..eced2c10a 100644
+index 673a05951..fc3d58950 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
-@@ -201,6 +201,13 @@ struct lkl_host_operations {
+@@ -201,6 +201,20 @@ struct lkl_host_operations {
  				enum lkl_prot prot);
  
  	struct lkl_dev_pci_ops *pci_ops;
@@ -345,18 +436,86 @@ index 673a05951..eced2c10a 100644
 +	int (*irq_request)(int hwirq, int irq);
 +	void (*irq_mask)(int hwirq, int masked);
 +	void (*irq_release)(int hwirq);
++
++	/* Physical address of memory returned by mem_alloc (0: none). */
++	unsigned long (*mem_phys)(void *va);
++	/* An uncached, physically contiguous pool for coherent DMA. */
++	int (*dma_pool)(unsigned long *pa, unsigned long *size);
++	/* A secure monitor call made by the host's kernel: in a0-a7, out a0-a3. */
++	void (*smc)(const unsigned long *in, unsigned long *out);
  };
  
  /**
 diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
-index 80a557a92..89468bbfc 100644
+index 80a557a92..cbadd7858 100644
 --- a/arch/lkl/kernel/Makefile
 +++ b/arch/lkl/kernel/Makefile
-@@ -6,3 +6,4 @@ KASAN_SANITIZE_stacktrace.o := n
+@@ -6,3 +6,6 @@ KASAN_SANITIZE_stacktrace.o := n
  
  obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
  	syscalls_32.o cpu.o init.o stacktrace.o
 +obj-$(CONFIG_OF) += hostirq.o
++obj-$(CONFIG_HAS_DMA) += dma.o
++obj-$(CONFIG_HAVE_ARM_SMCCC) += smccc.o
+diff --git a/arch/lkl/kernel/dma.c b/arch/lkl/kernel/dma.c
+new file mode 100644
+index 000000000..3ea173d7d
+--- /dev/null
++++ b/arch/lkl/kernel/dma.c
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * DMA for device-tree devices in a Sunbeam driver host: LKL's RAM has real
++ * physical addresses (lkl_ops->mem_phys), so dma-direct hands devices those.
++ * Devices that do not snoop the CPU's caches get cache maintenance here
++ * (from user mode: Sunbeam lets EL0 clean and invalidate by address) and
++ * coherent buffers from the host's uncached pool (lkl_ops->dma_pool).
++ */
++#include <linux/dma-map-ops.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <asm/host_ops.h>
++
++static void dcache_op(phys_addr_t paddr, size_t size, int inval)
++{
++#ifdef __aarch64__
++	unsigned long p = (unsigned long)phys_to_virt(paddr) & ~63UL;
++	unsigned long end = (unsigned long)phys_to_virt(paddr) + size;
++
++	for (; p < end; p += 64) {
++		if (inval)
++			asm volatile("dc civac, %0" : : "r"(p) : "memory");
++		else
++			asm volatile("dc cvac, %0" : : "r"(p) : "memory");
++	}
++	asm volatile("dsb sy" : : : "memory");
++#endif
++}
++
++void arch_sync_dma_for_device(phys_addr_t paddr, size_t size, enum dma_data_direction dir)
++{
++	dcache_op(paddr, size, dir == DMA_FROM_DEVICE);
++}
++
++void arch_sync_dma_for_cpu(phys_addr_t paddr, size_t size, enum dma_data_direction dir)
++{
++	if (dir != DMA_TO_DEVICE)
++		dcache_op(paddr, size, 1);
++}
++
++static int __init lkl_dma_pool_init(void)
++{
++	unsigned long pa, size;
++
++	if (!lkl_ops->dma_pool || lkl_ops->dma_pool(&pa, &size) < 0)
++		return 0;
++	if (dma_init_global_coherent(pa, size))
++		pr_err("lkl: no coherent DMA pool\n");
++	else
++		pr_info("lkl: coherent DMA pool %#lx+%#lx\n", pa, size);
++	return 0;
++}
++core_initcall(lkl_dma_pool_init);
 diff --git a/arch/lkl/kernel/hostirq.c b/arch/lkl/kernel/hostirq.c
 new file mode 100644
 index 000000000..0e8df1b2e
@@ -545,7 +704,7 @@ index fdbabc3e6..b65b72b56 100644
  }
  
 diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
-index 57b075200..4b6f67b8e 100644
+index 57b075200..5bd886503 100644
 --- a/arch/lkl/kernel/setup.c
 +++ b/arch/lkl/kernel/setup.c
 @@ -14,6 +14,8 @@
@@ -557,7 +716,7 @@ index 57b075200..4b6f67b8e 100644
  
  struct lkl_host_operations *lkl_ops;
  static char cmd_line[COMMAND_LINE_SIZE];
-@@ -22,6 +24,40 @@ static int is_running;
+@@ -22,6 +24,50 @@ static int is_running;
  void (*pm_power_off)(void) = NULL;
  static unsigned long mem_size = 64 * 1024 * 1024;
  
@@ -565,32 +724,42 @@ index 57b075200..4b6f67b8e 100644
 + * lkl_start_kernel (a Sunbeam driver host reads it from /dev/sunbeam-hw). */
 +void *lkl_dtb;
 +
-+/* "sunbeam_nodma": the host cannot give devices DMA yet (no IOMMU domains),
-+ * so drivers must not get DMA channels: their "dmas" are taken out of the
-+ * tree and drivers that can (I2C/SPI QUP, UARTs) use PIO. */
-+static bool lkl_nodma __initdata;
++/* "sunbeam_strip=prop,prop,...": properties taken out of the device tree
++ * before drivers see it, for what the host does not provide (yet): "dmas"
++ * (no DMA engines given to devices), "interconnects" (bandwidth votes stay
++ * the boot loader's). "sunbeam_nodma" is short for dmas,dma-names. */
++static char strip_list[256] __initdata;
++
++static int __init setup_strip(char *str)
++{
++	strscpy(strip_list, str, sizeof(strip_list));
++	return 0;
++}
++early_param("sunbeam_strip", setup_strip);
 +
 +static int __init setup_nodma(char *str)
 +{
-+	lkl_nodma = true;
++	if (!strip_list[0])
++		strscpy(strip_list, "dmas,dma-names", sizeof(strip_list));
 +	return 0;
 +}
 +early_param("sunbeam_nodma", setup_nodma);
 +
 +#ifdef CONFIG_OF
-+static void __init strip_dma(void)
++static void __init strip_props(void)
 +{
++	char *list = strip_list, *name;
 +	struct device_node *np;
 +
-+	for_each_of_allnodes(np) {
-+		struct property *p;
++	while ((name = strsep(&list, ",")) != NULL) {
++		if (!*name)
++			continue;
++		for_each_of_allnodes(np) {
++			struct property *p = of_find_property(np, name, NULL);
 +
-+		p = of_find_property(np, "dmas", NULL);
-+		if (p)
-+			of_remove_property(np, p);
-+		p = of_find_property(np, "dma-names", NULL);
-+		if (p)
-+			of_remove_property(np, p);
++			if (p)
++				of_remove_property(np, p);
++		}
 +	}
 +}
 +#endif
@@ -598,17 +767,86 @@ index 57b075200..4b6f67b8e 100644
  struct screen_info screen_info;
  
  static long lkl_panic_blink(int state)
-@@ -43,6 +79,13 @@ void __init setup_arch(char **cl)
+@@ -43,6 +89,13 @@ void __init setup_arch(char **cl)
  	panic_blink = lkl_panic_blink;
  	parse_early_param();
  	bootmem_init(mem_size);
 +#ifdef CONFIG_OF
 +	if (lkl_dtb && early_init_dt_verify(lkl_dtb)) {
 +		unflatten_and_copy_device_tree();
-+		if (lkl_nodma)
-+			strip_dma();
++		if (strip_list[0])
++			strip_props();
 +	}
 +#endif
  }
  
  static void __init lkl_run_kernel(void *arg)
+diff --git a/arch/lkl/kernel/smccc.c b/arch/lkl/kernel/smccc.c
+new file mode 100644
+index 000000000..aa195aa9b
+--- /dev/null
++++ b/arch/lkl/kernel/smccc.c
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SMC Calling Convention for a library kernel: firmware calls (Qualcomm's
++ * SCM: remote processors, secure buffers, the GPU's zap shader) are made by
++ * the host's kernel on the driver host's behalf (lkl_ops->smc), which
++ * decides which ones it allows.
++ */
++#include <linux/arm-smccc.h>
++#include <asm/host_ops.h>
++
++static void call(int hvc, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
++		 unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
++		 struct arm_smccc_res *res)
++{
++	unsigned long in[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
++	unsigned long out[4] = { (unsigned long)SMCCC_RET_NOT_SUPPORTED, 0, 0, 0 };
++
++	if (!hvc && lkl_ops->smc)
++		lkl_ops->smc(in, out);
++	if (res) {
++		res->a0 = out[0];
++		res->a1 = out[1];
++		res->a2 = out[2];
++		res->a3 = out[3];
++	}
++}
++
++asmlinkage void __arm_smccc_smc(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
++				unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
++				struct arm_smccc_res *res, struct arm_smccc_quirk *quirk)
++{
++	call(0, a0, a1, a2, a3, a4, a5, a6, a7, res);
++	if (quirk)
++		quirk->state.a6 = 0;
++}
++
++asmlinkage void __arm_smccc_hvc(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
++				unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
++				struct arm_smccc_res *res, struct arm_smccc_quirk *quirk)
++{
++	call(1, a0, a1, a2, a3, a4, a5, a6, a7, res);
++}
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+index 799581379..ecfc43515 100644
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -5,6 +5,7 @@
+ #include <asm/host_ops.h>
+ 
+ unsigned long memory_start, memory_end;
++long lkl_phys_delta;
+ static void *_memory_start;
+ static unsigned long mem_size;
+ 
+@@ -33,6 +34,8 @@ void __init bootmem_init(unsigned long mem_sz)
+ #endif
+ 	memory_start = (unsigned long)_memory_start;
+ 	BUG_ON(!memory_start);
++	if (lkl_ops->mem_phys)
++		lkl_phys_delta = (long)(lkl_ops->mem_phys(_memory_start) - memory_start);
+ 	memory_end = memory_start + mem_size;
+ 
+ 	if (PAGE_ALIGN(memory_start) != memory_start) {
