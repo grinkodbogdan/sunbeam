@@ -136,7 +136,7 @@ static int dt_iomem_access(const volatile void *addr, void *val, int size, int w
 /* ---- interrupts ---- */
 
 #define MAX_IRQ 1024
-static struct irqfwd { int efd, irq; pthread_t th; volatile int quit; } irqs[MAX_IRQ];
+static struct irqfwd { int efd, irq; pthread_t th; volatile int quit; unsigned long count; } irqs[MAX_IRQ];
 
 static void *irq_thread(void *p)
 {
@@ -146,8 +146,10 @@ static void *irq_thread(void *p)
 		if (poll(&pf, 1, 500) != 1)
 			continue;
 		uint64_t n;
-		if (read(f->efd, &n, 8) == 8)
+		if (read(f->efd, &n, 8) == 8) {
+			f->count++;
 			lkl_trigger_irq(f->irq);
+		}
 	}
 	return NULL;
 }
@@ -536,11 +538,75 @@ static int open_new_inputs(int *fds, int n)
 	return n;
 }
 
+/* The board's interrupts the host forwarded, by controller number. */
+static void log_host_irqs(void)
+{
+	static unsigned long seen[MAX_IRQ];
+	char line[512] = "";
+	for (int i = 0; i < MAX_IRQ; i++)
+		if (irqs[i].efd > 0 && irqs[i].count != seen[i] && strlen(line) < sizeof line - 24) {
+			char one[24];
+			snprintf(one, sizeof one, " %d:%lu", i, irqs[i].count);
+			strcat(line, one);
+			seen[i] = irqs[i].count;
+		}
+	if (line[0])
+		printf("linuxdrv: host interrupts (INTID:count)%s\n", line);
+}
+
+/* Linux's interrupt counts: lines that changed since the last look go to
+ * the log (which interrupts actually arrive: touch, keys, buses). */
+static void log_interrupts(int all)
+{
+	static char prev[16384];
+	static char cur[16384];
+	int fd = lkl_sys_open("/proc/interrupts", LKL_O_RDONLY, 0);
+	if (fd < 0) {
+		if (all)
+			printf("linuxdrv: /proc/interrupts: %s\n", lkl_strerror(fd));
+		return;
+	}
+	long n = 0, r;
+	while ((r = lkl_sys_read(fd, cur + n, sizeof cur - 1 - n)) > 0)
+		n += r;
+	lkl_sys_close(fd);
+	cur[n] = 0;
+	char *save, *l = strtok_r(cur, "\n", &save);
+	int first = 1;
+	while (l) {
+		if (!first) {
+			/* "irq: count chip hwirq type name" */
+			char *colon = strchr(l, ':');
+			long cnt = colon ? strtol(colon + 1, NULL, 10) : 0;
+			if (colon && !strstr(l, "timer") && (all ? cnt >= 0 : !strstr(prev, l))) {
+				while (*l == ' ')
+					l++;
+				printf("linuxdrv: irq %s\n", l);
+			}
+		}
+		first = 0;
+		l = strtok_r(NULL, "\n", &save);
+	}
+	/* keep the raw text for the next comparison */
+	fd = lkl_sys_open("/proc/interrupts", LKL_O_RDONLY, 0);
+	if (fd >= 0) {
+		n = 0;
+		while ((r = lkl_sys_read(fd, prev + n, sizeof prev - 1 - n)) > 0)
+			n += r;
+		prev[n] = 0;
+		lkl_sys_close(fd);
+	}
+}
+
 /* Starts the device services (USB, firmware), then forwards input; every
  * 2 s picks up devices whose drivers finished probing later. */
 void dthost_watch_input(int seconds)
 {
 	lkl_mount_fs("devtmpfs");
+	int pr = lkl_mount_fs("proc");
+	if (pr < 0)
+		printf("linuxdrv: mounting proc: %s\n", lkl_strerror(pr));
+	log_interrupts(1);
 	pthread_t t;
 	pthread_create(&t, NULL, firmware_thread, NULL);
 	pthread_detach(t);
@@ -553,6 +619,10 @@ void dthost_watch_input(int seconds)
 		printf("linuxdrv: watching input for %d s\n", seconds);
 	int x = -1, y = -1, down = 0, moved = 0;
 	for (long t = 0; seconds <= 0 || t < seconds * 100L; t++) {
+		if (t % 500 == 499 && t < 30000) {
+			log_interrupts(0);
+			log_host_irqs();
+		}
 		if (t % 200 == 199) {
 			int before = n;
 			n = open_new_inputs(fds, n);
@@ -564,6 +634,11 @@ void dthost_watch_input(int seconds)
 			if (fds[i] < 0)
 				continue;
 			while (lkl_sys_read(fds[i], (void *)&ev, sizeof ev) == sizeof ev) {
+				static int logged[16];
+				if (logged[i] < 6) {
+					logged[i]++;
+					printf("linuxdrv: input event%d: type %u code %u value %d\n", i, ev.type, ev.code, ev.value);
+				}
 				if (ev.type == 1 && ev.code == 330) { /* BTN_TOUCH */
 					down = ev.value;
 					dthost_ui("T %d %d %d", x, y, down);

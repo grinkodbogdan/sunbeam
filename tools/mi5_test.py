@@ -118,7 +118,11 @@ def wait_for(rx, timeout):
 
 if UI:
     boot = wait_for(re.compile(r"devices have a Linux driver"), 120)
-    time.sleep(8)
+    end = time.time() + 8
+    while time.time() < end:
+        r, _, _ = select.select([p.stdout], [], [], 0.2)
+        if r:
+            log += os.read(p.stdout.fileno(), 65536).decode(errors="replace").replace("\r", "")
     s = socket.socket(socket.AF_UNIX)
     s.connect(sock)
     time.sleep(0.3)

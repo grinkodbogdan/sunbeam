@@ -1,14 +1,15 @@
 diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
-index ffb706aa7..bd7477c71 100644
+index ffb706aa7..91b6ea23e 100644
 --- a/arch/lkl/Kconfig
 +++ b/arch/lkl/Kconfig
-@@ -15,6 +15,15 @@ config LKL
+@@ -15,6 +15,16 @@ config LKL
  	select GENERIC_STRNLEN_USER
  	select HAVE_ARCH_KASAN
  	select TRACING
 +	select OF
 +	select OF_EARLY_FLATTREE
 +	select IRQ_DOMAIN
++	select GENERIC_IRQ_SHOW
 +	select ARM_AMBA
 +	select HAS_DMA
 +	select ARCH_HAS_SYNC_DMA_FOR_DEVICE
@@ -18,7 +19,7 @@ index ffb706aa7..bd7477c71 100644
  
  config LKL_FUZZING
  	bool "LLVM fuzzing instrumentation"
-@@ -196,3 +205,8 @@ config LKL_HOST_MEMMOVE
+@@ -196,3 +206,8 @@ config LKL_HOST_MEMMOVE
  	help
  	  Set to "y" if LKL should call the host memmove hook instead of
  	  performing memory moves manually.
@@ -649,7 +650,7 @@ index 000000000..0e8df1b2e
 +IRQCHIP_DECLARE(host_plic, "riscv,plic0", hostirq_init);
 +IRQCHIP_DECLARE(host_sifive_plic, "sifive,plic-1.0.0", hostirq_init);
 diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
-index fdbabc3e6..b65b72b56 100644
+index fdbabc3e6..e0c4abc84 100644
 --- a/arch/lkl/kernel/irq.c
 +++ b/arch/lkl/kernel/irq.c
 @@ -7,6 +7,8 @@
@@ -661,7 +662,18 @@ index fdbabc3e6..b65b72b56 100644
  #include <asm/irqflags.h>
  #include <asm/host_ops.h>
  #include <asm/cpu.h>
-@@ -141,8 +143,8 @@ int lkl_get_free_irq(const char *user)
+@@ -131,18 +133,15 @@ void run_irqs(void)
+ 		for_each_bit(pending, check_irq_status, 0);
+ }
+ 
+-int show_interrupts(struct seq_file *p, void *v)
+-{
+-	return 0;
+-}
++/* show_interrupts: the generic one (GENERIC_IRQ_SHOW), for drivers' counts */
+ 
+ int lkl_get_free_irq(const char *user)
+ {
  	int i;
  	int ret = -EBUSY;
  
@@ -672,7 +684,7 @@ index fdbabc3e6..b65b72b56 100644
  		if (!irqs[i].user) {
  			irqs[i].user = user;
  			if (lkl_is_running())
-@@ -163,7 +165,7 @@ int lkl_get_free_irq_block(const char *user, int nr_irqs)
+@@ -163,7 +162,7 @@ int lkl_get_free_irq_block(const char *user, int nr_irqs)
  	if (nr_irqs <= 0 || nr_irqs >= NR_IRQS)
  		return -EINVAL;
  
@@ -681,7 +693,7 @@ index fdbabc3e6..b65b72b56 100644
  		for (j = 0; j < nr_irqs; j++)
  			if (irqs[i + j].user)
  				break;
-@@ -218,9 +220,20 @@ void init_IRQ(void)
+@@ -218,9 +217,20 @@ void init_IRQ(void)
  {
  	int i;
  
