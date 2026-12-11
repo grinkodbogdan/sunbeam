@@ -90,6 +90,7 @@ fn pid_dir(p: Arc<ProcInfo>) -> Arc<Inode> {
 }
 
 fn root_entries() -> Vec<(String, Arc<Inode>)> {
+    #[allow(unused_mut)]
     let mut v: Vec<(String, Arc<Inode>)> = alloc::vec![
         ("meminfo".to_string(), file(meminfo)),
         ("uptime".to_string(), file(uptime)),
@@ -109,6 +110,12 @@ fn root_entries() -> Vec<(String, Arc<Inode>)> {
         ),
         ("self".to_string(), Inode::new_generated_link(Arc::new(|| process::current_pid().unwrap_or(0).to_string().into_bytes()))),
     ];
+    // the kernel log kept in RAM (phones): this boot's and the last one's
+    #[cfg(target_arch = "aarch64")]
+    {
+        v.push(("sbflog".to_string(), Inode::new_generated(Arc::new(sbf::console::boot_log))));
+        v.push(("last_kmsg".to_string(), Inode::new_generated(Arc::new(|| sbf::console::last_boot_log().to_vec()))));
+    }
     for p in process::all() {
         v.push((p.pid.to_string(), pid_dir(p)));
     }

@@ -277,7 +277,12 @@ def main():
                 elif cur:
                     triage[cur].append(l.rstrip())
         iarch = "aarch64" if arm else (a.qemu or "x86_64")
-        run(["sh", os.path.join(ROOT, "tools/mkinitramfs.sh"), iarch], env=dict(os.environ, LINUXDRV=exe))
+        env = dict(os.environ, LINUXDRV=exe)
+        if arm:
+            # the device's screen: sbui (LVGL) shows the drivers, touch, keys
+            run(["sh", os.path.join(ROOT, "tools/build-sbui.sh"), iarch])
+            env["SBUI"] = os.path.join(ROOT, "build", iarch, "sbui")
+        run(["sh", os.path.join(ROOT, "tools/mkinitramfs.sh"), iarch], env=env)
         shutil.copy(os.path.join(ROOT, "build", iarch, "initramfs-drivers.cpio"), os.path.join(out, "initramfs.cpio"))
 
     # summary

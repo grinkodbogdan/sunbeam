@@ -117,9 +117,20 @@ fn page_flags(b: &Backing, perm: Perm) -> u64 {
     match b {
         Backing::Device(DeviceOwner::Dma(d), _) if d.uncached() => paging::uncached_flags(f),
         Backing::Device(DeviceOwner::Dma(_), _) => f,
+        #[cfg(target_arch = "aarch64")]
+        Backing::Device(DeviceOwner::Fb(_), _) => paging::uncached_flags(f),
         Backing::Device(..) => paging::device_flags(paging::leaf_flags(perm.write, false)),
         _ => f,
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn is_fb(b: &Backing) -> bool {
+    matches!(b, Backing::Device(DeviceOwner::Fb(_), _))
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn is_fb(_: &Backing) -> bool {
+    false
 }
 
 /// What keeps a device window claimed while it is mapped.
@@ -129,6 +140,9 @@ enum DeviceOwner {
     Mmio(#[allow(dead_code)] Arc<crate::hw::MmioClaim>),
     /// A driver host's DMA memory: RAM, mapped cached or uncached.
     Dma(Arc<crate::hw::DmaBuf>),
+    /// The screen: normal memory, uncached (the display reads RAM).
+    #[cfg(target_arch = "aarch64")]
+    Fb(#[allow(dead_code)] Arc<crate::fbcon::Screen>),
 }
 
 struct Page {
@@ -272,6 +286,25 @@ impl VmSpace {
         Ok(())
     }
 
+    /// Maps `len` bytes of the screen from `offset` at `va`.
+    #[cfg(target_arch = "aarch64")]
+    pub fn map_fb(&mut self, va: usize, s: &Arc<crate::fbcon::Screen>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
+        check_range(va, len)?;
+        let size = (s.desc.size as usize).next_multiple_of(PAGE_SIZE);
+        if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || offset + len > size {
+            return Err(VmError::BadAddress);
+        }
+        if (va..va + len).step_by(PAGE_SIZE).any(|p| self.pages.contains_key(&p)) {
+            return Err(VmError::AlreadyMapped);
+        }
+        let perm = Perm { write, exec: false };
+        for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
+            let pa = s.desc.base as usize + offset + i * PAGE_SIZE;
+            self.install(p, Page { backing: Backing::Device(DeviceOwner::Fb(s.clone()), pa), perm })?;
+        }
+        Ok(())
+    }
+
     /// Maps `len` bytes of a claimed register window from `offset` at `va`
     /// (device memory: uncached, never copied on fork).
     pub fn map_mmio(&mut self, va: usize, claim: &Arc<crate::hw::MmioClaim>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
@@ -355,7 +388,7 @@ impl VmSpace {
             let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
             let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
             let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
-            if matches!(p.backing, Backing::Device(DeviceOwner::Pci(_) | DeviceOwner::Mmio(_), _)) {
+            if matches!(p.backing, Backing::Device(DeviceOwner::Pci(_) | DeviceOwner::Mmio(_), _)) || is_fb(&p.backing) {
                 return Err(VmError::PermissionDenied); // registers are not buffers
             }
             let k = (PAGE_SIZE - off).min(buf.len() - done);

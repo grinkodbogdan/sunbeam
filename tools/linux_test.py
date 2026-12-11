@@ -151,6 +151,13 @@ check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
 out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")
 check("Name:\tcat" in out and "MemTotal:" in out and "-> /bin/busybox" in out,
       "/proc/self, /proc/meminfo, /proc/self/exe (the binary, also for #! scripts)", out)
+# Job control: an interactive shell started in the background (adb and
+# USB-serial shells are) signals its process group (kill(0, SIGTTIN)) and
+# stops; the console shell must go on (kill(0) once deadlocked the CPU).
+out = sh("sh -i -c true >/dev/null 2>&1 & sleep 1; echo console $((40+2)); kill -CONT %1 2>/dev/null; true", 30)
+check("console 42" in out, "a background interactive shell stops on SIGTTIN; the console goes on", out)
+out = sh("setsid sh -c 'cat /dev/tty' 2>&1 </dev/null | head -1", 30)
+check("No such device" in out or "can't open" in out, "/dev/tty only in the console's session", out)
 out = sh("nosuchcmd")
 check("not found" in out, "missing command reported", out)
 

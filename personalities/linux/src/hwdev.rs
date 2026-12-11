@@ -157,7 +157,13 @@ impl Special for Hw {
             SBHW_DMA => {
                 let a = t.read_mem(arg, 24)?;
                 let (size, flags) = (u64_at(&a, 0), u32_at(&a, 8));
+                #[cfg(target_arch = "aarch64")]
+                let t0 = sbf::time::ticks();
+                #[cfg(target_arch = "aarch64")]
+                sbf::console::log_bytes(alloc::format!("[hw] DMA memory: {} KiB{}...\n", size >> 10, if flags & DMA_UNCACHED != 0 { " uncached" } else { "" }).as_bytes());
                 let b = sbf::hw::alloc_dma(size as usize, flags & DMA_UNCACHED != 0).ok_or(ENOMEM)?;
+                #[cfg(target_arch = "aarch64")]
+                sbf::console::log_bytes(alloc::format!("[hw] ... at {:#x} ({} ticks)\n", b.phys(), sbf::time::ticks() - t0).as_bytes());
                 t.write_mem(arg + 16, &b.phys().to_le_bytes())?;
                 self.dma.lock().push(b);
                 Ok(0)

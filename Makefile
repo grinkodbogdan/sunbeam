@@ -248,6 +248,10 @@ dthost:
 	CROSS_COMPILE=aarch64-linux-gnu- LINUXDRV_CONFIG=config-dt-qemu \
 	    sh drivers/linuxdrv/build.sh $(CURDIR)/build/deps/lkl-arm64 $(CURDIR)/build/linuxdrv/linuxdrv-arm64
 
+# The adb daemon of the driver host, against the real adb client (TCP).
+test-adbd:
+	sh tools/adbd_test.sh
+
 test-dthost: dthost
 	$(MAKE) --no-print-directory ARCH=aarch64 kernel
 	LINUXDRV=build/linuxdrv/linuxdrv-arm64 sh tools/mkinitramfs.sh aarch64

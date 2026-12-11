@@ -58,6 +58,8 @@ mod binder;
 mod hwdev;
 #[cfg(target_arch = "x86_64")]
 mod nt;
+#[cfg(target_arch = "aarch64")]
+mod fbdev;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
 /// Returns false when there is no initramfs (the kernel shell runs instead).

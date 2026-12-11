@@ -93,7 +93,7 @@ cp "$BB" "$STAGE/bin/busybox"
 for app in sh ash ls cat echo mkdir rmdir rm cp mv ln pwd uname env sleep wc head tail \
            grep sed sort uniq tr cut find xargs printf test true false yes seq date free \
            ps kill touch stat basename dirname expr tee od hexdump md5sum sha256sum \
-           clear more vi which du df id whoami hostname dmesg sync; do
+           clear more vi which du df id whoami hostname dmesg sync setsid; do
     ln -s busybox "$STAGE/bin/$app"
 done
 # musl for hello (static) and the dynamic-linking test; the pthreads test
@@ -137,12 +137,21 @@ Welcome to Sunbeam: a framekernel running unmodified Linux programs.
 MOTD
 cat > "$STAGE/init" <<'INIT'
 #!/bin/sh
-cat /etc/motd
-echo "kernel: $(uname -sr)  machine: $(uname -m)"
+# quiet on the kernel command line: no boot text, straight to the device's
+# screen (sbui) when there is one.
+quiet=; grep -qw quiet /proc/cmdline 2>/dev/null && quiet=1
+if [ -z "$quiet" ]; then
+    cat /etc/motd
+    echo "kernel: $(uname -sr)  machine: $(uname -m)"
+fi
 # dthost on the kernel command line: start Linux's drivers on the board's
-# own devices (the driver host stays up; its output comes here).
+# own devices. Quiet, with a screen and sbui, sbui starts and shows them.
 if [ -x /bin/linuxdrv ] && grep -qw dthost /proc/cmdline 2>/dev/null; then
-    /bin/linuxdrv --dt -m 64 -t 86400 &
+    if [ -n "$quiet" ] && [ -x /bin/sbui ] && [ -e /dev/fb0 ]; then
+        /bin/sbui
+    else
+        /bin/linuxdrv --dt -m 64 -t 0 &
+    fi
 fi
 exec /bin/sh
 INIT
@@ -166,6 +175,8 @@ fi
 # drivers image): LINUXDRV=path/to/linuxdrv tools/mkinitramfs.sh x86_64
 if [ -n "${LINUXDRV:-}" ]; then
     cp "$LINUXDRV" "$STAGE/bin/linuxdrv"
+    [ -n "${SBUI:-}" ] && cp "$SBUI" "$STAGE/bin/sbui"
+    for app in reboot poweroff mount umount dd; do ln -sf busybox "$STAGE/bin/$app"; done
     OUT="$ROOT/build/$ARCH/initramfs-drivers.cpio"
 fi
 mkdir -p "$(dirname "$OUT")"

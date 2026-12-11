@@ -240,6 +240,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		lkl_mount_fs("sysfs");
+		dthost_ui("S Linux is up");
 		dthost_report();
 		dthost_watch_input(stay);
 		lkl_sys_halt();

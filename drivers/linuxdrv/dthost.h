@@ -5,3 +5,5 @@ int dthost_init(struct lkl_host_operations *ops);
 void dthost_report(void);
 const char *dthost_cmdline(void);
 void dthost_watch_input(int seconds);
+void dthost_ui(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void adbd_start(void);

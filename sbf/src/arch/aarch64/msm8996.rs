@@ -163,6 +163,24 @@ fn release_display() {
     crate::kprintln!("[sbf] display handed to a driver host; console on the RAM log only");
 }
 
+/// The previous boot's log is kept past the console zone, in the rest of
+/// the ramoops reservation (384 KiB, unused by Android's console).
+const LAST_AT: u64 = RAMOOPS_CONSOLE + 0x8_0000;
+const LAST_MAX: usize = 0x5_0000;
+static LAST: AtomicUsize = AtomicUsize::new(0);
+static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The end of the previous boot's log, if the RAM log survived the reset.
+pub fn last_log() -> &'static [u8] {
+    let (va, n) = (LAST.load(Ordering::Acquire), LAST_LEN.load(Ordering::Acquire));
+    if va == 0 {
+        return &[];
+    }
+    // SAFETY: [va, va+n) is inside the reserved, mapped ramoops zone,
+    // written once in ramlog_init before LAST is published.
+    unsafe { core::slice::from_raw_parts(va as *const u8, n) }
+}
+
 fn ramlog_init(b: &BootData) {
     let ram = b.regions[..b.nregions]
         .iter()
@@ -171,8 +189,21 @@ fn ramlog_init(b: &BootData) {
         return;
     }
     let va = crate::mem::phys_to_virt(RAMOOPS_CONSOLE as usize);
-    // SAFETY: the ramoops zone is RAM, reserved above, mapped normal.
+    // SAFETY: the ramoops zone is RAM, reserved above, mapped normal; LAST
+    // is written here once, single-threaded, before anything reads it.
     unsafe {
+        // The previous boot's log (survives a warm reset): kept for
+        // /proc/last_kmsg before this boot overwrites it.
+        let hdr = va as *const u32;
+        if hdr.read_volatile() == PRZ_SIG {
+            let size = (hdr.add(2).read_volatile() as usize).min(PRZ_DATA_MAX);
+            let keep = size.min(LAST_MAX);
+            let src = (va + 12 + size - keep) as *const u8;
+            let dst = crate::mem::phys_to_virt(LAST_AT as usize);
+            core::ptr::copy_nonoverlapping(src, dst as *mut u8, keep);
+            LAST_LEN.store(keep, Ordering::Release);
+            LAST.store(dst, Ordering::Release);
+        }
         (va as *mut u32).add(1).write_volatile(0);
         (va as *mut u32).add(2).write_volatile(0);
         (va as *mut u32).write_volatile(PRZ_SIG);
@@ -206,5 +237,18 @@ pub(crate) fn ramlog(bytes: &[u8]) {
         hdr.add(2).write_volatile(pos as u32);
         super::cpu::clean_dcache(va, 12);
         super::cpu::clean_dcache(va + 12 + from, pos - from);
+    }
+}
+
+/// This boot's RAM log so far (the kernel log, for /proc/sbflog).
+pub fn current_log() -> alloc::vec::Vec<u8> {
+    let va = RAMLOG.load(Ordering::Acquire);
+    if va == 0 {
+        return alloc::vec::Vec::new();
+    }
+    // SAFETY: see ramlog_init; reads stay inside the zone.
+    unsafe {
+        let n = ((va as *const u32).add(1).read_volatile() as usize).min(PRZ_DATA_MAX);
+        core::slice::from_raw_parts((va + 12) as *const u8, n).to_vec()
     }
 }

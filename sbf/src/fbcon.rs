@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering}; // loads and stores only
 use crate::font;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FbDesc {
+pub struct FbDesc {
     pub base: u64,
     pub size: u64,
     pub width: u32,
@@ -28,6 +28,11 @@ static COL: AtomicUsize = AtomicUsize::new(0);
 static ROW: AtomicUsize = AtomicUsize::new(0);
 /// 0: text, 1: after ESC, 2: inside an escape sequence (skipped).
 static ESC: AtomicUsize = AtomicUsize::new(0);
+/// 1: the console draws nothing (`quiet`, or a program owns the screen);
+/// panics still do (`force`).
+static QUIET: AtomicUsize = AtomicUsize::new(0);
+static OWNED: AtomicUsize = AtomicUsize::new(0);
+static DESC_BASE: AtomicUsize = AtomicUsize::new(0);
 
 const FG: (u8, u8, u8) = (0xE8, 0xE8, 0xE8);
 const SCALE: usize = 1;
@@ -46,7 +51,69 @@ pub(crate) fn init(d: FbDesc) {
     HEIGHT.store(d.height as usize, Ordering::Relaxed);
     STRIDE.store(d.stride as usize, Ordering::Relaxed);
     BPP.store(d.bpp as usize, Ordering::Release);
+    DESC_BASE.store(d.base as usize, Ordering::Relaxed);
+    #[cfg(target_arch = "aarch64")]
+    if crate::platform::cmdline_has("quiet") {
+        QUIET.store(1, Ordering::Relaxed);
+    }
     clear();
+}
+
+/// The framebuffer, for a program that draws the whole screen (the
+/// console stops drawing; panics still appear on top).
+#[cfg(target_arch = "aarch64")]
+pub fn claim() -> Option<FbDesc> {
+    if !present() {
+        return None;
+    }
+    OWNED.store(1, Ordering::Release);
+    Some(FbDesc {
+        base: DESC_BASE.load(Ordering::Relaxed) as u64,
+        size: LEN.load(Ordering::Relaxed) as u64,
+        width: WIDTH.load(Ordering::Relaxed) as u32,
+        height: HEIGHT.load(Ordering::Relaxed) as u32,
+        stride: STRIDE.load(Ordering::Relaxed) as u32,
+        bpp: BPP.load(Ordering::Relaxed) as u32,
+    })
+}
+
+/// The owner closed it: the console draws again (unless quiet).
+#[cfg(target_arch = "aarch64")]
+pub fn release() {
+    OWNED.store(0, Ordering::Release);
+}
+
+/// A program's hold on the screen (/dev/fb0): released when the last
+/// mapping and descriptor go.
+#[cfg(target_arch = "aarch64")]
+pub struct Screen {
+    pub desc: FbDesc,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Screen {
+    pub fn open() -> Option<alloc::sync::Arc<Screen>> {
+        claim().map(|desc| alloc::sync::Arc::new(Screen { desc }))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for Screen {
+    fn drop(&mut self) {
+        release();
+    }
+}
+
+/// Shows what the owner drew (command-mode panels need a transfer).
+#[cfg(target_arch = "aarch64")]
+pub fn present_frame() {
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::msm8996::refresh();
+}
+
+#[cfg(target_arch = "aarch64")]
+fn silent() -> bool {
+    QUIET.load(Ordering::Relaxed) != 0 || OWNED.load(Ordering::Acquire) != 0
 }
 
 /// Stops drawing (a driver now owns the display).
@@ -54,7 +121,7 @@ pub(crate) fn detach() {
     BPP.store(0, Ordering::Release);
 }
 
-pub(crate) fn present() -> bool {
+pub fn present() -> bool {
     BPP.load(Ordering::Acquire) != 0
 }
 
@@ -149,6 +216,27 @@ fn newline(f: &mut [u8]) {
 }
 
 pub(crate) fn write(bytes: &[u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if silent() {
+        return;
+    }
+    draw(bytes);
+}
+
+/// Panics: always on screen, over whatever was there.
+pub(crate) fn force(bytes: &[u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if silent() {
+        ROW.store(0, Ordering::Relaxed);
+        COL.store(0, Ordering::Relaxed);
+        QUIET.store(0, Ordering::Relaxed);
+        OWNED.store(0, Ordering::Relaxed);
+    }
+    draw(bytes);
+}
+
+#[inline(never)]
+fn draw(bytes: &[u8]) {
     let Some(f) = fb() else { return };
     let line = STRIDE.load(Ordering::Relaxed) * font::H * SCALE;
     let first_row = ROW.load(Ordering::Relaxed);

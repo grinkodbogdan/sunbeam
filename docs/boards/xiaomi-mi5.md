@@ -44,7 +44,7 @@ first and shows it in one piece, and a nested panic shows on the screen.
 **Third try:** boots to the BusyBox prompt on the phone (photo of the
 screen, 11 December 2026).
 
-## Linux's drivers on the phone (stage 1: keys and touch)
+## Linux's drivers on the phone
 
 `tools/port.py` builds the driver host for the phone from its own device
 tree, the same way for any board:
@@ -52,50 +52,55 @@ tree, the same way for any board:
 ```
 python3 tools/port.py --name mi5 --arch arm64 --dtb build/mi5/gemini.dtb \
     --host-tree build/deps/lkl-arm64 --tree msm8996=~/msm8996-mainline \
-    --include "$(grep -v '^#' boards/mi5/port-stage1.txt | tr -d '\n')" \
+    --include "$(grep -v '^#' boards/mi5/port-stage2.txt | tr -d '\n')" \
     --config-extra boards/mi5/config-extra --build
-RAMDISK=build/port/mi5/initramfs.cpio CMDLINE="hw=1 dthost" sh tools/build-mi5.sh
+RAMDISK=build/port/mi5/initramfs.cpio CMDLINE="hw=1 dthost quiet" sh tools/build-mi5.sh
 ```
 
-Stage 1 (`boards/mi5/port-stage1.txt`) is the SoC base and the input
-devices:
-* clocks (GCC, RPM clocks over GLINK and shared memory);
-* pins;
-* PMICs over SPMI;
-* RPM and PMIC regulators;
-* the power and volume keys, the home key, and the Synaptics touchscreen
-  on BLSP2 I2C 6.
+Stage 2 (`boards/mi5/port-stage2.txt`) has:
+* the SoC base: clocks (GCC, RPM clocks over GLINK and shared memory),
+  pins, PMICs over SPMI, RPM and PMIC regulators;
+* input: the power, volume and home keys, and the Synaptics touchscreen
+  on BLSP2 I2C 6;
+* USB as a device port: DWC3 with the Qualcomm glue, the QUSB2 PHY and its
+  QFPROM trims;
+* UFS storage, which is only read, to find firmware.
 
-It leaves out everything that needs DMA (display, GPU, UFS, USB, the
-DSPs), since there are no IOMMU domains yet. Linux runs with
-`clk_ignore_unused pd_ignore_unused regulator_ignore_unused`, so it
-switches off nothing that the boot loader, the console or devices
-without drivers depend on. With `sunbeam_nodma`, I2C uses PIO.
+What every board's driver host gets (`drivers/linuxdrv/config-dt`,
+`dthost.c`):
+* **adb and a serial console over USB.** A configfs gadget with
+  FunctionFS (`adbd.c` is the adb daemon: shell, push, pull, reboot) and
+  CDC ACM (a shell on the PC's `/dev/ttyACM0`). Shells run in Sunbeam and
+  get their own session.
+* **Firmware from the device's own partitions.** These are read the same
+  way Android and postmarketOS find them. The modem, dsp, bluetooth,
+  persist, vendor and system partitions are mounted read-only (ext4 with
+  `noload`, so no journal is replayed). Linux's firmware loader then looks
+  there by base name, and for a `.mbn` also as the split `.mdt` form.
+  Requests made before the partitions are up wait, or defer the probe.
+* **Nothing the boot loader turned on is turned off.** That covers clocks,
+  power domains and regulators. The panel stays lit because its supplies
+  and clocks were never dropped.
 
-With `hw=1 dthost` the image starts the driver host at boot. Its lines
-start with `linuxdrv:`:
-* each Linux driver that bound to a device of the phone;
-* then key presses (`key 116` power, `115` volume up, `114` volume down,
-  `102` home);
-* then touches (`touch x,y`).
+Still left out: anything that needs an IOMMU domain or remote processors
+(display controller, GPU, DSPs, modem, Wi-Fi over PCIe).
 
-## Trying it (nothing is written to the phone)
+### The screen: sbui
 
-With the bootloader unlocked, hold Volume Down + Power to reach fastboot,
-connect USB, and run:
+With `quiet`, nothing is printed on the screen; panics are the exception.
+`/init` starts `sbui` (LVGL, drawing into `/dev/fb0` in software). sbui
+starts the driver host and has these tabs:
+* **Status:** the drivers, USB, firmware and input;
+* **Devices:** every device-tree device, with its driver or none;
+* **Touch:** a drawing test;
+* **Keys:** the four keys;
+* **Display:** colour bars, an animation and the frame rate;
+* **Log:** the driver host, the kernel log (`/proc/sbflog`) and the end of
+  the previous boot's log (`/proc/last_kmsg`, which survives a reset);
+* **Power:** restart the drivers, reboot, power off.
 
-```
-fastboot boot build/mi5/boot.img
-```
-
-The screen should keep the boot splash, then turn black and show white
-text: Sunbeam's boot log, ending with the BusyBox welcome and a
-`sunbeam:~#` prompt. There is no input device yet, so the prompt just
-sits there. Hold Power for about 10 s to reboot. If it hangs or reboots,
-a photo of the screen (or how many seconds it took to reboot) is the
-debug information. If the screen shows nothing new, the log is still in
-RAM: hold Power until the phone restarts, `fastboot boot` TWRP for gemini,
-and run `adb shell cat /sys/fs/pstore/console-ramoops-0`.
+Volume up and down switch tabs, so sbui can be used without touch.
+Without `quiet`, the boot log and a shell are on the screen as before.
 
 ## Where each driver comes from
 

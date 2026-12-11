@@ -36,6 +36,8 @@ pub struct ProcInfo {
     pub pid: u32,
     pub ppid: SpinLock<u32>,
     pub pgid: SpinLock<u32>,
+    /// Set by SIGCONT: a stopped process goes on.
+    pub continued: SpinLock<bool>,
     pub sid: SpinLock<u32>,
     pub name: SpinLock<String>,
     /// Wait status once the process has exited (zombie).
@@ -107,6 +109,7 @@ fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAct
         ppid: SpinLock::new(ppid),
         pgid: SpinLock::new(pgid.unwrap_or(pid)),
         sid: SpinLock::new(if sid == 0 { pid } else { sid }),
+        continued: SpinLock::new(false),
         name: SpinLock::new(String::from(name)),
         status: SpinLock::new(None),
         cmdline: SpinLock::new(String::new()),

@@ -36,6 +36,20 @@ impl Write for Out {
     }
 }
 
+/// The kernel log only (serial, RAM log), never the screen: what programs
+/// write to /dev/kmsg.
+#[cfg(target_arch = "aarch64")]
+pub fn log_bytes(bytes: &[u8]) {
+    let _serialize = OUT.lock();
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::msm8996::ramlog(bytes);
+    let sink = *SINK.lock();
+    match sink {
+        Some(s) => s.write_bytes(bytes),
+        None => arch::console::early_write(bytes),
+    }
+}
+
 /// Writes raw bytes to the console (for terminal emulation in personalities).
 pub fn write_bytes(bytes: &[u8]) {
     let _serialize = OUT.lock();
@@ -57,4 +71,17 @@ macro_rules! kprint {
 macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
     ($($arg:tt)*) => { $crate::console::_print(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+/// The end of the previous boot's kernel log, where the board keeps it
+/// across a reset.
+#[cfg(target_arch = "aarch64")]
+pub fn last_boot_log() -> &'static [u8] {
+    crate::arch::msm8996::last_log()
+}
+
+/// This boot's kernel log, where the board keeps one in RAM.
+#[cfg(target_arch = "aarch64")]
+pub fn boot_log() -> alloc::vec::Vec<u8> {
+    crate::arch::msm8996::current_log()
 }

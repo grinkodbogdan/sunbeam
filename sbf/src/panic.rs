@@ -28,7 +28,7 @@ impl Write for Raw {
 fn show(bytes: &[u8]) {
     #[cfg(target_arch = "aarch64")]
     crate::arch::msm8996::ramlog(bytes);
-    crate::fbcon::write(bytes);
+    crate::fbcon::force(bytes);
 }
 
 #[panic_handler]

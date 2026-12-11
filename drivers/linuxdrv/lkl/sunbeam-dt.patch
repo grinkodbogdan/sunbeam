@@ -850,3 +850,237 @@ index 799581379..ecfc43515 100644
  	memory_end = memory_start + mem_size;
  
  	if (PAGE_ALIGN(memory_start) != memory_start) {
+diff --git a/drivers/base/firmware_loader/main.c b/drivers/base/firmware_loader/main.c
+index 324a9a3c0..ed9a01a85 100644
+--- a/drivers/base/firmware_loader/main.c
++++ b/drivers/base/firmware_loader/main.c
+@@ -593,6 +593,109 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
+ 	return rc;
+ }
+ 
++#ifdef CONFIG_LKL
++/*
++ * Sunbeam driver hosts: firmware where the phone's own OS keeps it. The
++ * driver host mounts the device's partitions (Android: modem, system,
++ * vendor, dsp, persist) and lists the directories in "sunbeam_fwdirs";
++ * a file is found there by its base name, and a ".mbn" also as Qualcomm's
++ * split ".mdt" (the loader then asks for the ".bNN" parts the same way).
++ * Until the host says the partitions are up ("ready"), requests made at
++ * boot by the init thread defer the probe; any other waits.
++ */
++static char sunbeam_fwdirs[1024];
++static bool sunbeam_fw_ready;
++static DECLARE_WAIT_QUEUE_HEAD(sunbeam_fw_wq);
++
++static int sunbeam_fwdirs_set(const char *val, const struct kernel_param *kp)
++{
++	int r = param_set_copystring(val, kp);
++	return r;
++}
++static const struct kernel_param_ops sunbeam_fwdirs_ops = {
++	.set = sunbeam_fwdirs_set,
++	.get = param_get_string,
++};
++static struct kparam_string sunbeam_fwdirs_kps = {
++	.maxlen = sizeof(sunbeam_fwdirs), .string = sunbeam_fwdirs,
++};
++module_param_cb(sunbeam_fwdirs, &sunbeam_fwdirs_ops, &sunbeam_fwdirs_kps, 0644);
++
++static int sunbeam_fw_ready_set(const char *val, const struct kernel_param *kp)
++{
++	int r = param_set_bool(val, kp);
++	if (!r && sunbeam_fw_ready) {
++		wake_up_all(&sunbeam_fw_wq);
++		driver_deferred_probe_trigger();
++	}
++	return r;
++}
++static const struct kernel_param_ops sunbeam_fw_ready_ops = {
++	.set = sunbeam_fw_ready_set,
++	.get = param_get_bool,
++};
++module_param_cb(sunbeam_fw_ready, &sunbeam_fw_ready_ops, &sunbeam_fw_ready, 0644);
++
++static int sunbeam_fw_read(struct fw_priv *fw_priv, const char *path)
++{
++	void *buffer = NULL;
++	size_t msize = INT_MAX;
++	int rc;
++
++	if (fw_priv->data) {
++		buffer = fw_priv->data;
++		msize = fw_priv->allocated_size;
++	}
++	rc = kernel_read_file_from_path_initns(path, fw_priv->offset, &buffer, msize,
++					       NULL, READING_FIRMWARE);
++	if (rc < 0)
++		return rc;
++	if (!fw_priv->data)
++		fw_priv->data = buffer;
++	fw_priv->size = rc;
++	fw_state_done(fw_priv);
++	return 0;
++}
++
++static int sunbeam_fw_lookup(struct device *device, struct fw_priv *fw_priv)
++{
++	const char *name = fw_priv->fw_name, *base = strrchr(name, '/');
++	char *path, *dirs, *d, *p;
++	int rc = -ENOENT, len;
++
++	if (!sunbeam_fw_ready) {
++		if (current->pid == 1)
++			return -EPROBE_DEFER;
++		wait_event_timeout(sunbeam_fw_wq, sunbeam_fw_ready, 90 * HZ);
++	}
++	base = base ? base + 1 : name;
++	path = __getname();
++	dirs = kstrdup(sunbeam_fwdirs, GFP_KERNEL);
++	if (!path || !dirs) {
++		rc = -ENOMEM;
++		goto out;
++	}
++	for (p = dirs; rc && (d = strsep(&p, ",")) != NULL;) {
++		if (!*d)
++			continue;
++		snprintf(path, PATH_MAX, "%s/%s", d, base);
++		rc = sunbeam_fw_read(fw_priv, path);
++		len = strlen(path);
++		if (rc && len > 4 && !strcmp(path + len - 4, ".mbn")) {
++			strcpy(path + len - 4, ".mdt");
++			rc = sunbeam_fw_read(fw_priv, path);
++		}
++		if (!rc)
++			dev_info(device, "firmware %s from %s\n", name, path);
++	}
++out:
++	kfree(dirs);
++	if (path)
++		__putname(path);
++	return rc ? -ENOENT : 0;
++}
++#endif
++
+ /* firmware holds the ownership of pages */
+ static void firmware_free_data(const struct firmware *fw)
+ {
+@@ -929,6 +1032,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
+ 	if (ret == -ENOENT && nondirect)
+ 		ret = fw_get_filesystem_firmware(device, fw->priv, ".xz",
+ 						 fw_decompress_xz);
++#endif
++#ifdef CONFIG_LKL
++	if (ret == -ENOENT)
++		ret = sunbeam_fw_lookup(device, fw->priv);
+ #endif
+ 	if (ret == -ENOENT && nondirect)
+ 		ret = firmware_fallback_platform(fw->priv);
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index d02451f95..eb5dd429b 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -57,7 +57,19 @@ struct clk_parent_map {
+ 	int			index;
+ };
+ 
++#ifdef CONFIG_LKL
++#define IS_ENABLED_SUNBEAM_KEEP(core) ((core)->sunbeam_keep)
++#else
++#define IS_ENABLED_SUNBEAM_KEEP(core) false
++#endif
++
+ struct clk_core {
++#ifdef CONFIG_LKL
++	/* Sunbeam driver host: on (or of unknown state) when Linux found it;
++	 * the boot loader, the kernel's display or the console may need it,
++	 * so Linux never turns it off. */
++	bool			sunbeam_keep;
++#endif
+ 	const char		*name;
+ 	const struct clk_ops	*ops;
+ 	struct clk_hw		*hw;
+@@ -1074,7 +1086,7 @@ static void clk_core_unprepare(struct clk_core *core)
+ 
+ 	trace_clk_unprepare(core);
+ 
+-	if (core->ops->unprepare)
++	if (core->ops->unprepare && !IS_ENABLED_SUNBEAM_KEEP(core))
+ 		core->ops->unprepare(core->hw);
+ 
+ 	trace_clk_unprepare_complete(core);
+@@ -1209,7 +1221,7 @@ static void clk_core_disable(struct clk_core *core)
+ 
+ 	trace_clk_disable(core);
+ 
+-	if (core->ops->disable)
++	if (core->ops->disable && !IS_ENABLED_SUNBEAM_KEEP(core))
+ 		core->ops->disable(core->hw);
+ 
+ 	trace_clk_disable_complete(core);
+@@ -3936,6 +3948,9 @@ static int __clk_core_init(struct clk_core *core)
+ 		goto out;
+ 	}
+ 
++#ifdef CONFIG_LKL
++	core->sunbeam_keep = !core->ops->is_enabled || core->ops->is_enabled(core->hw);
++#endif
+ 	if (core->ops->set_parent && !core->ops->get_parent) {
+ 		pr_err("%s: %s must implement .get_parent & .set_parent\n",
+ 		       __func__, core->name);
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 29ad510e8..2fca94f85 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -755,6 +755,10 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
+ 	s64 elapsed_ns;
+ 	int ret;
+ 
++#ifdef CONFIG_LKL
++	if (genpd->sunbeam_keep)
++		return -EBUSY;
++#endif
+ 	/* Notify consumers that we are about to power off. */
+ 	ret = raw_notifier_call_chain_robust(&genpd->power_notifiers,
+ 					     GENPD_NOTIFY_PRE_OFF,
+@@ -2228,6 +2232,9 @@ int pm_genpd_init(struct generic_pm_domain *genpd,
+ 	INIT_WORK(&genpd->power_off_work, genpd_power_off_work_fn);
+ 	atomic_set(&genpd->sd_count, 0);
+ 	genpd->status = is_off ? GENPD_STATE_OFF : GENPD_STATE_ON;
++#ifdef CONFIG_LKL
++	genpd->sunbeam_keep = !is_off;
++#endif
+ 	genpd->device_count = 0;
+ 	genpd->provider = NULL;
+ 	genpd->device_id = -ENXIO;
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index 117976681..d43a60b40 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -2956,6 +2956,13 @@ static int _regulator_do_disable(struct regulator_dev *rdev)
+ 	int ret;
+ 
+ 	trace_regulator_disable(rdev_get_name(rdev));
++#ifdef CONFIG_LKL
++	/* Sunbeam driver host: a supply may also feed what Linux does not
++	 * drive (the boot loader's display, the kernel's console); one that
++	 * firmware turned on stays on. */
++	trace_regulator_disable_complete(rdev_get_name(rdev));
++	return 0;
++#endif
+ 
+ 	if (rdev->ena_pin) {
+ 		if (rdev->ena_gpio_state) {
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index cf4b11be3..66e3ee598 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -153,6 +153,9 @@ struct genpd_lock_ops;
+ struct opp_table;
+ 
+ struct generic_pm_domain {
++#ifdef CONFIG_LKL
++	bool sunbeam_keep;	/* on when found: Linux never turns it off */
++#endif
+ 	struct device dev;
+ 	struct dev_pm_domain domain;	/* PM domain operations */
+ 	struct list_head gpd_list_node;	/* Node in the global PM domains list */

@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -211,6 +212,7 @@ static void *(*base_page_alloc)(unsigned long);
 /* Linux's RAM (LKL asks once, at boot). */
 static void *dt_page_alloc(unsigned long size)
 {
+	printf("linuxdrv: asking Sunbeam for %lu MiB of DMA memory\n", size >> 20);
 	if (ram.va || dma_region(size, 0, &ram.va, &ram.pa) < 0) {
 		printf("linuxdrv: no DMA memory from Sunbeam (%s); devices cannot DMA\n", strerror(errno));
 		return base_page_alloc ? base_page_alloc(size) : NULL;
@@ -248,59 +250,155 @@ static void dt_smc(const unsigned long *in, unsigned long *out)
 		out[i] = s.out[i];
 }
 
-/* ---- a shell over USB (when the board's USB controller runs as a gadget
- * serial port: /dev/ttyGS0 in Linux, /dev/ttyACM0 on the PC) ---- */
+/* ---- the UI's channel (fd $SBUI_FD): one line per event ---- */
 
-static int sh_in = -1, sh_out = -1;
+static int ui_fd = -1;
+static pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Before Linux starts: a fork now is of a one-thread process. */
-static void spawn_shell(void)
+void dthost_ui(const char *fmt, ...)
 {
-	int in[2], out[2];
-	if (pipe(in) || pipe(out))
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof line - 1, fmt, ap);
+	va_end(ap);
+	if (n < 0)
 		return;
-	pid_t pid = fork();
-	if (pid == 0) {
-		dup2(in[0], 0);
-		dup2(out[1], 1);
-		dup2(out[1], 2);
-		close(in[0]); close(in[1]); close(out[0]); close(out[1]);
-		execl("/bin/sh", "sh", "-i", (char *)NULL);
-		_exit(127);
+	if (n > (int)sizeof line - 2)
+		n = sizeof line - 2;
+	line[n++] = '\n';
+	if (ui_fd >= 0) {
+		pthread_mutex_lock(&ui_lock);
+		write(ui_fd, line, (size_t)n);
+		pthread_mutex_unlock(&ui_lock);
 	}
-	close(in[0]);
-	close(out[1]);
-	if (pid < 0) {
-		close(in[1]);
-		close(out[0]);
+	/* status lines also go to the log; without a UI, everything does */
+	line[n - 1] = 0;
+	char a[128], b[128], c[128];
+	int k, v;
+	if (line[0] == 'S' || line[0] == 'U' || line[0] == 'M')
+		printf("linuxdrv: %s\n", line + 2);
+	else if (ui_fd >= 0)
 		return;
-	}
-	sh_in = in[1];
-	sh_out = out[0];
-	fcntl(sh_out, F_SETFL, fcntl(sh_out, F_GETFL) | O_NONBLOCK);
+	else if (line[0] == 'D' && sscanf(line + 2, "%127s %127s %127s", a, b, c) == 3 && strcmp(c, "-"))
+		printf("linuxdrv: %s %s: bound to \"%s\"\n", a, b, c);
+	else if (line[0] == 'K' && sscanf(line + 2, "%d %d", &k, &v) == 2)
+		printf("linuxdrv: key %d %s\n", k, v ? "down" : "up");
+	else if (line[0] == 'T' && sscanf(line + 2, "%d %d %d", &k, &v, &n) == 3 && n)
+		printf("linuxdrv: touch %d,%d\n", k, v);
 }
 
-static int usb_tty = -1;
+/* ---- firmware: the device's own partitions, as its own OS mounts them ---- */
 
-/* One step of the relay between Linux's gadget serial port and the shell. */
-static void usb_shell_step(void)
+static int sys_put(const char *path, const char *val)
 {
-	if (sh_in < 0)
-		return;
-	if (usb_tty < 0) {
-		usb_tty = lkl_sys_open("/devtmpfs/ttyGS0", LKL_O_RDWR | LKL_O_NONBLOCK | LKL_O_NOCTTY, 0);
-		if (usb_tty < 0)
-			return;
-		printf("linuxdrv: USB serial up: a shell on the PC's /dev/ttyACM0\n");
-		write(sh_in, "\n", 1);
+	int fd = lkl_sys_open(path, LKL_O_WRONLY, 0);
+	if (fd < 0)
+		return fd;
+	long r = lkl_sys_write(fd, val, strlen(val));
+	lkl_sys_close(fd);
+	return r < 0 ? (int)r : 0;
+}
+
+static int sys_get(const char *path, char *buf, size_t n)
+{
+	int fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
+	if (fd < 0)
+		return fd;
+	long r = lkl_sys_read(fd, buf, n - 1);
+	lkl_sys_close(fd);
+	buf[r > 0 ? r : 0] = 0;
+	return r < 0 ? (int)r : 0;
+}
+
+/* Android partitions that hold firmware, and where in them. */
+static const struct { const char *part, *fs, *dirs; } fw_parts[] = {
+	{ "modem", "vfat", "image,image/modem_pr" },
+	{ "dsp", "ext4", "." },
+	{ "bluetooth", "vfat", "image" },
+	{ "persist", "ext4", "." },
+	{ "vendor", "ext4", "firmware,firmware/wlan/qca_cld" },
+	{ "system", "ext4", "etc/firmware,etc/firmware/wlan/qca_cld,vendor/firmware,system/etc/firmware,system/vendor/firmware" },
+};
+
+static char fwdirs[1024];
+
+static int mount_part(const char *dev, int i)
+{
+	char dir[64], node[64];
+	snprintf(dir, sizeof dir, "/fw/%s", fw_parts[i].part);
+	snprintf(node, sizeof node, "/devtmpfs/%s", dev);
+	lkl_sys_mkdir("/fw", 0755);
+	lkl_sys_mkdir(dir, 0755);
+	int ext4 = !strcmp(fw_parts[i].fs, "ext4");
+	long r = lkl_sys_mount(node, dir, (char *)fw_parts[i].fs, LKL_MS_RDONLY, ext4 ? "noload" : "");
+	if (r < 0) {
+		printf("linuxdrv: mounting %s (%s) failed: %s\n", fw_parts[i].part, dev, lkl_strerror(r));
+		return -1;
 	}
-	char buf[512];
-	long n = lkl_sys_read(usb_tty, buf, sizeof buf);
-	if (n > 0)
-		write(sh_in, buf, (size_t)n);
-	ssize_t m = read(sh_out, buf, sizeof buf);
-	if (m > 0)
-		lkl_sys_write(usb_tty, buf, m);
+	char list[256], *p = list, *d;
+	snprintf(list, sizeof list, "%s", fw_parts[i].dirs);
+	while ((d = strsep(&p, ","))) {
+		char full[160];
+		snprintf(full, sizeof full, "%s/%s", dir, d);
+		if (lkl_sys_access(full, 0) == 0 && strlen(fwdirs) + strlen(full) + 2 < sizeof fwdirs) {
+			if (fwdirs[0])
+				strcat(fwdirs, ",");
+			strcat(fwdirs, full);
+		}
+	}
+	return 0;
+}
+
+static void *firmware_thread(void *unused)
+{
+	(void)unused;
+	int mounted = 0, seen = 0;
+	char names[256] = "";
+	for (int t = 0; t < 25 && !mounted; t++) {
+		int d = lkl_sys_open("/sysfs/class/block", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+		char buf[4096];
+		long len;
+		while (d >= 0 && (len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+			for (long o = 0; o < len;) {
+				struct lkl_linux_dirent64 *de = (void *)(buf + o);
+				o += de->d_reclen;
+				if (de->d_name[0] == '.')
+					continue;
+				seen = 1;
+				char p[160], ue[512];
+				snprintf(p, sizeof p, "/sysfs/class/block/%s/uevent", de->d_name);
+				if (sys_get(p, ue, sizeof ue) < 0)
+					continue;
+				char *pn = strstr(ue, "PARTNAME=");
+				if (!pn)
+					continue;
+				pn += 9;
+				char *e = strchr(pn, '\n');
+				if (e)
+					*e = 0;
+				for (unsigned i = 0; i < sizeof fw_parts / sizeof *fw_parts; i++)
+					if (!strcmp(pn, fw_parts[i].part) && mount_part(de->d_name, (int)i) == 0) {
+						mounted++;
+						if (strlen(names) + strlen(pn) + 2 < sizeof names) {
+							strcat(names, names[0] ? " " : "");
+							strcat(names, pn);
+						}
+					}
+			}
+		if (d >= 0)
+			lkl_sys_close(d);
+		if (!mounted)
+			sleep(1);
+	}
+	if (fwdirs[0])
+		sys_put("/sysfs/module/firmware_class/parameters/sunbeam_fwdirs", fwdirs);
+	sys_put("/sysfs/module/firmware_class/parameters/sunbeam_fw_ready", "1");
+	if (mounted)
+		dthost_ui("M firmware: from the phone's partitions (%s)", names);
+	else
+		dthost_ui("M firmware: %s", seen ? "no firmware partitions found" : "no storage driver");
+	return NULL;
 }
 
 /* ---- setup ---- */
@@ -309,7 +407,9 @@ extern void *lkl_dtb;
 
 int dthost_init(struct lkl_host_operations *ops)
 {
-	spawn_shell();
+	const char *uf = getenv("SBUI_FD");
+	if (uf)
+		ui_fd = atoi(uf);
 	hw = open("/dev/sunbeam-hw", O_RDWR);
 	if (hw < 0) {
 		printf("linuxdrv: /dev/sunbeam-hw: %s (boot Sunbeam with hw=1)\n", strerror(errno));
@@ -338,6 +438,7 @@ int dthost_init(struct lkl_host_operations *ops)
 	ops->dma_pool = dt_dma_pool;
 	ops->smc = dt_smc;
 	printf("linuxdrv: device tree from Sunbeam: %zu bytes\n", n);
+	dthost_ui("S starting Linux's drivers");
 	return 0;
 }
 
@@ -351,11 +452,12 @@ const char *dthost_cmdline(void)
 	       "sunbeam_strip=dmas,dma-names,interconnects,interconnect-names";
 }
 
-/* What bound: every device on the platform and AMBA buses with a driver. */
+/* What bound: every device on the buses device trees populate. */
 void dthost_report(void)
 {
-	static const char *buses[] = { "platform", "amba", "i2c", "spi", "spmi", "slimbus" };
+	static const char *buses[] = { "platform", "amba", "i2c", "spi", "spmi", "slimbus", "rpmsg", "scsi", "usb" };
 	int bound = 0, total = 0;
+	dthost_ui("R begin");
 	for (unsigned b = 0; b < sizeof buses / sizeof *buses; b++) {
 		char path[256];
 		snprintf(path, sizeof path, "/sysfs/bus/%s/devices", buses[b]);
@@ -373,24 +475,35 @@ void dthost_report(void)
 				char link[512], drv[256];
 				snprintf(link, sizeof link, "%s/%s/driver", path, de->d_name);
 				long k = lkl_sys_readlink(link, drv, sizeof drv - 1);
+				/* platform devices without a node of their own (Linux's
+				 * internal ones) are not the board's */
+				snprintf(link, sizeof link, "%s/%s/of_node", path, de->d_name);
+				char tmp[8];
+				if (!strcmp(buses[b], "platform") && lkl_sys_readlink(link, tmp, sizeof tmp) <= 0 && k <= 0)
+					continue;
 				total++;
 				if (k > 0) {
 					drv[k] = 0;
 					const char *name = strrchr(drv, '/');
-					printf("linuxdrv: %s %s: bound to \"%s\"\n", buses[b], de->d_name, name ? name + 1 : drv);
+					dthost_ui("D %s %s %s", buses[b], de->d_name, name ? name + 1 : drv);
+					if (dthost_verbose)
+						printf("linuxdrv: %s %s: bound to \"%s\"\n", buses[b], de->d_name, name ? name + 1 : drv);
 					bound++;
-				} else if (dthost_verbose) {
-					printf("linuxdrv: %s %s: no driver\n", buses[b], de->d_name);
+				} else {
+					dthost_ui("D %s %s -", buses[b], de->d_name);
 				}
 			}
 		}
 		lkl_sys_close(d);
 	}
-	printf("linuxdrv: %d of %d device-tree devices have a Linux driver\n", bound, total);
+	dthost_ui("R end %d %d", bound, total);
+	printf("linuxdrv: %d of %d devices have a Linux driver\n", bound, total);
 }
 
-/* Input devices (keys, touch): their events, printed; -t keeps watching. */
+/* Input devices (keys, touch). */
 struct lkl_input_event { long long sec, usec; unsigned short type, code; int value; };
+struct lkl_input_absinfo { int value, minimum, maximum, fuzz, flat, resolution; };
+#define LKL_EVIOCGABS(abs) (0x80184540 + (abs))
 
 static int open_new_inputs(int *fds, int n)
 {
@@ -404,12 +517,18 @@ static int open_new_inputs(int *fds, int n)
 			continue;
 		char name[64] = "?";
 		snprintf(p, sizeof p, "/sysfs/class/input/event%d/device/name", i);
-		int nf = lkl_sys_open(p, LKL_O_RDONLY, 0);
-		if (nf >= 0) {
-			long k = lkl_sys_read(nf, name, sizeof name - 1);
-			name[k > 0 ? k - 1 : 0] = 0;
-			lkl_sys_close(nf);
-		}
+		sys_get(p, name, sizeof name);
+		char *nl = strchr(name, '\n');
+		if (nl)
+			*nl = 0;
+		struct lkl_input_absinfo ax, ay;
+		if (lkl_sys_ioctl(fd, LKL_EVIOCGABS(0x35), (long)&ax) == 0 &&
+		    lkl_sys_ioctl(fd, LKL_EVIOCGABS(0x36), (long)&ay) == 0 && ax.maximum > 0)
+			dthost_ui("A %d %d", ax.maximum, ay.maximum);
+		else if (lkl_sys_ioctl(fd, LKL_EVIOCGABS(0), (long)&ax) == 0 &&
+			 lkl_sys_ioctl(fd, LKL_EVIOCGABS(1), (long)&ay) == 0 && ax.maximum > 0)
+			dthost_ui("A %d %d", ax.maximum, ay.maximum);
+		dthost_ui("I %d %s", i, name);
 		printf("linuxdrv: input event%d: %s\n", i, name);
 		fds[i] = fd;
 		n++;
@@ -417,25 +536,27 @@ static int open_new_inputs(int *fds, int n)
 	return n;
 }
 
-/* Input devices (keys, touch): their events, printed; -t keeps watching
- * (and picks up devices whose drivers finish probing later). */
+/* Starts the device services (USB, firmware), then forwards input; every
+ * 2 s picks up devices whose drivers finished probing later. */
 void dthost_watch_input(int seconds)
 {
 	lkl_mount_fs("devtmpfs");
+	pthread_t t;
+	pthread_create(&t, NULL, firmware_thread, NULL);
+	pthread_detach(t);
+	adbd_start();
 	int fds[16];
 	for (int i = 0; i < 16; i++)
 		fds[i] = -1;
 	int n = open_new_inputs(fds, 0);
-	if (seconds <= 0)
-		return;
-	printf("linuxdrv: watching input for %d s\n", seconds);
+	if (seconds > 0)
+		printf("linuxdrv: watching input for %d s\n", seconds);
 	int x = -1, y = -1, down = 0, moved = 0;
-	for (long t = 0; t < seconds * 20L; t++) {
-		usb_shell_step();
-		if (t % 40 == 39) {
+	for (long t = 0; seconds <= 0 || t < seconds * 100L; t++) {
+		if (t % 200 == 199) {
 			int before = n;
 			n = open_new_inputs(fds, n);
-			if (n != before)
+			if (n != before || t % 2000 == 1999)
 				dthost_report();
 		}
 		for (int i = 0; i < 16; i++) {
@@ -445,22 +566,26 @@ void dthost_watch_input(int seconds)
 			while (lkl_sys_read(fds[i], (void *)&ev, sizeof ev) == sizeof ev) {
 				if (ev.type == 1 && ev.code == 330) { /* BTN_TOUCH */
 					down = ev.value;
-					if (!down && x >= 0)
-						printf("linuxdrv: touch up at %d,%d\n", x, y);
+					dthost_ui("T %d %d %d", x, y, down);
 				} else if (ev.type == 1) { /* EV_KEY */
-					printf("linuxdrv: key %u %s\n", ev.code, ev.value ? "down" : "up");
-				} else if (ev.type == 3 && (ev.code == 0x35 || ev.code == 0)) { /* ABS_MT_POSITION_X / ABS_X */
+					dthost_ui("K %u %d", ev.code, ev.value);
+				} else if (ev.type == 3 && (ev.code == 0x35 || ev.code == 0)) {
 					x = ev.value;
 					moved = 1;
 				} else if (ev.type == 3 && (ev.code == 0x36 || ev.code == 1)) {
 					y = ev.value;
 					moved = 1;
-				} else if (ev.type == 0 && moved && down) { /* SYN_REPORT */
-					printf("linuxdrv: touch %d,%d\n", x, y);
+				} else if (ev.type == 3 && ev.code == 0x39 && ev.value < 0) { /* tracking id -1: lifted */
+					down = 0;
+					dthost_ui("T %d %d 0", x, y);
+				} else if (ev.type == 0 && moved) { /* SYN_REPORT */
+					if (!down)
+						down = 1;
+					dthost_ui("T %d %d 1", x, y);
 					moved = 0;
 				}
 			}
 		}
-		usleep(50000);
+		usleep(10000);
 	}
 }

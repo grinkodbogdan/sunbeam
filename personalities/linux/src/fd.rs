@@ -74,6 +74,9 @@ pub enum Mapping {
     Mmio { claim: Arc<sbf::hw::MmioClaim>, offset: usize },
     /// DMA memory of a driver host (/dev/sunbeam-hw).
     Dma { buf: Arc<sbf::hw::DmaBuf>, offset: usize },
+    /// The screen (/dev/fb0).
+    #[cfg(target_arch = "aarch64")]
+    Fb { screen: Arc<sbf::fbcon::Screen> },
     /// Fresh pages the process may only read and the kernel fills (a
     /// Binder receive area); the owner is told where they went.
     KernelFilled(Arc<dyn KernelFilled>),

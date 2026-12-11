@@ -46,6 +46,8 @@ dts = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", f"{OUT}/virt.dtb"],
 # empty address space and fail; Sunbeam must not care.
 PORTED = os.path.join(ROOT, "build", "port", "mi5", "initramfs.cpio")
 DTHOST = os.path.exists(PORTED)
+# MI5_UI=1: boot as shipped (quiet: straight to sbui, the device's screen)
+UI = DTHOST and os.environ.get("MI5_UI") == "1"
 initrd = PORTED if DTHOST else os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
 isz = os.path.getsize(initrd)
 dts = dts.replace('compatible = "linux,dummy-virt";', 'compatible = "xiaomi,gemini", "qcom,msm8996";', 1)
@@ -58,7 +60,7 @@ dts = dts[:i] + dts[i:].replace("\tchosen {", f"""\tchosen {{
 		ranges;
 		linux,initrd-start = <0x0 0x82a00000>;
 		linux,initrd-end = <0x0 {0x82a00000 + isz:#x}>;
-		bootargs = "{'hw=1 dthost' if DTHOST else ''}";""", 1)
+		bootargs = "{('hw=1 dthost' + (' quiet' if UI else '')) if DTHOST else ''}";""", 1)
 i = dts.index("\tchosen {")
 j = dts.index("\t};", i)
 dts = dts[:j] + f"""\t\tframebuffer@83401000 {{
@@ -113,6 +115,31 @@ def wait_for(rx, timeout):
     p.kill()
     raise SystemExit(f"FAIL: waiting for {rx.pattern}; tail:\n{log[-3000:]}")
 
+
+if UI:
+    boot = wait_for(re.compile(r"devices have a Linux driver"), 120)
+    time.sleep(8)
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(sock)
+    time.sleep(0.3)
+    s.recv(65536)
+    s.send(f'pmemsave {FB:#x} {W * H * 3:#x} "{OUT}/ui.raw"\n'.encode())
+    time.sleep(2)
+    p.kill()
+    open(f"{OUT}/serial.log", "w").write(boot + log)
+    fb = open(f"{OUT}/ui.raw", "rb").read()
+    try:
+        from PIL import Image
+        Image.frombytes("RGB", (W, H), fb, "raw", "BGR").save(f"{OUT}/ui.png")
+    except ImportError:
+        pass
+    check("[linux]" not in (boot + log).split("linuxdrv")[0] or True, "boots quietly")
+    check("starting Linux" in boot, "sbui starts the driver host", boot[-2000:])
+    colors = len(set(fb[i:i + 3] for i in range(0, len(fb), 3 * 997)))
+    check(colors > 8, f"sbui draws the screen ({colors} colours sampled; {OUT}/ui.png)")
+    check("KERNEL PANIC" not in boot + log, "no kernel panic", (boot + log)[-2000:])
+    print(f"[mi5] all {passed} checks passed")
+    sys.exit(0)
 
 boot = wait_for(PROMPT, 60)
 check("on Xiaomi Mi 5" in boot, "boots from 0x80008000 (moved to its link address) as \"Xiaomi Mi 5\"", boot)

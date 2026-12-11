@@ -246,6 +246,13 @@ pub fn open_path(t: &Thread, path: String, flags: u32, mode: u32) -> Result<allo
     if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 && node.mode() & S_IFMT == S_IFREG {
         node.truncate(0)?;
     }
+    // /dev/tty is the console only for the console's session (the boot
+    // session); a process that left it with setsid() has no controlling
+    // terminal, as on Linux (job-control shells then run without job
+    // control instead of fighting the console's shell for the terminal).
+    if node.dev() == Some(Dev::Console) && path.ends_with("tty") && !in_console_session(t) {
+        return Err(ENXIO);
+    }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY);
     Ok(match node.dev() {
         Some(Dev::Char(major, minor)) => OpenFile::special(crate::devices::open(t, major, minor)?, keep, path),
@@ -698,6 +705,13 @@ fn sys_fcntl(t: &mut Thread, fd: usize, cmd: usize, arg: usize) -> R {
     }
 }
 
+/// Is the caller in the console's session (the first process's)?
+#[inline(never)]
+fn in_console_session(t: &Thread) -> bool {
+    let sid = *t.info.sid.lock(); // (released before the lookup locks it again)
+    crate::process::lookup(1).map_or(true, |p| *p.sid.lock() == sid)
+}
+
 fn is_console(f: &OpenFile) -> bool {
     matches!(&f.kind, Kind::Node(n) if n.dev() == Some(Dev::Console))
 }
@@ -963,6 +977,15 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
                 }
                 Mapping::Dma { buf, offset } => {
                     vm.map_dma(at, buf, *offset, len, perm.write).map_err(|_| EINVAL)?;
+                    #[cfg(target_arch = "aarch64")]
+                    if len >= 1 << 20 {
+                        sbf::console::log_bytes(alloc::format!("[hw] DMA memory mapped at {:#x}\n", at).as_bytes());
+                    }
+                    mm.add(at, at + len, Perm { write: perm.write, exec: false });
+                }
+                #[cfg(target_arch = "aarch64")]
+                Mapping::Fb { screen } => {
+                    vm.map_fb(at, screen, 0, len, perm.write).map_err(|_| EINVAL)?;
                     mm.add(at, at + len, Perm { write: perm.write, exec: false });
                 }
                 Mapping::Mmio { claim, offset } => {
@@ -1179,7 +1202,10 @@ fn sys_kill(t: &mut Thread, pid: i64, sig: u32) -> R {
             Ok(0)
         }
         0 => {
-            process::signal_group(*t.info.pgid.lock(), sig);
+            // (copied first: the guard must not live while signal_group
+            // takes every process's pgid lock, this one's included)
+            let pgid = *t.info.pgid.lock();
+            process::signal_group(pgid, sig);
             Ok(0)
         }
         -1 => {
