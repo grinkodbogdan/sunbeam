@@ -220,6 +220,10 @@ tools/qemu_test.py       boot test, any target
 tools/linux_test.py      BusyBox test (MMU targets); micro_linux_test.py: RV32 no-MMU
 tools/build-micro-userland.sh, rv32-musl-cc   musl + NOMMU BusyBox for RV32
 tools/build-musl.sh      musl (static and libc.so) for AArch64/RV64 test programs
+tools/port-drivers.py    which Linux/Android drivers a board needs (config fragments)
+tools/linuxdrv_test.py   driver host test (make test-drivers)
+drivers/linuxdrv/        the driver host: Linux's drivers in a process (LKL over VFIO)
+docs/drivers.md          native and foreign drivers, VFIO, porting
 docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
@@ -265,6 +269,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
 | Linux programs (user mode, syscalls, file system, threads, dynamic linking) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
 | Device enumeration | PCI (ECAM or ports, ACPI MCFG, device-tree routing) on PCs, ARM64 and RISC-V boards; shown in `/sys` and `/proc` |
+| Foreign drivers | Linux's own drivers in a user-mode driver host (LKL) over VFIO; kill and restart without reboot; porting tool for mainline and Android kernels ([docs/drivers.md](docs/drivers.md)). No DMA until IOMMU domains |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
@@ -285,13 +290,16 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 ## Next steps
 
-1. Per-thread signal masks and delivery, execve from a multithreaded
+1. IOMMU domains (VT-d first) so foreign drivers can use DMA (NICs,
+   storage, USB, Wi-Fi); device-tree devices for the driver host.
+2. Android: Binder (from flare) and `droid`; then the NT personality.
+3. Per-thread signal masks and delivery, execve from a multithreaded
    process, and more of /proc and /dev.
-2. Machine-checked proofs: the frame allocator and page tables first.
-3. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;
+4. Machine-checked proofs: the frame allocator and page tables first.
+5. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;
    MPU/PMP stack guards, tickless idle. Micro Linux personality on Cortex-M (unprivileged Thread mode,
    MPU regions) and execute-in-place.
-4. SMP bring-up.
+6. SMP bring-up.
 
 ## License
 

@@ -1,0 +1,17 @@
+/dts-v1/;
+/ {
+	compatible = "acme,phone";
+	serial@1000 {
+		compatible = "acme,uart";
+	};
+	haptics@2000 {
+		compatible = "qcom,vendor-haptics";
+	};
+	mystery@3000 {
+		compatible = "nobody,mystery";
+	};
+	old@4000 {
+		compatible = "acme,uart";
+		status = "disabled";
+	};
+};

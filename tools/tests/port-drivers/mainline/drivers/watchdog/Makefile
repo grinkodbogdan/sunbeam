@@ -1,0 +1,1 @@
+obj-$(CONFIG_I6300ESB_WDT) += i6300esb.o

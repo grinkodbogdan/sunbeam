@@ -26,7 +26,55 @@ pub enum Kind {
     Node(Arc<Inode>),
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
+    /// eventfd, VFIO objects and other files the personality implements.
+    Special(Arc<dyn Special>),
 }
+
+pub const POLLIN: i16 = 1;
+pub const POLLOUT: i16 = 4;
+
+/// A file whose operations the personality implements itself.
+#[cfg_attr(target_pointer_width = "32", allow(dead_code))]
+pub trait Special: Send + Sync {
+    fn read(&self, _t: &crate::process::Thread, _buf: &mut [u8], _nonblock: bool) -> Result<usize, Errno> {
+        Err(EINVAL)
+    }
+    fn write(&self, _t: &crate::process::Thread, _data: &[u8]) -> Result<usize, Errno> {
+        Err(EINVAL)
+    }
+    fn pread(&self, _buf: &mut [u8], _off: u64) -> Result<usize, Errno> {
+        Err(ESPIPE)
+    }
+    fn pwrite(&self, _data: &[u8], _off: u64) -> Result<usize, Errno> {
+        Err(ESPIPE)
+    }
+    fn ioctl(&self, _t: &mut crate::process::Thread, _req: usize, _arg: usize) -> Result<isize, Errno> {
+        Err(ENOTTY)
+    }
+    /// Device memory behind an mmap at file offset `off`, if any.
+    fn mmap(&self, _off: u64, _len: usize) -> Result<Mapping, Errno> {
+        Err(ENODEV)
+    }
+    /// POLLIN / POLLOUT readiness.
+    fn ready(&self) -> i16 {
+        0
+    }
+    /// The counter, if this is an eventfd.
+    fn eventfd(&self) -> Option<Arc<crate::eventfd::EventFd>> {
+        None
+    }
+}
+
+/// What an mmap of a special file maps.
+#[cfg(target_pointer_width = "64")]
+pub struct Mapping {
+    pub claim: Arc<sbf::pci::PciClaim>,
+    pub bar: usize,
+    pub offset: usize,
+}
+#[cfg(target_pointer_width = "32")]
+#[allow(dead_code)]
+pub struct Mapping;
 
 /// One open file description, shared by dup()ed and inherited descriptors.
 pub struct OpenFile {
@@ -39,6 +87,10 @@ pub struct OpenFile {
 impl OpenFile {
     pub fn node(node: Arc<Inode>, flags: u32, path: String) -> Arc<OpenFile> {
         Arc::new(OpenFile { kind: Kind::Node(node), offset: SpinLock::new(0), flags: SpinLock::new(flags), path })
+    }
+
+    pub fn special(s: Arc<dyn Special>, flags: u32, path: String) -> Arc<OpenFile> {
+        Arc::new(OpenFile { kind: Kind::Special(s), offset: SpinLock::new(0), flags: SpinLock::new(flags), path })
     }
 
     pub fn pipe_pair() -> (Arc<OpenFile>, Arc<OpenFile>) {
@@ -67,7 +119,7 @@ impl Drop for OpenFile {
         match &self.kind {
             Kind::PipeRead(p) => p.drop_reader(),
             Kind::PipeWrite(p) => p.drop_writer(),
-            Kind::Node(_) => {}
+            Kind::Node(_) | Kind::Special(_) => {}
         }
     }
 }

@@ -25,6 +25,11 @@ fn nx_supported() -> bool {
     unsafe { core::ptr::read_volatile(phys_to_virt(core::ptr::addr_of!(sbf_boot_nx) as usize) as *const u32) != 0 }
 }
 
+/// Device registers: uncached (PCD | PWT).
+pub(crate) fn device_flags(f: u64) -> u64 {
+    f | (1 << 4) | (1 << 3)
+}
+
 pub(crate) fn leaf_flags(write: bool, exec: bool) -> u64 {
     let mut f = P | U;
     if write {

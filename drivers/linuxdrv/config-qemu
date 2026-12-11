@@ -1,0 +1,18 @@
+# Sunbeam driver host: the devices of QEMU's PC (q35) used in tests.
+CONFIG_PCI=y
+CONFIG_DEVTMPFS=y
+CONFIG_WATCHDOG=y
+CONFIG_WATCHDOG_CORE=y
+CONFIG_I6300ESB_WDT=y
+# A driver host needs drivers, not file systems or protocols: keep the
+# library small (each MB is RAM on the device).
+CONFIG_XFS_FS=n
+CONFIG_BTRFS_FS=n
+CONFIG_EXT4_FS=n
+CONFIG_FAT_FS=n
+CONFIG_VFAT_FS=n
+CONFIG_IO_URING=n
+CONFIG_KALLSYMS_ALL=n
+CONFIG_IPV6=n
+CONFIG_NETWORK_FILESYSTEMS=n
+CONFIG_BLK_DEV_NVME=n

@@ -137,6 +137,10 @@ pub fn dispatch(t: &mut Thread) -> Action {
         160 => Ok(0), // setrlimit
         201 => sys_time(t, a[0]),
         202 => crate::futex::sys_futex(t, a[0], a[1], a[2], a[3], a[4], a[5]),
+        23 => sys_select(t, a[0], a[1], a[2], a[3], a[4], false),
+        270 => sys_select(t, a[0], a[1], a[2], a[3], a[4], true),
+        284 => sys_eventfd(t, a[0], 0),
+        290 => sys_eventfd(t, a[0], a[1]),
         204 => {
             t.write_mem(a[2], &1u64.to_le_bytes()).map(|_| 8)
         }
@@ -166,6 +170,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
         318 => sys_getrandom(t, a[0], a[1]),
         332 => sys_statx(t, a[0] as i32 as isize, a[1], a[2], a[4]),
         334 => Err(ENOSYS), // rseq
+        435 => Err(ENOSYS), // clone3: C libraries fall back to clone
         247 => sys_waitid(t, a[0], a[1], a[2], a[3]),
         // Internal numbers above 1000: calls only 32-bit ABIs have.
         1001 => sys_llseek(t, a[0], ((a[1] as u64) << 32 | a[2] as u64) as i64, a[3], a[4]),
@@ -235,7 +240,10 @@ fn sys_openat(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, mode: us
         node.truncate(0)?;
     }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY);
-    let f = OpenFile::node(node, keep, path);
+    let f = match node.dev() {
+        Some(Dev::Char(major, minor)) => OpenFile::special(crate::devices::open(major, minor)?, keep, path),
+        _ => OpenFile::node(node, keep, path),
+    };
     t.fds.alloc(f, 0, flags & O_CLOEXEC != 0).map(|fd| fd as isize)
 }
 
@@ -250,10 +258,15 @@ fn file_read(t: &Thread, f: &OpenFile, len: usize, pos: Option<u64>) -> Result<V
     let n = match &f.kind {
         Kind::PipeRead(p) => p.read(&mut buf, f.nonblock(), &intr)?,
         Kind::PipeWrite(_) => return Err(EBADF),
+        Kind::Special(s) => match pos {
+            Some(off) => s.pread(&mut buf, off)?,
+            None => s.read(t, &mut buf, f.nonblock())?,
+        },
         Kind::Node(node) => match node.dev() {
             Some(Dev::Console) => tty::read(&mut buf, f.nonblock(), &intr)?,
             Some(Dev::Null) => 0,
             Some(Dev::Zero) => buf.len(),
+            Some(Dev::Char(..)) => return Err(ENXIO),
             None => {
                 if node.is_dir() {
                     return Err(EISDIR);
@@ -284,6 +297,10 @@ fn file_write(t: &Thread, f: &OpenFile, data: &[u8], pos: Option<u64>) -> Result
             }
         }),
         Kind::PipeRead(_) => Err(EBADF),
+        Kind::Special(s) => match pos {
+            Some(off) => s.pwrite(data, off),
+            None => s.write(t, data),
+        },
         Kind::Node(node) => match node.dev() {
             Some(Dev::Console) => Ok(tty::write(data)),
             Some(_) => Ok(data.len()),
@@ -681,6 +698,10 @@ fn is_console(f: &OpenFile) -> bool {
 
 fn sys_ioctl(t: &mut Thread, fd: usize, req: usize, arg: usize) -> R {
     let f = t.fds.get(fd)?;
+    if let Kind::Special(s) = &f.kind {
+        let s = s.clone();
+        return s.ioctl(t, req, arg);
+    }
     if req == 0x5421 {
         // FIONBIO
         let on = t.read_mem(arg, 4)?.iter().any(|&b| b != 0);
@@ -733,6 +754,7 @@ fn ready(f: &OpenFile, events: i16) -> i16 {
                 r |= pollout;
             }
         }
+        Kind::Special(s) => r |= s.ready(),
         Kind::Node(n) => {
             if n.dev() == Some(Dev::Console) {
                 if tty::readable() {
@@ -782,6 +804,69 @@ fn do_poll(t: &mut Thread, fds_ptr: usize, n: usize, timeout_ms: i64) -> R {
         }
         task::sleep_ms(10);
         waited += 10;
+    }
+}
+
+fn sys_eventfd(t: &mut Thread, init: usize, flags: usize) -> R {
+    const EFD_SEMAPHORE: usize = 1;
+    let efd = crate::eventfd::EventFd::new(init as u32 as u64, flags & EFD_SEMAPHORE != 0);
+    let f = OpenFile::special(alloc::sync::Arc::new(crate::eventfd::EventFile(efd)), O_RDWR | (flags as u32 & O_NONBLOCK), String::from("anon_inode:[eventfd]"));
+    t.fds.alloc(f, 0, flags as u32 & O_CLOEXEC != 0).map(|fd| fd as isize)
+}
+
+/// select / pselect6 over fd_set bitmaps (`pselect`: timespec, else timeval).
+fn sys_select(t: &mut Thread, nfds: usize, rp: usize, wp: usize, ep: usize, tp: usize, pselect: bool) -> R {
+    if nfds > 1024 {
+        return Err(EINVAL);
+    }
+    let bytes = nfds.div_ceil(64) * 8;
+    let read_set = |t: &mut Thread, p: usize| -> Result<Vec<u8>, Errno> { if p == 0 { Ok(vec![0u8; bytes]) } else { t.read_mem(p, bytes) } };
+    let (rin, win) = (read_set(t, rp)?, read_set(t, wp)?);
+    if ep != 0 {
+        t.write_mem(ep, &vec![0u8; bytes])?; // no exceptional conditions
+    }
+    let timeout_ms: i64 = if tp == 0 {
+        -1
+    } else {
+        let s = t.read_u64(tp)? as i64;
+        let frac = t.read_u64(tp + 8)? as i64;
+        s * 1000 + if pselect { frac / 1_000_000 } else { frac / 1000 }
+    };
+    let deadline = sbf::time::uptime_us() as i64 + timeout_ms * 1000;
+    loop {
+        let (mut rout, mut wout) = (vec![0u8; bytes], vec![0u8; bytes]);
+        let mut n = 0;
+        for fd in 0..nfds {
+            let (rw, ww) = (rin[fd / 8] >> (fd % 8) & 1 != 0, win[fd / 8] >> (fd % 8) & 1 != 0);
+            if !rw && !ww {
+                continue;
+            }
+            let f = t.fds.get(fd)?;
+            let r = ready(&f, POLLIN | POLLOUT);
+            if rw && r & POLLIN != 0 {
+                rout[fd / 8] |= 1 << (fd % 8);
+                n += 1;
+            }
+            if ww && r & POLLOUT != 0 {
+                wout[fd / 8] |= 1 << (fd % 8);
+                n += 1;
+            }
+        }
+        let now = sbf::time::uptime_us() as i64;
+        if n > 0 || timeout_ms == 0 || (timeout_ms > 0 && now >= deadline) {
+            if rp != 0 {
+                t.write_mem(rp, &rout)?;
+            }
+            if wp != 0 {
+                t.write_mem(wp, &wout)?;
+            }
+            return Ok(n);
+        }
+        if t.info.killed() {
+            return Err(EINTR);
+        }
+        let wait = if timeout_ms < 0 { 10 } else { ((deadline - now) / 1000).clamp(1, 10) as u64 };
+        task::sleep_ms(wait);
     }
 }
 
@@ -853,15 +938,30 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
     let len = page_up(len);
     let perm = Perm { write: prot & 2 != 0, exec: prot & 4 != 0 };
     let fixed = flags & (0x10 | 0x10_0000) != 0;
-    let node = if flags & 0x20 != 0 {
-        None
-    } else {
-        let f = t.fds.get(fd as i32 as usize)?;
-        let Kind::Node(node) = &f.kind else { return Err(ENODEV) };
-        if node.dev().is_some() || node.is_dir() {
-            return Err(ENODEV);
+    let file = if flags & 0x20 != 0 { None } else { Some(t.fds.get(fd as i32 as usize)?) };
+    // Device memory (a VFIO BAR): mapped as is, shared, never copied.
+    if let Some(Kind::Special(s)) = file.as_ref().map(|f| &f.kind) {
+        let m = s.mmap(off as u64, len)?;
+        let mut mm = t.mm.lock();
+        let mut vm = t.space.lock();
+        let at = mm.place(addr, len, fixed)?;
+        if fixed {
+            vm.unmap(at, len);
+            mm.remove(at, at + len);
         }
-        Some(node.clone())
+        vm.map_device(at, &m.claim, m.bar, m.offset, len, perm.write).map_err(|_| EINVAL)?;
+        mm.add(at, at + len, Perm { write: perm.write, exec: false });
+        return Ok(at as isize);
+    }
+    let node = match &file {
+        None => None,
+        Some(f) => {
+            let Kind::Node(node) = &f.kind else { return Err(ENODEV) };
+            if node.dev().is_some() || node.is_dir() {
+                return Err(ENODEV);
+            }
+            Some(node.clone())
+        }
     };
     // File contents are read before taking the locks (which mask interrupts).
     let backing = match &node {

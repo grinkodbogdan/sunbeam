@@ -39,6 +39,16 @@ pub(crate) unsafe fn outl(port: u16, val: u32) {
 /// # Safety
 /// See [`outb`].
 #[inline]
+pub(crate) unsafe fn inw(port: u16) -> u16 {
+    let v: u16;
+    // SAFETY: forwarded to caller.
+    unsafe { asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// # Safety
+/// See [`outb`].
+#[inline]
 pub(crate) unsafe fn inl(port: u16) -> u32 {
     let v: u32;
     // SAFETY: forwarded to caller.

@@ -6,6 +6,7 @@
 pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
     let x = match nr {
         17 => 79,   // getcwd
+        19 => 290,  // eventfd2
         23 => 32,   // dup
         24 => 292,  // dup3
         25 => 72,   // fcntl
@@ -112,6 +113,7 @@ pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
         276 => 316, // renameat2
         278 => 318, // getrandom
         291 => 332, // statx
+        435 => 435, // clone3
         293 => 334, // rseq
         439 => 439, // faccessat2
         _ => return None,

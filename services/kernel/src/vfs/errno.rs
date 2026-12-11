@@ -33,3 +33,5 @@ pub const ENOTEMPTY: Errno = 39;
 pub const ELOOP: Errno = 40;
 pub const ETIMEDOUT: Errno = 110;
 pub const ELIBBAD: Errno = 80;
+pub const ENXIO: Errno = 6;
+pub const EBUSY: Errno = 16;

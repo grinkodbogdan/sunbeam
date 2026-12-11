@@ -20,10 +20,12 @@ ARCH = ap.parse_args().arch
 INITRD = os.path.join(ROOT, "build", ARCH, "initramfs.cpio")
 # The edu device (QEMU's teaching PCI device) gives every machine a PCI
 # function with a memory BAR and an interrupt to enumerate.
-COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot", "-device", "edu"]
+COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot", "-device", "edu,addr=0x5"]
+# ... and it is given away for the VFIO check (vfio-test).
+VFIO_ARG = "vfio=0000:00:05.0"
 if ARCH == "x86_64":
     ARGV = ["qemu-system-x86_64", *COMMON, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
+            "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit " + VFIO_ARG]
     EXIT_OK = 33
 elif ARCH == "aarch64":
     # QEMU does not hand an initrd to ELF kernels, so the generic loader
@@ -32,7 +34,7 @@ elif ARCH == "aarch64":
     ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
             "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
-            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
+            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)} {VFIO_ARG}"]
     EXIT_OK = 0
 else:
     # OpenSBI below 0x80200000, the kernel at 0x80200000, QEMU's device
@@ -41,7 +43,7 @@ else:
     ARGV = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", *COMMON,
             "-kernel", os.path.join(ROOT, "build/riscv64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
-            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
+            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)} {VFIO_ARG}"]
     EXIT_OK = 0
 
 p = subprocess.Popen(ARGV, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -138,6 +140,8 @@ out = sh("for d in /sys/bus/pci/devices/*; do echo $d $(cat $d/vendor $d/device 
 edu = re.search(r"/sys/bus/pci/devices/(\S+) 0x1234 0x11e8 (\d+)\n0x([0-9a-f]{16}) 0x([0-9a-f]{16})", out)
 check(edu is not None and int(edu.group(2)) > 0 and int(edu.group(3), 16) != 0 and int(edu.group(4), 16) - int(edu.group(3), 16) == 0xFFFFF,
       "PCI enumeration: edu device found, 1 MiB BAR assigned, interrupt routed", out)
+out_vfio = sh("vfio-test 0000:00:05.0 | grep -v '^vfio: ok'", 60)
+check("vfio: all checks passed" in out_vfio, "VFIO: a PCI device driven from user space (BAR, config, INTx; no DMA)", out_vfio)
 counts = re.findall(r"^(\d+)$", out, re.M)
 check(len(counts) == 2 and counts[0] == counts[1] and int(counts[0]) >= 2, "/sys/bus/pci and /proc/bus/pci agree", out)
 out = sh("ps")

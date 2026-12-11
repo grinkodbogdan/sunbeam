@@ -35,6 +35,8 @@ pub enum Dev {
     Console,
     Null,
     Zero,
+    /// A character device a personality implements (major, minor).
+    Char(u16, u16),
 }
 
 pub enum FileData {
@@ -160,6 +162,7 @@ impl Inode {
             Some(Dev::Console) => (5 << 8) | 1,
             Some(Dev::Null) => (1 << 8) | 3,
             Some(Dev::Zero) => (1 << 8) | 5,
+            Some(Dev::Char(major, minor)) => (major as u64) << 8 | minor as u64,
             None => 0,
         };
         Stat { ino: self.ino, mode: self.mode(), size: self.size(), nlink, rdev }

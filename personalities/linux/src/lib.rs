@@ -24,7 +24,11 @@ extern crate alloc;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod abi;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
+mod devices;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod elf;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
+mod eventfd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod fd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
@@ -46,6 +50,8 @@ mod syscall;
 mod sysfs;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod tty;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+mod vfio;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
 /// Returns false when there is no initramfs (the kernel shell runs instead).
@@ -88,6 +94,7 @@ pub fn start() -> bool {
     if vfs::populate_dev().is_err() {
         return false;
     }
+    devices::populate();
     procfs::mount();
     sysfs::mount();
     bootchart::mark("initramfs");

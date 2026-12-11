@@ -21,6 +21,11 @@ const PXN: u64 = 1 << 53; // the kernel never executes user pages
 const UXN: u64 = 1 << 54;
 const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
 
+/// Device registers: MAIR attribute 0 (Device-nGnRnE), not shareable.
+pub(crate) fn device_flags(f: u64) -> u64 {
+    f & !(ATTR_NORMAL | SH_INNER)
+}
+
 pub(crate) fn leaf_flags(write: bool, exec: bool) -> u64 {
     let mut f = VALID | TABLE | ATTR_NORMAL | AP_EL0 | SH_INNER | AF | NG | PXN;
     if !write {

@@ -112,6 +112,17 @@ x86_64)
 esac
 $DYNCC -static -O2 -s -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
 $CC -pthread -o "$STAGE/bin/threads" "$ROOT/userspace/threads.c"
+# Linux UAPI headers (linux/vfio.h) for the VFIO test: musl-gcc does not
+# search the host's kernel headers, so point it at them.
+KHDR=""
+if [ "$ARCH" = x86_64 ]; then
+    KINC=$(mktemp -d)
+    ln -s /usr/include/linux /usr/include/asm-generic "$KINC/"
+    ln -s /usr/include/x86_64-linux-gnu/asm "$KINC/asm"
+    KHDR="-idirafter $KINC"
+fi
+$CC $KHDR -o "$STAGE/bin/vfio-test" "$ROOT/userspace/vfio-test.c"
+[ -n "${KINC:-}" ] && rm -rf "$KINC"
 # Dynamic linking: musl's ld.so (which is also its libc.so), a shared
 # library of our own, and a program using both (and dlopen).
 mkdir -p "$STAGE/lib"
@@ -128,6 +139,12 @@ echo "kernel: $(uname -sr)  machine: $(uname -m)"
 exec /bin/sh
 INIT
 chmod 755 "$STAGE/init"
+# The driver host (Linux's drivers in a process; large, so only in the
+# drivers image): LINUXDRV=path/to/linuxdrv tools/mkinitramfs.sh x86_64
+if [ -n "${LINUXDRV:-}" ]; then
+    cp "$LINUXDRV" "$STAGE/bin/linuxdrv"
+    OUT="$ROOT/build/$ARCH/initramfs-drivers.cpio"
+fi
 mkdir -p "$(dirname "$OUT")"
 (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc --quiet > "$OUT")
 echo "initramfs ($ARCH): $(du -k "$OUT" | cut -f1) KiB -> $OUT"

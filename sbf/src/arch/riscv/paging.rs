@@ -35,6 +35,12 @@ fn pte(pa: usize, flags: u64) -> u64 {
 
 /// User leaf: always readable (Sv39 has no write-only or execute-only use
 /// here), A and D preset so the hardware never needs to update them.
+/// Device registers: Sv39 has no memory types without Svpbmt; the
+/// platform's physical memory attributes make device ranges uncached.
+pub(crate) fn device_flags(f: u64) -> u64 {
+    f
+}
+
 pub(crate) fn leaf_flags(write: bool, exec: bool) -> u64 {
     let mut f = V | R | U | A | D;
     if write {

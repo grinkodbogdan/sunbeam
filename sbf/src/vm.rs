@@ -105,6 +105,9 @@ impl SharedFrames {
 enum Backing {
     Owned(Segment),
     Shared(Arc<SharedFrames>, usize),
+    /// A page of a device's register window; the claim lives as long as
+    /// any mapping of it.
+    Device(Arc<crate::pci::PciClaim>, usize),
 }
 
 struct Page {
@@ -117,6 +120,7 @@ impl Page {
         match &self.backing {
             Backing::Owned(s) => s.start(),
             Backing::Shared(sf, i) => sf.frames[*i].start(),
+            Backing::Device(_, pa) => *pa,
         }
     }
 }
@@ -164,9 +168,13 @@ impl VmSpace {
             tables.push(s);
             Some(pa)
         };
-        let flags = paging::leaf_flags(page.perm.write, page.perm.exec);
+        let mut flags = paging::leaf_flags(page.perm.write, page.perm.exec);
+        if matches!(page.backing, Backing::Device(..)) {
+            flags = paging::device_flags(flags);
+        }
         // SAFETY: the root and every table come from this VmSpace and live as
-        // long as it; the frame is owned by `page`, which we store below.
+        // long as it; the frame is owned by `page` (or a device window its
+        // claim keeps reserved), which we store below.
         if !unsafe { paging::map(self.root.start(), va, page.phys(), flags, &mut alloc) } {
             return Err(VmError::OutOfMemory);
         }
@@ -209,6 +217,26 @@ impl VmSpace {
         Ok(())
     }
 
+    /// Maps `len` bytes of memory BAR `bar` of a claimed PCI function,
+    /// from `offset`, at `va` (all page-aligned). Never executable.
+    pub fn map_device(&mut self, va: usize, claim: &Arc<crate::pci::PciClaim>, bar: usize, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
+        check_range(va, len)?;
+        let pa = claim.bar_window(bar, offset, len).ok_or(VmError::BadAddress)?;
+        if pa % PAGE_SIZE as u64 != 0 || len % PAGE_SIZE != 0 {
+            return Err(VmError::BadAddress);
+        }
+        for p in (va..va + len).step_by(PAGE_SIZE) {
+            if self.pages.contains_key(&p) {
+                return Err(VmError::AlreadyMapped);
+            }
+        }
+        let perm = Perm { write, exec: false };
+        for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
+            self.install(p, Page { backing: Backing::Device(claim.clone(), pa as usize + i * PAGE_SIZE), perm })?;
+        }
+        Ok(())
+    }
+
     pub fn unmap(&mut self, va: usize, len: usize) {
         if check_range(va, len).is_err() {
             return;
@@ -228,6 +256,16 @@ impl VmSpace {
         check_range(va, len)?;
         let keys: Vec<usize> = self.pages.range(va..va + len).map(|(k, _)| *k).collect();
         for k in keys {
+            if matches!(self.pages[&k].backing, Backing::Device(..)) {
+                if perm.exec {
+                    return Err(VmError::PermissionDenied);
+                }
+                let p = self.pages.get_mut(&k).ok_or(VmError::NotMapped)?;
+                p.perm = perm;
+                // SAFETY: k is mapped in this space.
+                unsafe { paging::set_flags(self.root.start(), k, paging::device_flags(paging::leaf_flags(perm.write, false))) };
+                continue;
+            }
             let shared = matches!(self.pages[&k].backing, Backing::Shared(..));
             if perm.write && shared {
                 let seg = frame::alloc_segment(1, Purpose::Other).ok_or(VmError::OutOfMemory)?;
@@ -263,6 +301,9 @@ impl VmSpace {
             let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
             let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
             let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
+            if matches!(p.backing, Backing::Device(..)) {
+                return Err(VmError::PermissionDenied); // registers are not buffers
+            }
             let k = (PAGE_SIZE - off).min(buf.len() - done);
             // SAFETY: the frame belongs to this space (owned or shared ref);
             // off + k <= PAGE_SIZE.
@@ -303,6 +344,7 @@ impl VmSpace {
                     Backing::Owned(n)
                 }
                 Backing::Shared(sf, i) => Backing::Shared(sf.clone(), *i),
+                Backing::Device(c, pa) => Backing::Device(c.clone(), *pa),
             };
             child.install(va, Page { backing, perm: p.perm })?;
         }
@@ -312,7 +354,8 @@ impl VmSpace {
     /// (private pages, shared pages)
     pub fn resident(&self) -> (usize, usize) {
         let own = self.pages.values().filter(|p| matches!(p.backing, Backing::Owned(_))).count();
-        (own, self.pages.len() - own)
+        let shared = self.pages.values().filter(|p| matches!(p.backing, Backing::Shared(..))).count();
+        (own, shared)
     }
 }
 

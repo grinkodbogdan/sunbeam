@@ -56,7 +56,8 @@ impl Regs {
             // SAFETY: [base, base+len) is the MMIO window of a device this
             // capability owns exclusively, inside the kernel's device
             // mapping (checked against MAX_PHYS in new()). Claimable
-            // devices do no DMA, so register writes cannot reach RAM.
+            // devices do no DMA (PCI functions are never allowed to master
+            // the bus, `pci.rs`), so register writes cannot reach RAM.
             RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *const u8).read_volatile() },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: port range owned exclusively by this capability.
@@ -74,6 +75,32 @@ impl Regs {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: port range owned exclusively by this capability.
             RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::outb(base + off as u16, v) },
+            #[cfg(not(target_arch = "x86_64"))]
+            RegSpace::Port { .. } => unreachable!(),
+        }
+    }
+
+    pub fn read16(&self, off: usize) -> u16 {
+        self.check(off, 2);
+        match self.space {
+            // SAFETY: as in read8; offset is 2-byte aligned (checked).
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *const u16).read_volatile() },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: port range owned exclusively by this capability.
+            RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::inw(base + off as u16) },
+            #[cfg(not(target_arch = "x86_64"))]
+            RegSpace::Port { .. } => unreachable!(),
+        }
+    }
+
+    pub fn write16(&self, off: usize, v: u16) {
+        self.check(off, 2);
+        match self.space {
+            // SAFETY: as in read8; offset is 2-byte aligned (checked).
+            RegSpace::Mmio { base, .. } => unsafe { ((crate::mem::phys_to_virt(base as usize) + off) as *mut u16).write_volatile(v) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: port range owned exclusively by this capability.
+            RegSpace::Port { base, .. } => unsafe { crate::arch::cpu::outw(base + off as u16, v) },
             #[cfg(not(target_arch = "x86_64"))]
             RegSpace::Port { .. } => unreachable!(),
         }

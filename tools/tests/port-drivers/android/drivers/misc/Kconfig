@@ -1,0 +1,3 @@
+config QCOM_VENDOR_HAPTICS
+	tristate "Vendor haptics"
+	depends on ARCH_QCOM && INPUT

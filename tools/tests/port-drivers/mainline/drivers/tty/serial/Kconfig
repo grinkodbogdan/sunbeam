@@ -1,0 +1,3 @@
+config SERIAL_ACME
+	tristate "ACME UART"
+	depends on OF && HAS_IOMEM

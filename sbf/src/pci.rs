@@ -307,3 +307,259 @@ pub fn config(bus: u8, dev: u8, func: u8) -> Option<[u8; 256]> {
     }
     Some(out)
 }
+
+// ---------------------------------------------------------------- claims
+
+/// Functions claimed by a driver (one owner each).
+static CLAIMED: SpinLock<Vec<(u8, u8, u8)>> = SpinLock::new(Vec::new());
+
+/// INTx forwarding: interrupts that fired per line, and who waits.
+static FIRED: SpinLock<Vec<(u32, u64)>> = SpinLock::new(Vec::new());
+pub static INTX_EVENTS: crate::task::WaitQueue = crate::task::WaitQueue::new();
+
+fn intx_handler(irq: u32) {
+    // Level-triggered and possibly still asserted: keep the line masked
+    // until the driver has handled it and unmasks (`PciClaim::unmask`).
+    crate::irq::mask_line(irq);
+    if let Some(e) = FIRED.lock().iter_mut().find(|e| e.0 == irq) {
+        e.1 += 1;
+    }
+    INTX_EVENTS.wake_all();
+}
+
+/// Exclusive use of one PCI function by a driver (native, or a foreign
+/// driver component through the personality's VFIO interface).
+///
+/// What the owner can do is limited to the device itself:
+/// * register windows: its own BARs, mapped uncached and never executable;
+///   BARs cannot be moved (the BAR registers are emulated: sizing works,
+///   new addresses are ignored);
+/// * configuration space: reads anywhere; writes to the command register
+///   (I/O and memory decode, INTx disable; never bus mastering, as there
+///   is no IOMMU domain yet) and to device-specific registers, except the
+///   MSI and MSI-X capabilities (an MSI is a DMA write) and extended space;
+/// * its INTx line, delivered as a count of interrupts.
+pub struct PciClaim {
+    info: PciDevice,
+    /// Emulated BAR registers: true while the owner is sizing that BAR.
+    sizing: SpinLock<[bool; 7]>,
+    /// Config ranges the owner may not write (MSI, MSI-X capabilities).
+    blocked: Vec<(u16, u16)>,
+    irq: Option<crate::irq::IrqLine>,
+}
+
+/// Claims the function at bus/dev/func, with its interrupt line.
+pub fn claim(bus: u8, dev: u8, func: u8) -> Option<PciClaim> {
+    let info = devices().into_iter().find(|d| d.bus == bus && d.dev == dev && d.func == func)?;
+    {
+        let mut c = CLAIMED.lock();
+        if c.contains(&(bus, dev, func)) {
+            return None;
+        }
+        c.push((bus, dev, func));
+    }
+    let host = STATE.lock().as_ref().map(|s| s.host)?;
+    // MSI (5) and MSI-X (0x11) capability structures stay read-only.
+    let mut blocked = Vec::new();
+    if read32(&host, bus, dev, func, 0x04) >> 16 & 0x10 != 0 {
+        let mut ptr = (read32(&host, bus, dev, func, 0x34) & 0xFC) as u16;
+        let mut n = 0;
+        while ptr >= 0x40 && n < 48 {
+            let h = read32(&host, bus, dev, func, ptr);
+            let id = h & 0xFF;
+            if id == 0x05 {
+                blocked.push((ptr, ptr + 24));
+            } else if id == 0x11 {
+                blocked.push((ptr, ptr + 12));
+            }
+            ptr = ((h >> 8) & 0xFC) as u16;
+            n += 1;
+        }
+    }
+    // A previous owner's release left INTx disabled at the device: a new
+    // owner starts with it enabled (and still no bus mastering).
+    let cmd = read32(&host, bus, dev, func, 0x04);
+    write32(&host, bus, dev, func, 0x04, cmd & 0xFFFF & !(0x0400 | CMD_BUS_MASTER));
+    let irq = info.irq.and_then(crate::irq::IrqLine::claim);
+    if let Some(l) = &irq {
+        FIRED.lock().push((l.number(), 0));
+        l.set_handler_irq(intx_handler);
+        l.mask();
+    }
+    Some(PciClaim { info, sizing: SpinLock::new([false; 7]), blocked, irq })
+}
+
+impl PciClaim {
+    pub fn info(&self) -> &PciDevice {
+        &self.info
+    }
+
+    fn host(&self) -> Option<PciHost> {
+        STATE.lock().as_ref().map(|s| s.host)
+    }
+
+    /// Reads `size` (1, 2, 4) bytes of configuration space.
+    pub fn config_read(&self, off: u16, size: u8) -> u32 {
+        let Some(host) = self.host() else { return !0 };
+        let d = &self.info;
+        let word_off = off & !3;
+        let mut word = read32(&host, d.bus, d.dev, d.func, word_off);
+        // Emulated BARs: report the size mask while the owner sizes one.
+        let bar = match word_off {
+            0x10..=0x27 => Some(((word_off - 0x10) / 4) as usize),
+            0x30 => Some(6),
+            _ => None,
+        };
+        if let Some(i) = bar {
+            if self.sizing.lock()[i] {
+                word = self.size_mask(i, word);
+            }
+        }
+        let shift = (off & 3) * 8;
+        let mask = match size {
+            1 => 0xFF,
+            2 => 0xFFFF,
+            _ => 0xFFFF_FFFF,
+        };
+        (word >> shift) & mask
+    }
+
+    fn size_mask(&self, i: usize, current: u32) -> u32 {
+        if i == 6 {
+            return 0; // no expansion ROM exposed
+        }
+        // The high half of a 64-bit BAR sits in the next register.
+        if i > 0 {
+            if let Some(b) = self.info.bars[i - 1].filter(|b| b.kind == BarKind::Mem64) {
+                return (!(b.size - 1) >> 32) as u32;
+            }
+        }
+        match self.info.bars[i] {
+            Some(b) if b.kind == BarKind::Io => (!(b.size as u32 - 1)) | 1,
+            Some(b) => (!(b.size - 1) as u32 & !0xF) | (current & 0xF),
+            None => 0,
+        }
+    }
+
+    /// Writes configuration space, within the limits above.
+    pub fn config_write(&self, off: u16, size: u8, val: u32) {
+        let Some(host) = self.host() else { return };
+        let d = &self.info;
+        let (word_off, shift) = (off & !3, (off & 3) * 8);
+        let mask: u32 = match size {
+            1 => 0xFF,
+            2 => 0xFFFF,
+            4 => 0xFFFF_FFFF,
+            _ => return,
+        } << shift;
+        let merge = |old: u32| (old & !mask) | ((val << shift) & mask);
+        match word_off {
+            0x04 => {
+                // command: I/O (0), memory (1), INTx disable (10); status
+                // bits are write-1-to-clear and harmless.
+                let old = read32(&host, d.bus, d.dev, d.func, 0x04);
+                let new = merge(old);
+                let allowed = 0x0001 | 0x0002 | 0x0400;
+                let cmd = (old & 0xFFFF & !allowed) | (new & allowed);
+                write32(&host, d.bus, d.dev, d.func, 0x04, cmd & !CMD_BUS_MASTER | (new & 0xFFFF_0000 & mask));
+            }
+            0x10..=0x27 | 0x30 => {
+                let i = if word_off == 0x30 { 6 } else { ((word_off - 0x10) / 4) as usize };
+                // Writing all ones starts sizing; anything else (a new
+                // address) ends it and is ignored: windows never move.
+                self.sizing.lock()[i] = size == 4 && val == 0xFFFF_FFFF || size == 4 && val == 0xFFFF_F800 && i == 6;
+            }
+            0x0C | 0x3C => {
+                // cache line size, latency timer; interrupt line (a note)
+                let old = read32(&host, d.bus, d.dev, d.func, word_off);
+                write32(&host, d.bus, d.dev, d.func, word_off, merge(old));
+            }
+            0x40..=0xFF => {
+                if self.blocked.iter().any(|&(a, b)| word_off < b && word_off + 4 > a) {
+                    return;
+                }
+                let old = read32(&host, d.bus, d.dev, d.func, word_off);
+                write32(&host, d.bus, d.dev, d.func, word_off, merge(old));
+            }
+            _ => {} // header fields, extended space: read-only
+        }
+    }
+
+    /// The CPU physical range `[offset, offset + len)` of memory BAR `bar`,
+    /// if it lies inside the BAR and outside RAM.
+    pub(crate) fn bar_window(&self, bar: usize, offset: usize, len: usize) -> Option<u64> {
+        let b = self.info.bars.get(bar).copied().flatten()?;
+        if b.kind == BarKind::Io || b.base == 0 || offset.checked_add(len)? as u64 > b.size {
+            return None;
+        }
+        let start = b.base + offset as u64;
+        let end = start + len as u64;
+        let overlaps_ram = platform::with_memory_map(|m| {
+            m.iter().any(|r| r.kind == platform::MemKind::Usable && start < r.base + r.len && r.base < end)
+        });
+        (!overlaps_ram).then_some(start)
+    }
+
+    /// A register window for BAR `bar` (kernel-side access: pread/pwrite).
+    pub fn bar_regs(&self, bar: usize) -> Option<crate::io::Regs> {
+        let b = self.info.bars.get(bar).copied().flatten()?;
+        if b.base == 0 {
+            return None;
+        }
+        let space = match b.kind {
+            BarKind::Io => platform::RegSpace::Port { base: b.base as u16, len: b.size as u16 },
+            _ => {
+                self.bar_window(bar, 0, b.size as usize)?;
+                if !crate::arch::map_device_window(b.base, b.size) {
+                    return None;
+                }
+                platform::RegSpace::Mmio { base: b.base, len: b.size }
+            }
+        };
+        crate::io::Regs::new(space)
+    }
+
+    /// Interrupts that fired and were not yet taken.
+    pub fn pending_interrupts(&self) -> u64 {
+        let Some(l) = &self.irq else { return 0 };
+        FIRED.lock().iter().find(|e| e.0 == l.number()).map(|e| e.1).unwrap_or(0)
+    }
+
+    /// Interrupts that fired since the last call (0 if none).
+    pub fn take_interrupts(&self) -> u64 {
+        let Some(l) = &self.irq else { return 0 };
+        FIRED.lock().iter_mut().find(|e| e.0 == l.number()).map(|e| core::mem::take(&mut e.1)).unwrap_or(0)
+    }
+
+    pub fn has_irq(&self) -> bool {
+        self.irq.is_some()
+    }
+
+    /// Re-enables the line after the driver handled an interrupt.
+    pub fn unmask(&self) {
+        if let Some(l) = &self.irq {
+            l.unmask();
+        }
+    }
+
+    pub fn mask(&self) {
+        if let Some(l) = &self.irq {
+            l.mask();
+        }
+    }
+}
+
+impl Drop for PciClaim {
+    fn drop(&mut self) {
+        let d = &self.info;
+        if let Some(host) = self.host() {
+            // Quiesce: interrupts off at the device (INTx disable), no DMA.
+            let cmd = read32(&host, d.bus, d.dev, d.func, 0x04);
+            write32(&host, d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF & !CMD_BUS_MASTER) | 0x0400);
+        }
+        if let Some(l) = &self.irq {
+            FIRED.lock().retain(|e| e.0 != l.number());
+        }
+        CLAIMED.lock().retain(|c| *c != (d.bus, d.dev, d.func));
+    }
+}

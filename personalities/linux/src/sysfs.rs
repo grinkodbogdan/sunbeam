@@ -77,11 +77,24 @@ fn pci_device_dir(d: PciDevice) -> Arc<Inode> {
             attr("resource", resource(&d)),
             attr("uevent", uevent(&d)),
             (
+                "iommu_group".to_string(),
+                Inode::new_generated_link(Arc::new(move || iommu_group(bus, dev, func).into_bytes())),
+            ),
+            (
                 "config".to_string(),
                 Inode::new_generated(Arc::new(move || sbf::pci::config(bus, dev, func).map(|c| c.to_vec()).unwrap_or_default())),
             ),
         ]
     })
+}
+
+fn iommu_group(bus: u8, dev: u8, func: u8) -> String {
+    #[cfg(target_pointer_width = "64")]
+    if let Some(l) = crate::vfio::iommu_group_link(bus, dev, func) {
+        return l;
+    }
+    let _ = (bus, dev, func);
+    String::new()
 }
 
 fn pci_devices() -> Vec<(String, Arc<Inode>)> {

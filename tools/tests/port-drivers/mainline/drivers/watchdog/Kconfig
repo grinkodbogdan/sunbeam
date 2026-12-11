@@ -1,0 +1,3 @@
+config I6300ESB_WDT
+	tristate "Intel 6300ESB"
+	depends on PCI

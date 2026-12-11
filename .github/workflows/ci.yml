@@ -26,7 +26,7 @@ jobs:
             lld binutils busybox-static musl-tools cpio python3-pip \
             libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
-            gcc-riscv64-unknown-elf curl bzip2
+            gcc-riscv64-unknown-elf curl bzip2 device-tree-compiler flex bison bc libelf-dev
 
       - name: Cache Espressif's Xtensa binutils and QEMU (pinned, checksummed)
         uses: actions/cache@v4
@@ -59,3 +59,26 @@ jobs:
 
       - name: ARCH-1 / FW-2 gate, all seven targets, Linux personality on x86-64, AArch64, RV64 and RV32 (no MMU)
         run: make test-all
+
+  drivers:
+    # Linux's own drivers in Sunbeam's driver host (LKL over /dev/vfio).
+    # Separate job: the first LKL build takes about 30 minutes.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 lld binutils busybox-static musl-tools cpio flex bison bc libelf-dev
+      - name: Cache LKL (source and objects)
+        uses: actions/cache@v4
+        with:
+          path: build/deps/lkl
+          key: lkl-${{ hashFiles('drivers/linuxdrv/build.sh', 'drivers/linuxdrv/config-qemu') }}
+      - name: Rust 1.100 with rust-src
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rust-src
+          rustup default 1.100.0
+      - name: Driver host test (Linux's i6300esb driver, kill and restart)
+        run: make test-drivers
+
