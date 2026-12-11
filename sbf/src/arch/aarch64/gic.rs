@@ -31,16 +31,35 @@ pub(crate) fn init() {
     GICD.store(d as usize, Ordering::Relaxed);
     GICR.store(r as usize, Ordering::Relaxed);
 
+    // Boot loaders hand over a live controller (Qualcomm's LK: enabled,
+    // with its timer interrupt pending). Quiesce it first: distributor
+    // off, every SPI disabled and its pending/active state cleared.
+    wr(&GICD, 0x0, 0);
+    while rd(&GICD, 0x0) & (1 << 31) != 0 {}
+    let lines = (rd(&GICD, 0x4) & 0x1F) as usize; // ITLinesNumber: 32 * (n + 1) INTIDs
+    for i in 1..=lines {
+        wr(&GICD, 0x180 + 4 * i, u32::MAX); // ICENABLER
+        wr(&GICD, 0x280 + 4 * i, u32::MAX); // ICPENDR
+        wr(&GICD, 0x380 + 4 * i, u32::MAX); // ICACTIVER
+    }
+
     // Distributor: affinity routing + group 1.
     wr(&GICD, 0x0, (1 << 4) | (1 << 1) | 1);
     while rd(&GICD, 0x0) & (1 << 31) != 0 {}
 
-    // Wake this CPU's redistributor.
-    let waker = rd(&GICR, 0x14);
-    wr(&GICR, 0x14, waker & !(1 << 1));
-    while rd(&GICR, 0x14) & (1 << 2) != 0 {}
+    // Wake this CPU's redistributor, except where the secure firmware
+    // forbids the register (MSM8996: touching GICR_WAKER hangs the CPU;
+    // the firmware has it awake already).
+    if !crate::platform::with(|b| b.gic_no_waker) {
+        let waker = rd(&GICR, 0x14);
+        wr(&GICR, 0x14, waker & !(1 << 1));
+        while rd(&GICR, 0x14) & (1 << 2) != 0 {}
+    }
 
-    // SGIs/PPIs: group 1, priority 0x80.
+    // SGIs/PPIs: all off and idle, then group 1, priority 0x80.
+    wr(&GICR, SGI_FRAME + 0x180, u32::MAX);
+    wr(&GICR, SGI_FRAME + 0x280, u32::MAX);
+    wr(&GICR, SGI_FRAME + 0x380, u32::MAX);
     wr(&GICR, SGI_FRAME + 0x80, u32::MAX);
     for i in 0..8 {
         wr(&GICR, SGI_FRAME + 0x400 + 4 * i, 0x8080_8080);

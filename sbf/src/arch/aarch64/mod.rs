@@ -7,6 +7,7 @@
 pub(crate) mod console;
 pub(crate) mod cpu;
 mod gic;
+pub(crate) mod msm8996;
 pub(crate) mod paging;
 pub(crate) mod power;
 pub(crate) mod user;
@@ -59,6 +60,9 @@ extern "C" fn sbf_a64_entry(dtb: usize, entry_cycles: u64) -> ! {
     let found = fdt.is_some();
     if let Some(f) = fdt {
         f.fill(&mut b);
+    }
+    if b.msm8996 {
+        msm8996::early(&mut b);
     }
     if found {
         refine_direct_map(&mut b);
@@ -330,9 +334,7 @@ pub(crate) mod timer {
     static INTERVAL: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn init(tick_hz: u64) -> u64 {
-        let hz: u64;
-        // SAFETY: reading the counter frequency has no side effects.
-        unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz) };
+        let hz = super::cpu::counter_hz();
         INTERVAL.store(hz / tick_hz, Ordering::Relaxed);
         rearm();
         // SAFETY: enables the EL1 virtual timer; its PPI has a handler.

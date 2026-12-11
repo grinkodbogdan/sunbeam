@@ -19,6 +19,8 @@ pub fn set_sink(sink: &'static dyn ConsoleSink) {
 
 fn emit(bytes: &[u8]) {
     crate::fbcon::write(bytes);
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::msm8996::ramlog(bytes);
     let sink = *SINK.lock();
     match sink {
         Some(s) => s.write_bytes(bytes),

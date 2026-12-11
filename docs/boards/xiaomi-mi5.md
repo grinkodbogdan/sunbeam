@@ -7,6 +7,31 @@ shows everything on the splash framebuffer (`make test-mi5`). The device
 drivers (display, touch, GPU and the rest) come next; see the end of this
 file.
 
+## What LK leaves behind (and Sunbeam handles)
+
+Found on a real Mi 5 by the earlier rpiios and DragonFly ports, and
+handled in `sbf/src/arch/aarch64/msm8996.rs`:
+
+* The APSS watchdog keeps running: stopped first thing, or the phone
+  resets within seconds.
+* The panel is a command-mode one: nothing drawn shows until the frame is
+  sent with a "start" request (after each burst of console output).
+  Address, stride and depth of LK's buffer are read back from the MDP.
+* LK puts the kernel at 0x80080000 and the ramdisk at 0x82a00000
+  whatever the boot image header says; a ramdisk over ~10 MB would reach
+  the splash buffer at 0x83401000, so the display gets its own buffer.
+* The secure firmware forbids `GICR_WAKER` (touching it hangs the CPU),
+  and LK leaves the interrupt controller live with interrupts pending:
+  Sunbeam quiesces it before enabling interrupts.
+* Kryo's instruction cache is virtually indexed: the whole I-cache is
+  invalidated when a page becomes executable.
+* The console is also copied to Android's ramoops zone (0x92920000),
+  which survives a warm reset.
+
+**First try (11 December 2026):** the phone stayed on the fastboot logo.
+That image lacked all of the above: it touched `GICR_WAKER` and never
+refreshed the command-mode panel, so even text it drew could not appear.
+
 ## Trying it (nothing is written to the phone)
 
 With the bootloader unlocked, hold Volume Down + Power to reach fastboot,
@@ -21,7 +46,9 @@ text: Sunbeam's boot log, ending with the BusyBox welcome and a
 `sunbeam:~#` prompt. There is no input device yet, so the prompt just
 sits there. Hold Power for about 10 s to reboot. If it hangs or reboots,
 a photo of the screen (or how many seconds it took to reboot) is the
-debug information.
+debug information. If the screen shows nothing new, the log is still in
+RAM: hold Power until the phone restarts, `fastboot boot` TWRP for gemini,
+and run `adb shell cat /sys/fs/pstore/console-ramoops-0`.
 
 ## Where each driver comes from
 

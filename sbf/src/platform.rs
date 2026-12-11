@@ -131,6 +131,12 @@ pub struct BootData {
     pub(crate) pci: Option<PciHost>,
     /// Framebuffer left running by the boot loader (simple-framebuffer).
     pub(crate) fb: Option<crate::fbcon::FbDesc>,
+    /// Qualcomm MSM8996 (Snapdragon 820/821): see board/msm8996.rs.
+    pub(crate) msm8996: bool,
+    /// The secure firmware forbids GICR_WAKER (hangs the CPU): leave it.
+    pub(crate) gic_no_waker: bool,
+    /// Watchdog the boot loader leaves running (qcom,msm-watchdog).
+    pub(crate) wdt_base: u64,
 }
 
 /// Interrupt-map entries kept (none on microcontrollers: no PCI, and the
@@ -177,6 +183,9 @@ impl BootData {
             initrd: None,
             pci: None,
             fb: None,
+            msm8996: false,
+            gic_no_waker: false,
+            wdt_base: 0,
         }
     }
 

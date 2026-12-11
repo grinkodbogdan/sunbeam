@@ -258,6 +258,12 @@ impl<'a> Fdt<'a> {
             if compat_has(n.compatible, b"xiaomi,gemini") {
                 b.board = "Xiaomi Mi 5";
             }
+            b.msm8996 = compat_has(n.compatible, b"qcom,msm8996")
+                || compat_has(n.compatible, b"qcom,msm8996pro")
+                || compat_has(n.compatible, b"qcom,apq8096");
+            if b.msm8996 {
+                b.gic_no_waker = true;
+            }
             return;
         }
         if n.device_type == b"memory" {
@@ -340,7 +346,14 @@ impl<'a> Fdt<'a> {
             if let Some((base, _)) = first_reg {
                 b.intc[0] = base;
             }
+        } else if compat_has(c, b"qcom,msm-watchdog") || compat_has(c, b"qcom,kpss-wdt") || compat_has(c, b"qcom,apss-wdt-msm8996") {
+            if let Some((base, _)) = first_reg {
+                b.wdt_base = base;
+            }
         } else if compat_has(c, b"arm,gic-v3") {
+            if compat_has(c, b"qcom,msm8996-gic-v3") {
+                b.gic_no_waker = true;
+            }
             let mut regs = Self::reg_entries(n, parent);
             b.intc[0] = regs.next().map(|r| r.0).unwrap_or(0);
             b.intc[1] = regs.next().map(|r| r.0).unwrap_or(0);

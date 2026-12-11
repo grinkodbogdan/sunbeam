@@ -13,6 +13,8 @@ impl Write for Raw {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         arch::console::panic_write(s.as_bytes());
         crate::fbcon::write(s.as_bytes());
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::msm8996::ramlog(s.as_bytes());
         Ok(())
     }
 }

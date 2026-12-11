@@ -3,7 +3,7 @@
 memory layout (RAM from 0x80000000, the boot loader's splash framebuffer at
 0x83401000, firmware carve-outs marked no-map) and the image loaded the way
 Qualcomm's LK loads it (kernel at 0x80008000, so Sunbeam must move itself
-to 0x80080000; ramdisk at 0x81000000; device tree at the tags address).
+to 0x80080000; ramdisk at 0x82a00000; device tree at the tags address).
 
 Checks: Sunbeam boots as "Xiaomi Mi 5", reaches the BusyBox shell, runs
 programs, and its console is on the framebuffer (read back and decoded
@@ -48,8 +48,8 @@ dts = dts[:i] + dts[i:].replace("\tchosen {", f"""\tchosen {{
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
-		linux,initrd-start = <0x0 0x81000000>;
-		linux,initrd-end = <0x0 {0x81000000 + isz:#x}>;""", 1)
+		linux,initrd-start = <0x0 0x82a00000>;
+		linux,initrd-end = <0x0 {0x82a00000 + isz:#x}>;""", 1)
 i = dts.index("\tchosen {")
 j = dts.index("\t};", i)
 dts = dts[:j] + f"""\t\tframebuffer@83401000 {{
@@ -79,7 +79,7 @@ argv = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex
         "-serial", "stdio", "-no-reboot", "-monitor", f"unix:{sock},server,nowait",
         "-device", f"loader,file={OUT}/Image,addr=0x80008000,cpu-num=0",
         "-device", f"loader,file={OUT}/test.dtb,addr=0x82000000,force-raw=on",
-        "-device", f"loader,file={initrd},addr=0x81000000,force-raw=on"]
+        "-device", f"loader,file={initrd},addr=0x82a00000,force-raw=on"]
 print("[mi5] " + " ".join(argv))
 p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 log = ""
@@ -118,6 +118,8 @@ s.recv(65536)
 raw = f"{OUT}/fb.raw"
 s.send(f'pmemsave {FB:#x} {W * H * 3:#x} "{raw}"\n'.encode())
 time.sleep(2)
+s.send(f'pmemsave 0x92920000 0x80000 "{OUT}/ramoops.raw"\n'.encode())
+time.sleep(1)
 p.stdin.write(b"poweroff -f\r")
 p.stdin.flush()
 try:
@@ -149,5 +151,11 @@ screen = "\n".join(l for l in lines if l)
 open(f"{OUT}/screen.txt", "w").write(screen + "\n")
 check("Sunbeam" in screen and "Xiaomi Mi 5" in screen, "the boot log is on the screen (decoded from the framebuffer)", screen)
 check("42" in screen, "the shell session is on the screen too", screen)
+ro = open(f"{OUT}/ramoops.raw", "rb").read()
+import struct
+sig, pos, size = struct.unpack("<III", ro[:12])
+ramlog = ro[12:12 + size].decode(errors="replace")
+check(sig == 0x43474244 and "Xiaomi Mi 5" in ramlog and "BusyBox" in ramlog,
+      "console copied to the ramoops zone (readable from TWRP after a reset)", ramlog[:500])
 check("KERNEL PANIC" not in log, "no kernel panic", log[-2000:])
 print(f"[mi5] all {passed} checks passed")

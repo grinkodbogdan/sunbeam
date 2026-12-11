@@ -7,7 +7,8 @@
 #   tree:    mainline msm8996-xiaomi-gemini.dts (msm8996-mainline 6.12,
 #            sparse checkout of the device trees) + boards/mi5/sunbeam.dtsi
 #   ramdisk: the AArch64 initramfs (build/aarch64/initramfs*.cpio)
-# Load addresses as postmarketOS uses for this phone.
+# Header addresses as postmarketOS uses for this phone; the Mi 5's LK puts
+# the kernel at 0x80080000 and the ramdisk at 0x82a00000 whatever they say.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$ROOT/build/mi5
@@ -32,5 +33,5 @@ gzip -9 -n -c "$OUT/Image" > "$OUT/Image.gz"
 cat "$OUT/Image.gz" "$OUT/gemini.dtb" > "$OUT/Image.gz-dtb"
 RAMDISK=${RAMDISK:-$ROOT/build/aarch64/initramfs.cpio}
 python3 "$ROOT/tools/mkbootimg.py" --kernel "$OUT/Image.gz-dtb" --ramdisk "$RAMDISK" \
-    --base 0x80000000 --kernel-offset 0x8000 --ramdisk-offset 0x1000000 --tags-offset 0x100 \
+    --base 0x80000000 --kernel-offset 0x8000 --ramdisk-offset 0x2a00000 --tags-offset 0x100 \
     --pagesize 4096 --cmdline "${CMDLINE:-}" -o "$OUT/boot.img"

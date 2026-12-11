@@ -55,6 +55,15 @@ pub(crate) fn halt_forever() -> ! {
     }
 }
 
+/// The generic timer's frequency (19.2 MHz on Qualcomm phones). Some boot
+/// loaders leave CNTFRQ unprogrammed: assume the usual crystal then.
+pub(crate) fn counter_hz() -> u64 {
+    let hz: u64;
+    // SAFETY: reading the counter frequency has no side effects.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
+    if hz == 0 { 19_200_000 } else { hz }
+}
+
 #[inline]
 pub(crate) fn cycles() -> u64 {
     let c: u64;

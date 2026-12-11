@@ -54,6 +54,23 @@ fn index(va: usize, level: u32) -> usize {
 /// `_root` must be a zeroed page owned by the caller.
 pub(crate) unsafe fn init_root(_root: usize) {}
 
+/// A page becomes executable for user code: write its data back to the
+/// point of unification and drop stale instructions. The whole I-cache is
+/// invalidated because cores like Qualcomm's Kryo have a virtually indexed
+/// one, where invalidating by the kernel's alias of the page misses the
+/// lines of the user mapping (as Linux does for non-PIPT I-caches).
+fn sync_code(pa: usize) {
+    let va = phys_to_virt(pa);
+    let mut p = va;
+    while p < va + PAGE {
+        // SAFETY: cache maintenance on a direct-mapped frame; no data change.
+        unsafe { asm!("dc cvau, {}", in(reg) p, options(nostack)) };
+        p += 64;
+    }
+    // SAFETY: barriers and I-cache invalidation have no data effects.
+    unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 fn sync_tables() {
     // SAFETY: barrier only; makes table writes visible to the walker.
     unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
@@ -87,6 +104,9 @@ pub(crate) unsafe fn map(root: usize, va: usize, pa: usize, flags: u64, alloc: &
     // SAFETY: forwarded to caller.
     match unsafe { walk(root, va, Some(alloc)) } {
         Some(e) => {
+            if flags & UXN == 0 {
+                sync_code(pa);
+            }
             *e = pa as u64 | flags;
             sync_tables();
             true
@@ -119,6 +139,9 @@ pub(crate) unsafe fn set_flags(root: usize, va: usize, flags: u64) {
     // SAFETY: forwarded to caller.
     if let Some(e) = unsafe { walk(root, va, None) } {
         if *e & VALID != 0 {
+            if flags & UXN == 0 && *e & UXN != 0 {
+                sync_code((*e & ADDR) as usize);
+            }
             *e = (*e & ADDR) | flags;
             flush(root, va);
         }

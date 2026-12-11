@@ -192,4 +192,7 @@ pub(crate) fn write(bytes: &[u8]) {
     let last = ROW.load(Ordering::Relaxed);
     let from = if scrolled { 0 } else { first_row };
     flush(from * line, (last + 1 - from) * line);
+    // command-mode panels show nothing new until the frame is sent
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::msm8996::refresh();
 }
