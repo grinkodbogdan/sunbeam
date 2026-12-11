@@ -7,7 +7,8 @@
 
 use crate::{arch, sync::SpinLock};
 
-const SLOTS: usize = 16;
+/// Driver hosts forward dozens of lines on a phone SoC.
+const SLOTS: usize = if crate::profile::MICRO { 16 } else { 128 };
 
 static TABLE: SpinLock<[(u32, Option<fn()>, bool); SLOTS]> = SpinLock::new([(0, None, false); SLOTS]);
 /// Handlers that are told which line fired (one handler for many devices).

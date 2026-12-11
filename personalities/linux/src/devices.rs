@@ -21,6 +21,8 @@ pub fn open(t: &crate::process::Thread, major: u16, minor: u16) -> Result<Arc<dy
         (MISC_MAJOR, VFIO_MINOR) => Ok(crate::vfio::open_container()),
         #[cfg(target_pointer_width = "64")]
         (VFIO_GROUP_MAJOR, g) => crate::vfio::open_group(g as usize),
+        #[cfg(target_pointer_width = "64")]
+        (MISC_MAJOR, crate::hwdev::MINOR) => crate::hwdev::open(),
         _ => Err(ENXIO),
     }
 }
@@ -31,5 +33,6 @@ pub fn populate() {
     {
         crate::vfio::populate();
         crate::binder::populate();
+        crate::hwdev::populate();
     }
 }

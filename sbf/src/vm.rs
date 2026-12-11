@@ -107,7 +107,14 @@ enum Backing {
     Shared(Arc<SharedFrames>, usize),
     /// A page of a device's register window; the claim lives as long as
     /// any mapping of it.
-    Device(Arc<crate::pci::PciClaim>, usize),
+    Device(DeviceOwner, usize),
+}
+
+/// What keeps a device window claimed while it is mapped.
+#[derive(Clone)]
+enum DeviceOwner {
+    Pci(#[allow(dead_code)] Arc<crate::pci::PciClaim>),
+    Mmio(#[allow(dead_code)] Arc<crate::hw::MmioClaim>),
 }
 
 struct Page {
@@ -232,7 +239,25 @@ impl VmSpace {
         }
         let perm = Perm { write, exec: false };
         for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
-            self.install(p, Page { backing: Backing::Device(claim.clone(), pa as usize + i * PAGE_SIZE), perm })?;
+            self.install(p, Page { backing: Backing::Device(DeviceOwner::Pci(claim.clone()), pa as usize + i * PAGE_SIZE), perm })?;
+        }
+        Ok(())
+    }
+
+    /// Maps `len` bytes of a claimed register window from `offset` at `va`
+    /// (device memory: uncached, never copied on fork).
+    pub fn map_mmio(&mut self, va: usize, claim: &Arc<crate::hw::MmioClaim>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
+        check_range(va, len)?;
+        let pa = claim.window(offset, len).ok_or(VmError::BadAddress)?;
+        if pa % PAGE_SIZE as u64 != 0 || len % PAGE_SIZE != 0 {
+            return Err(VmError::BadAddress);
+        }
+        if (va..va + len).step_by(PAGE_SIZE).any(|p| self.pages.contains_key(&p)) {
+            return Err(VmError::AlreadyMapped);
+        }
+        let perm = Perm { write, exec: false };
+        for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
+            self.install(p, Page { backing: Backing::Device(DeviceOwner::Mmio(claim.clone()), pa as usize + i * PAGE_SIZE), perm })?;
         }
         Ok(())
     }

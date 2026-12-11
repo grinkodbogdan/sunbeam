@@ -79,7 +79,7 @@ KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port halium mi5 test-mi5
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port halium mi5 test-mi5 dthost test-dthost test-hw
 
 all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
 
@@ -235,6 +235,23 @@ test-port: port
 # library; boots it in a process and runs LKL's syscall tests.
 halium:
 	sh drivers/halium/build.sh $(CURDIR)/build/deps/halium-mi5
+
+# Device-tree hardware for driver hosts (/dev/sunbeam-hw) on AArch64.
+test-hw:
+	$(MAKE) --no-print-directory ARCH=aarch64 kernel
+	sh tools/mkinitramfs.sh aarch64
+	python3 tools/hw_test.py
+
+# The ARM64 driver host with device-tree support (Linux's drivers on the
+# board's own devices), tested on QEMU virt: GPIO, keys, RTC.
+dthost:
+	CROSS_COMPILE=aarch64-linux-gnu- LINUXDRV_CONFIG=config-dt-qemu \
+	    sh drivers/linuxdrv/build.sh $(CURDIR)/build/deps/lkl-arm64 $(CURDIR)/build/linuxdrv/linuxdrv-arm64
+
+test-dthost: dthost
+	$(MAKE) --no-print-directory ARCH=aarch64 kernel
+	LINUXDRV=build/linuxdrv/linuxdrv-arm64 sh tools/mkinitramfs.sh aarch64
+	python3 tools/dthost_test.py
 
 # Xiaomi Mi 5: build/mi5/boot.img (fastboot boot build/mi5/boot.img).
 mi5:

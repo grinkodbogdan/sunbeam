@@ -1,6 +1,10 @@
 #!/bin/sh
 # drivers/linuxdrv/build.sh LKL_SRC OUT - the Linux driver host.
 #
+# CROSS_COMPILE=aarch64-linux-gnu- builds it for ARM64 (phones, boards);
+# LINUXDRV_CONFIG names the base configuration (default config-qemu, the
+# PC test machine; config-dt-qemu for device-tree boards).
+#
 # LKL (github.com/lkl/linux, Linux 6.12, the commit flare and QRT use),
 # configured with config-qemu (PCI and the drivers of the test machine,
 # without file systems), linked with linuxdrv.c into one static program.
@@ -18,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 src=$1
 out=$2
 COMMIT=d0f76a77e8c2ca68bd7d96190b8da09040eab072
-if [ ! -d "$src/.git" ]; then
+if ! git -C "$src" rev-parse --git-dir >/dev/null 2>&1; then
     git init -q "$src"
     git -C "$src" remote add origin https://github.com/lkl/linux.git
 fi
@@ -27,9 +31,19 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
     git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
 cd "$src"
+# Sunbeam's device-tree support: the board's tree from /dev/sunbeam-hw,
+# its interrupt controller replaced by host-forwarded interrupts.
+if ! git apply -R --check "$here/lkl/sunbeam-dt.patch" 2>/dev/null; then
+    git apply "$here/lkl/sunbeam-dt.patch"
+fi
+CROSS=${CROSS_COMPILE:-}
+BASE=$here/${LINUXDRV_CONFIG:-config-qemu}
 frag=$(mktemp)
 trap 'rm -f "$frag"' EXIT
-cat "$here/config-qemu" > "$frag"
+# config-dt-* build on the generic device-tree base
+case "$BASE" in *config-dt-*) DTBASE=$here/config-dt ;; *) DTBASE=/dev/null ;; esac
+cat "$DTBASE" > "$frag"
+cat "$BASE" >> "$frag"
 [ -n "${SBPORT_CONFIG:-}" ] && cat "$SBPORT_CONFIG" >> "$frag"
 # The carried-in drivers: drivers/sbport, hooked into drivers/Makefile.
 rm -rf drivers/sbport
@@ -38,13 +52,13 @@ if [ -n "${SBPORT_OVERLAY:-}" ]; then
     cp -r "$SBPORT_OVERLAY" drivers/sbport
     echo 'obj-y += sbport/' >> drivers/Makefile
 fi
-want=$( (cat "$frag"; [ -n "${SBPORT_OVERLAY:-}" ] && find "$SBPORT_OVERLAY" -type f | sort | xargs cat) | sha256sum | cut -d' ' -f1)
+want=$( (echo "$CROSS"; cat "$here/lkl/sunbeam-dt.patch"; cat "$frag"; [ -n "${SBPORT_OVERLAY:-}" ] && find "$SBPORT_OVERLAY" -type f | sort | xargs cat) | sha256sum | cut -d' ' -f1)
 if [ "$(cat .sunbeam-config 2>/dev/null)" != "$want" ]; then
-    make ARCH=lkl defconfig >/dev/null
-    make -C tools/lkl "$src/.config" >/dev/null 2>&1 || true
+    make ARCH=lkl CROSS_COMPILE="$CROSS" defconfig >/dev/null
+    make -C tools/lkl CROSS_COMPILE="$CROSS" "$src/.config" >/dev/null 2>&1 || true
     cat "$frag" >> .config
-    make ARCH=lkl olddefconfig >/dev/null 2>&1
-    for kv in $(grep -E '^CONFIG_[A-Za-z0-9_]+=y' "$here/config-qemu"); do
+    make ARCH=lkl CROSS_COMPILE="$CROSS" olddefconfig >/dev/null 2>&1
+    for kv in $(grep -hE '^CONFIG_[A-Za-z0-9_]+=y' "$BASE" "$DTBASE" | sort -u); do
         grep -q "^$kv$" .config || { echo "linuxdrv/build.sh: ${kv%=*} did not take" >&2; exit 1; }
     done
     # A board's options can name symbols this kernel lacks (an Android
@@ -58,9 +72,9 @@ if [ "$(cat .sunbeam-config 2>/dev/null)" != "$want" ]; then
 fi
 if [ -n "${SBPORT_OVERLAY:-}" ]; then
     : > "$out.triage"
-    make ARCH=lkl prepare >/dev/null 2>&1
+    make ARCH=lkl CROSS_COMPILE="$CROSS" prepare >/dev/null 2>&1
     for d in $(sed -n 's/^obj-y += \(.*\)\/$/\1/p' drivers/sbport/Makefile); do
-        if make ARCH=lkl -k "drivers/sbport/$d/" > "$out.triage.$d" 2>&1; then
+        if make ARCH=lkl CROSS_COMPILE="$CROSS" -k "drivers/sbport/$d/" > "$out.triage.$d" 2>&1; then
             echo "built $d" >> "$out.triage"
         else
             { echo "left out $d:"; grep -E ": (fatal )?error:" "$out.triage.$d" | head -15; } >> "$out.triage"
@@ -69,7 +83,7 @@ if [ -n "${SBPORT_OVERLAY:-}" ]; then
         rm -f "$out.triage.$d"
     done
 fi
-make -C tools/lkl -j"$(nproc)" "$src/tools/lkl/lib/lkl.o" "$src/tools/lkl/liblkl.a" >"$out.log" 2>&1 || { tail -30 "$out.log"; exit 1; }
-gcc -static -O2 -Wall -I tools/lkl/include -o "$out" "$here/linuxdrv.c" tools/lkl/liblkl.a -lpthread -lrt
-strip "$out"
+make -C tools/lkl CROSS_COMPILE="$CROSS" -j"$(nproc)" "$src/tools/lkl/lib/lkl.o" "$src/tools/lkl/liblkl.a" >"$out.log" 2>&1 || { tail -30 "$out.log"; exit 1; }
+"${CROSS}gcc" -static -O2 -Wall -Wno-format-truncation -I tools/lkl/include -o "$out" "$here/linuxdrv.c" "$here/dthost.c" tools/lkl/liblkl.a -lpthread -lrt
+"${CROSS}strip" "$out"
 echo "linuxdrv: $out ($(du -h "$out" | cut -f1))"

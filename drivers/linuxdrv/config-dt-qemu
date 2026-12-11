@@ -1,0 +1,6 @@
+# Sunbeam driver host for device-tree boards (config-dt) plus QEMU virt's
+# devices for the tests: PL061 GPIO with the power key, PL031 RTC.
+CONFIG_PCI=y
+CONFIG_GPIO_PL061=y
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_PL031=y

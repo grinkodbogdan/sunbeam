@@ -35,6 +35,7 @@ pub mod acpi;
 pub mod bootchart;
 pub mod console;
 pub mod debug;
+pub mod hw;
 pub mod io;
 pub mod irq;
 pub mod mem;

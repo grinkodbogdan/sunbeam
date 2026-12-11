@@ -70,6 +70,8 @@ pub trait Special: Send + Sync {
 pub enum Mapping {
     /// Registers of a claimed PCI function (VFIO).
     Device { claim: Arc<sbf::pci::PciClaim>, bar: usize, offset: usize },
+    /// A claimed device-tree register window (/dev/sunbeam-hw).
+    Mmio { claim: Arc<sbf::hw::MmioClaim>, offset: usize },
     /// Fresh pages the process may only read and the kernel fills (a
     /// Binder receive area); the owner is told where they went.
     KernelFilled(Arc<dyn KernelFilled>),

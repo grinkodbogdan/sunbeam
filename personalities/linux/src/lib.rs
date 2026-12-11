@@ -54,6 +54,8 @@ mod tty;
 mod vfio;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 mod binder;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+mod hwdev;
 #[cfg(target_arch = "x86_64")]
 mod nt;
 

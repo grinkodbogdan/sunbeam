@@ -155,6 +155,10 @@ def main():
     ap.add_argument("--host-tree", default=os.path.join(ROOT, "build/deps/lkl"), help="the driver host's kernel (LKL)")
     ap.add_argument("--tree", action="append", default=[], help="NAME=PATH, more kernels in order of preference")
     ap.add_argument("--only", help="comma-separated PCI slots (as in pci.txt, e.g. 0028,0030) to port; default all")
+    ap.add_argument("--include", help="regex: port only devices whose node, driver or option matches")
+    ap.add_argument("--exclude", help="regex: leave out devices whose node, driver or option matches")
+    ap.add_argument("--arch", choices=["x86_64", "arm64"], default="x86_64",
+                    help="the driver host's CPU (arm64: phones and boards, with the device-tree base config)")
     ap.add_argument("--build", action="store_true", help="build the driver host and the initramfs")
     a = ap.parse_args()
 
@@ -188,6 +192,22 @@ def main():
         cmd += ["--dtb", dtb]
     run(cmd)
     report = json.load(open(os.path.join(out, "report.json")))
+    # Narrow the port (a first bring-up enables a few subsystems at a time).
+    def keep(r):
+        text = " ".join(str(r.get(k) or "") for k in ("device", "driver", "config", "match"))
+        if a.include and not re.search(a.include, text):
+            return False
+        return not (a.exclude and re.search(a.exclude, text))
+    dropped = [r for r in report if r["tree"] and not keep(r)]
+    report = [r for r in report if keep(r) or not r["tree"]]
+    if dropped:
+        print(f"port: {len(dropped)} devices left out by --include/--exclude")
+        for name in {r["tree"] for r in dropped}:
+            p = os.path.join(out, f"config-{name}")
+            if os.path.exists(p):
+                drop = {r["config"] for r in dropped if r["tree"] == name} - {r["config"] for r in report if r["tree"] == name}
+                lines = [l for l in open(p) if l.split("=")[0].strip() not in drop]
+                open(p, "w").writelines(lines)
     trees = {"host": host}
     for t in a.tree:
         n, _, p = t.partition("=")
@@ -228,12 +248,17 @@ def main():
     # 4. build
     triage = {}
     if a.build:
-        work = os.path.join(ROOT, "build/deps/lkl-port")
+        arm = a.arch == "arm64"
+        work = os.path.join(ROOT, "build/deps/lkl-arm64-port" if arm else "build/deps/lkl-port")
+        if arm:
+            host = os.path.realpath(os.path.join(ROOT, "build/deps/lkl-arm64"))
         if not os.path.isdir(work):
             # a copy with the host build's objects: only what changes rebuilds
             print(f"port: copying the driver host's kernel tree to {work} (once)")
             run(["cp", "-a", host, work])
         env = dict(os.environ, SBPORT_CONFIG=frag)
+        if arm:
+            env.update(CROSS_COMPILE="aarch64-linux-gnu-", LINUXDRV_CONFIG="config-dt")
         if carried:
             env["SBPORT_OVERLAY"] = overlay
         exe = os.path.join(out, "linuxdrv")
@@ -247,9 +272,9 @@ def main():
                     triage[cur] = [m.group(1)]
                 elif cur:
                     triage[cur].append(l.rstrip())
-        run(["sh", os.path.join(ROOT, "tools/mkinitramfs.sh"), a.qemu or "x86_64"],
-            env=dict(os.environ, LINUXDRV=exe))
-        shutil.copy(os.path.join(ROOT, "build", a.qemu or "x86_64", "initramfs-drivers.cpio"), os.path.join(out, "initramfs.cpio"))
+        iarch = "aarch64" if arm else (a.qemu or "x86_64")
+        run(["sh", os.path.join(ROOT, "tools/mkinitramfs.sh"), iarch], env=dict(os.environ, LINUXDRV=exe))
+        shutil.copy(os.path.join(ROOT, "build", iarch, "initramfs-drivers.cpio"), os.path.join(out, "initramfs.cpio"))
 
     # summary
     lines = [f"Port of {a.name} ({time.time() - t0:.0f} s)", ""]

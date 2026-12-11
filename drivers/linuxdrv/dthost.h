@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+struct lkl_host_operations;
+extern int dthost_verbose;
+int dthost_init(struct lkl_host_operations *ops);
+void dthost_report(void);
+void dthost_watch_input(int seconds);

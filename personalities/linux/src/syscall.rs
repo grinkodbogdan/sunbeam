@@ -961,6 +961,10 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
                     vm.map_device(at, claim, *bar, *offset, len, perm.write).map_err(|_| EINVAL)?;
                     mm.add(at, at + len, Perm { write: perm.write, exec: false });
                 }
+                Mapping::Mmio { claim, offset } => {
+                    vm.map_mmio(at, claim, *offset, len, perm.write).map_err(|_| EINVAL)?;
+                    mm.add(at, at + len, Perm { write: perm.write, exec: false });
+                }
                 Mapping::KernelFilled(_) => {
                     vm.map_zeroed(at, len, Perm { write: false, exec: false }).map_err(|_| ENOMEM)?;
                     mm.add(at, at + len, Perm { write: false, exec: false });

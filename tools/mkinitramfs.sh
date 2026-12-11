@@ -124,6 +124,7 @@ else
 fi
 $DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/vfio-test" "$ROOT/userspace/vfio-test.c"
 $DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/binder-test" "$ROOT/userspace/binder-test.c"
+$DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/hw-test" "$ROOT/userspace/hw-test.c"
 rm -rf "$KINC"
 # Dynamic linking: musl's ld.so (which is also its libc.so), a shared
 # library of our own, and a program using both (and dlopen).

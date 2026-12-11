@@ -140,6 +140,9 @@ pub struct BootData {
     /// A "no-map" RAM range the kernel itself uses (the RAM log in
     /// Android's ramoops zone): mapped anyway, kept from the allocator.
     pub(crate) keep_mapped: (u64, u64),
+    /// The firmware's device tree (physical address, bytes in use),
+    /// reserved and kept for driver hosts.
+    pub(crate) dtb: (u64, u64),
 }
 
 /// Interrupt-map entries kept (none on microcontrollers: no PCI, and the
@@ -190,6 +193,7 @@ impl BootData {
             gic_no_waker: false,
             wdt_base: 0,
             keep_mapped: (0, 0),
+            dtb: (0, 0),
         }
     }
 
@@ -265,6 +269,17 @@ pub fn cmdline_has(flag: &str) -> bool {
             .any(|w| w == flag),
         None => false,
     }
+}
+
+/// The firmware's device tree blob (the part in use), if there was one.
+pub fn dtb() -> Option<&'static [u8]> {
+    let (pa, len) = PLATFORM.lock().dtb;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: [pa, pa+len) was reserved from the frame allocator at boot
+    // (it is never handed out) and lies in the direct map.
+    Some(unsafe { core::slice::from_raw_parts(crate::mem::phys_to_virt(pa as usize) as *const u8, len as usize) })
 }
 
 pub fn loader() -> &'static str {

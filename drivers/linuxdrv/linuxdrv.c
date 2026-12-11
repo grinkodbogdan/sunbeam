@@ -11,6 +11,8 @@
  * again re-probes the hardware (DRV-1, DRV-2).
  *
  *   linuxdrv [-m MiB] [-t seconds] SLOT...
+ *   linuxdrv --dt [-m MiB] [-t seconds]   the board's device-tree devices
+ *                                         (dthost.c: /dev/sunbeam-hw)
  *
  * Reports which Linux driver bound to each device, then exercises the
  * devices it knows (a watchdog: timeout and keepalive through
@@ -30,6 +32,8 @@
 
 #include <lkl.h>
 #include <lkl_host.h>
+
+#include "dthost.h"
 
 /* ---- timers: one thread each (the POSIX timer API needs signals) ---- */
 
@@ -134,6 +138,7 @@ static void h_print(const char *s, int len)
 		/* Always show what drivers say; the rest of boot with -v. */
 		if (verbose || strstr(line, "pci ") || strstr(line, "i6300") || strstr(line, "watchdog") ||
 		    strstr(line, "probe") || strstr(line, "error") || strstr(line, "BUG") || strstr(line, "lkl_vfio") ||
+		    strstr(line, "hostirq") || strstr(line, "input:") || strstr(line, "rtc") || strstr(line, "failed") ||
 		    strstr(line, "0000:00:00.0:") /* what any driver says about its device */)
 			printf("linux: %s\n", line);
 		line_len = 0;
@@ -198,8 +203,12 @@ static void exercise_watchdog(void)
 
 int main(int argc, char **argv)
 {
-	int mib = 24, stay = 0, i;
+	int mib = 24, stay = 0, i, dt = 0;
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
+		if (!strcmp(argv[i], "--dt")) {
+			dt = 1;
+			continue;
+		}
 		if (!strcmp(argv[i], "-m") && i + 1 < argc)
 			mib = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc)
@@ -207,8 +216,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-v"))
 			verbose = 1;
 	}
-	if (i >= argc) {
-		fprintf(stderr, "usage: linuxdrv [-m MiB] [-t seconds] [-v] SLOT...\n");
+	dthost_verbose = verbose;
+	if (i >= argc && !dt) {
+		fprintf(stderr, "usage: linuxdrv [-m MiB] [-t seconds] [-v] SLOT...\n"
+				"       linuxdrv --dt [-m MiB] [-t seconds] [-v]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -219,6 +230,22 @@ int main(int argc, char **argv)
 	ops.print = h_print;
 
 	char cmd[256];
+	if (dt) {
+		if (dthost_init(&ops) < 0)
+			return 1;
+		snprintf(cmd, sizeof(cmd), "mem=%dM loglevel=7", mib);
+		printf("linuxdrv: starting Linux 6.12 (LKL) with %d MiB for the board's devices\n", mib);
+		if (lkl_init(&ops) < 0 || lkl_start_kernel(cmd) < 0) {
+			printf("linuxdrv: Linux did not start\n");
+			return 1;
+		}
+		lkl_mount_fs("sysfs");
+		dthost_report();
+		dthost_watch_input(stay);
+		lkl_sys_halt();
+		printf("linuxdrv: Linux stopped\n");
+		return 0;
+	}
 	/* LKL drives one VFIO device per instance (its PCI host bridge). */
 	snprintf(cmd, sizeof(cmd), "mem=%dM loglevel=7 lkl_pci=vfio%s", mib, argv[i]);
 	printf("linuxdrv: starting Linux %s with %d MiB for %s\n", "6.12 (LKL)", mib, argv[i]);

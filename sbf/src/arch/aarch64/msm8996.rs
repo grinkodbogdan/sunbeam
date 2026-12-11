@@ -81,6 +81,9 @@ pub(crate) fn early(b: &mut BootData) {
     b.add_reserved(SPLASH.0, SPLASH.1);
     probe_display(b);
     ramlog_init(b);
+    // The display subsystem is only borrowed: a driver host's display
+    // driver takes it over, and the console stops drawing then.
+    crate::hw::lend(0x0090_0000, 0x0010_0000, release_display);
 }
 
 /// The framebuffer LK is scanning out: the first source pipe staged on
@@ -152,6 +155,12 @@ pub(crate) fn refresh() {
     let t0 = super::cpu::cycles();
     while rd(MDP_INTR_STATUS) & PP0_DONE == 0 && super::cpu::cycles() - t0 < f / 10 {}
     IN_FLIGHT.store(rd(MDP_INTR_STATUS) & PP0_DONE == 0, Ordering::Relaxed);
+}
+
+fn release_display() {
+    CMD_MODE.store(false, Ordering::Relaxed);
+    crate::fbcon::detach();
+    crate::kprintln!("[sbf] display handed to a driver host; console on the RAM log only");
 }
 
 fn ramlog_init(b: &BootData) {

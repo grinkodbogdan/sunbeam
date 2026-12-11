@@ -97,9 +97,17 @@ impl<'a> Fdt<'a> {
         let off_strings = be32(d, 12)? as usize;
         let off_rsv = be32(d, 16)? as usize;
 
-        // The blob itself is not reserved: everything needed is copied into
-        // the platform description before the frame allocator starts, so
-        // its memory (QEMU pads it to 1 MiB) is reclaimed.
+        // The part of the blob in use is kept for driver hosts (QEMU pads
+        // it to 1 MiB; the padding is reclaimed).
+        let used = [(off_struct, be32(d, 36)?), (off_strings, be32(d, 32)?)]
+            .iter()
+            .map(|&(o, l)| o + l as usize)
+            .max()
+            .unwrap_or(d.len())
+            .min(d.len());
+        let pa = (d.as_ptr() as usize - crate::arch::PHYS_OFFSET) as u64;
+        b.dtb = (pa, used as u64);
+        b.add_reserved(pa, used as u64);
         let mut r = off_rsv;
         loop {
             let (a, s) = (cells(d, r, 2)?, cells(d, r + 8, 2)?);

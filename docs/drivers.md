@@ -112,6 +112,43 @@ driver was left out is reported as having no driver. The vendor trees in
 this test are fixtures (`tools/tests/port-drivers/android-vendor`,
 `vendor-modules`).
 
+## Device-tree boards: the board's own devices
+
+Phones and ARM boards describe their hardware in a device tree, not on a
+PCI bus. The driver host takes the whole board from that tree:
+
+* **`/dev/sunbeam-hw`** (kernel booted with `hw=1`, `personalities/linux/src/hwdev.rs`):
+  * `read` gives the board's device tree, as the firmware passed it;
+  * `SBHW_MAP` + `mmap` give a register window;
+  * `SBHW_IRQ` forwards an interrupt line to an eventfd. The line stays
+    masked after each interrupt until `SBHW_IRQ_MASK` unmasks it.
+
+  The kernel (`sbf/src/hw.rs`) refuses RAM, the interrupt controller,
+  PCI configuration space and the devices it uses itself. It does hand
+  out firmware's no-map carve-outs, such as Qualcomm's shared memory.
+  Ranges the kernel only borrows, like the boot display controller, are
+  handed over: the console stops drawing there. Everything is released
+  when the driver host closes the file or dies.
+* **Linux with Sunbeam's device-tree patch**
+  (`drivers/linuxdrv/lkl/sunbeam-dt.patch`): LKL unflattens the board's
+  tree and populates its devices as on that board. The board's GIC or
+  PLIC node is matched by a host interrupt controller (`hostirq.c`).
+  Interrupts requested by drivers are forwarded by the host, and end of
+  interrupt unmasks the line. Interrupt controllers inside the tree
+  (GPIO, PMIC) work as usual, chained to the forwarded lines.
+* **`linuxdrv --dt`** connects the two (`drivers/linuxdrv/dthost.c`).
+  It reports what bound and shows input events.
+
+Nothing in this is board-specific. A board port is its device tree (which
+the firmware already passes) plus a configuration with its drivers
+(`tools/port.py --arch arm64 --dtb ...`).
+
+```
+make test-hw         # /dev/sunbeam-hw on QEMU virt: windows, refusals, an interrupt
+make test-dthost     # ARM64 driver host on QEMU virt's tree: PL061 GPIO, gpio-keys,
+                     # PL031 RTC bind; the power key arrives as KEY_POWER
+```
+
 ## The matcher: `tools/port-drivers.py`
 
 ```

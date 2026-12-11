@@ -1,0 +1,336 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index ffb706aa7..09cfe1b4c 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -15,6 +15,10 @@ config LKL
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+ 	select TRACING
++	select OF
++	select OF_EARLY_FLATTREE
++	select IRQ_DOMAIN
++	select ARM_AMBA
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 003ca5a75..03ff7b897 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -52,7 +52,7 @@ endif
+ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+-	lkl_init lkl_cleanup
++	lkl_init lkl_cleanup lkl_dtb
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/include/asm/irq.h b/arch/lkl/include/asm/irq.h
+index e2fbe1a5c..f7059115b 100644
+--- a/arch/lkl/include/asm/irq.h
++++ b/arch/lkl/include/asm/irq.h
+@@ -3,6 +3,10 @@
+ 
+ #define IRQ_STATUS_BITS		(sizeof(long) * 8)
+ #define NR_IRQS			((int)(IRQ_STATUS_BITS * IRQ_STATUS_BITS))
++/* Device-tree interrupts forwarded by the host (hostirq.c): a fixed block
++ * above the ones LKL hands out itself (lkl_get_free_irq). */
++#define HOSTIRQ_BASE		1024
++#define HOSTIRQ_COUNT		1024
+ 
+ void run_irqs(void);
+ void set_irq_pending(int irq);
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 673a05951..eced2c10a 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -201,6 +201,13 @@ struct lkl_host_operations {
+ 				enum lkl_prot prot);
+ 
+ 	struct lkl_dev_pci_ops *pci_ops;
++
++	/* Device-tree interrupts (hostirq.c): start forwarding interrupt
++	 * \p hwirq (the controller's number) as Linux irq \p irq, mask or
++	 * unmask it, stop forwarding it. */
++	int (*irq_request)(int hwirq, int irq);
++	void (*irq_mask)(int hwirq, int masked);
++	void (*irq_release)(int hwirq);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 80a557a92..89468bbfc 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,3 +6,4 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
++obj-$(CONFIG_OF) += hostirq.o
+diff --git a/arch/lkl/kernel/hostirq.c b/arch/lkl/kernel/hostirq.c
+new file mode 100644
+index 000000000..0e8df1b2e
+--- /dev/null
++++ b/arch/lkl/kernel/hostirq.c
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The board's interrupt controller, as seen from a library kernel running
++ * in a Sunbeam driver host: the device tree's GIC (or PLIC) node is
++ * matched here instead of by its real driver. Sunbeam's kernel owns the
++ * controller; each interrupt a driver requests is forwarded by the host
++ * (lkl_ops->irq_request: an eventfd from /dev/sunbeam-hw) and raised here
++ * with lkl_trigger_irq(). Level-triggered lines stay masked in Sunbeam
++ * until the driver's handler has run (end of interrupt -> unmask).
++ *
++ * Interrupt numbers: Linux irq = HOSTIRQ_BASE + the controller's INTID
++ * (GIC: SPI n = 32 + n, PPI n = 16 + n; PLIC: the source number).
++ */
++#include <linux/init.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <asm/host_ops.h>
++#include <asm/irq.h>
++
++static struct irq_domain *hostirq_domain;
++
++static unsigned int hw(struct irq_data *d)
++{
++	return d->irq - HOSTIRQ_BASE;
++}
++
++static unsigned int hostirq_startup(struct irq_data *d)
++{
++	if (lkl_ops->irq_request && lkl_ops->irq_request(hw(d), d->irq) < 0)
++		pr_err("hostirq: the host refused interrupt %u\n", hw(d));
++	return 0;
++}
++
++static void hostirq_shutdown(struct irq_data *d)
++{
++	if (lkl_ops->irq_release)
++		lkl_ops->irq_release(hw(d));
++}
++
++static void hostirq_mask(struct irq_data *d)
++{
++	if (lkl_ops->irq_mask)
++		lkl_ops->irq_mask(hw(d), 1);
++}
++
++static void hostirq_unmask(struct irq_data *d)
++{
++	if (lkl_ops->irq_mask)
++		lkl_ops->irq_mask(hw(d), 0);
++}
++
++static int hostirq_set_type(struct irq_data *d, unsigned int type)
++{
++	return 0; /* Sunbeam's kernel keeps the controller's configuration */
++}
++
++static struct irq_chip hostirq_chip = {
++	.name = "host",
++	.irq_startup = hostirq_startup,
++	.irq_shutdown = hostirq_shutdown,
++	.irq_mask = hostirq_mask,
++	.irq_unmask = hostirq_unmask,
++	.irq_eoi = hostirq_unmask,
++	.irq_set_type = hostirq_set_type,
++};
++
++static int hostirq_map(struct irq_domain *d, unsigned int irq, irq_hw_number_t hwirq)
++{
++	irq_set_chip_and_handler(irq, &hostirq_chip, handle_fasteoi_irq);
++	irq_set_noprobe(irq);
++	return 0;
++}
++
++/* GIC: <type number flags>, type 0 = SPI, 1 = PPI. PLIC and others: <n>
++ * or <n flags>. */
++static int hostirq_xlate(struct irq_domain *d, struct device_node *ctrlr, const u32 *spec,
++			 unsigned int n, unsigned long *out_hwirq, unsigned int *out_type)
++{
++	if (n >= 3 && of_device_is_compatible(ctrlr, "arm,gic-v3") ||
++	    n >= 3 && of_find_property(ctrlr, "#redistributor-regions", NULL) ||
++	    n >= 3 && (of_device_is_compatible(ctrlr, "arm,gic-400") ||
++		       of_device_is_compatible(ctrlr, "arm,cortex-a15-gic") ||
++		       of_device_is_compatible(ctrlr, "arm,cortex-a9-gic") ||
++		       of_device_is_compatible(ctrlr, "qcom,msm-qgic2"))) {
++		*out_hwirq = spec[1] + (spec[0] == 1 ? 16 : 32);
++		*out_type = spec[2] & IRQ_TYPE_SENSE_MASK;
++	} else if (n >= 1) {
++		*out_hwirq = spec[0];
++		*out_type = n >= 2 ? spec[1] & IRQ_TYPE_SENSE_MASK : IRQ_TYPE_NONE;
++	} else {
++		return -EINVAL;
++	}
++	if (*out_hwirq >= HOSTIRQ_COUNT)
++		return -EINVAL;
++	return 0;
++}
++
++static const struct irq_domain_ops hostirq_ops = {
++	.map = hostirq_map,
++	.xlate = hostirq_xlate,
++};
++
++static int __init hostirq_init(struct device_node *node, struct device_node *parent)
++{
++	if (hostirq_domain) {
++		pr_err("hostirq: a second root interrupt controller (%pOF) is not supported\n", node);
++		return -EBUSY;
++	}
++	hostirq_domain = irq_domain_create_legacy(of_node_to_fwnode(node), HOSTIRQ_COUNT,
++						  HOSTIRQ_BASE, 0, &hostirq_ops, NULL);
++	if (!hostirq_domain)
++		return -ENOMEM;
++	irq_set_default_host(hostirq_domain);
++	pr_info("hostirq: %pOF: interrupts forwarded by the host\n", node);
++	return 0;
++}
++
++IRQCHIP_DECLARE(host_gic3, "arm,gic-v3", hostirq_init);
++IRQCHIP_DECLARE(host_gic400, "arm,gic-400", hostirq_init);
++IRQCHIP_DECLARE(host_a15gic, "arm,cortex-a15-gic", hostirq_init);
++IRQCHIP_DECLARE(host_a9gic, "arm,cortex-a9-gic", hostirq_init);
++IRQCHIP_DECLARE(host_qgic2, "qcom,msm-qgic2", hostirq_init);
++IRQCHIP_DECLARE(host_plic, "riscv,plic0", hostirq_init);
++IRQCHIP_DECLARE(host_sifive_plic, "sifive,plic-1.0.0", hostirq_init);
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index fdbabc3e6..b65b72b56 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -7,6 +7,8 @@
+ #include <linux/seq_file.h>
+ #include <linux/tick.h>
+ #include <linux/interrupt.h>
++#include <linux/irqchip.h>
++#include <linux/of.h>
+ #include <asm/irqflags.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+@@ -141,8 +143,8 @@ int lkl_get_free_irq(const char *user)
+ 	int i;
+ 	int ret = -EBUSY;
+ 
+-	/* 0 is not a valid IRQ */
+-	for (i = 1; i < NR_IRQS; i++) {
++	/* 0 is not a valid IRQ; device-tree interrupts start at HOSTIRQ_BASE */
++	for (i = 1; i < HOSTIRQ_BASE; i++) {
+ 		if (!irqs[i].user) {
+ 			irqs[i].user = user;
+ 			if (lkl_is_running())
+@@ -163,7 +165,7 @@ int lkl_get_free_irq_block(const char *user, int nr_irqs)
+ 	if (nr_irqs <= 0 || nr_irqs >= NR_IRQS)
+ 		return -EINVAL;
+ 
+-	for (i = 1; i + nr_irqs <= NR_IRQS; i++) {
++	for (i = 1; i + nr_irqs <= HOSTIRQ_BASE; i++) {
+ 		for (j = 0; j < nr_irqs; j++)
+ 			if (irqs[i + j].user)
+ 				break;
+@@ -218,9 +220,20 @@ void init_IRQ(void)
+ {
+ 	int i;
+ 
+-	for (i = 0; i < NR_IRQS; i++)
++	/* Only LKL's own interrupts: irq_set_chip() marks a descriptor as
++	 * allocated (!SPARSE_IRQ), and interrupt domains (GPIO, PMIC, MSI)
++	 * allocate theirs from what is left. */
++	for (i = 0; i < HOSTIRQ_BASE; i++)
+ 		irq_set_chip_and_handler(i, &dummy_irq_chip, handle_simple_irq);
+ 
++#ifdef CONFIG_OF
++	if (of_have_populated_dt()) {
++		/* The host-forwarded block is claimed by hostirq.c's domain;
++		 * interrupt controllers inside the device tree (GPIO, PMIC)
++		 * allocate above it. */
++		irqchip_init();
++	}
++#endif
+ 	pr_info("lkl: irqs initialized\n");
+ }
+ 
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index 57b075200..a0f58bf6e 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -14,6 +14,7 @@
+ #include <asm/syscalls.h>
+ #include <asm/cpu.h>
+ #include <linux/screen_info.h>
++#include <linux/of_fdt.h>
+ 
+ struct lkl_host_operations *lkl_ops;
+ static char cmd_line[COMMAND_LINE_SIZE];
+@@ -22,6 +23,10 @@ static int is_running;
+ void (*pm_power_off)(void) = NULL;
+ static unsigned long mem_size = 64 * 1024 * 1024;
+ 
++/* The board's flattened device tree, set by the host before
++ * lkl_start_kernel (a Sunbeam driver host reads it from /dev/sunbeam-hw). */
++void *lkl_dtb;
++
+ struct screen_info screen_info;
+ 
+ static long lkl_panic_blink(int state)
+@@ -43,6 +48,10 @@ void __init setup_arch(char **cl)
+ 	panic_blink = lkl_panic_blink;
+ 	parse_early_param();
+ 	bootmem_init(mem_size);
++#ifdef CONFIG_OF
++	if (lkl_dtb && early_init_dt_verify(lkl_dtb))
++		unflatten_and_copy_device_tree();
++#endif
+ }
+ 
+ static void __init lkl_run_kernel(void *arg)
+diff --git a/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds b/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds
+new file mode 100644
+index 000000000..3276213cb
+--- /dev/null
++++ b/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds
+@@ -0,0 +1,39 @@
++OUTPUT_FORMAT("elf64-littleaarch64")
++jiffies = jiffies_64;
++SECTIONS
++{
++ .text :
++ {
++  _stext = .;
++  _text = . ;
++  text = . ;
++  . = ALIGN((1 << 12));
++  _sinittext = .;
++  *(.init.text .init.text.*) *(.text.startup)
++  _einittext = .;
++  . = ALIGN(0); *(.text.hot .text.hot.*) *(.text .text.fixup) *(.text.unlikely .text.unlikely.*) *(.text.unknown .text.unknown.*) . = ALIGN(0); __noinstr_text_start = .; *(.noinstr.text) __cpuidle_text_start = .; *(.cpuidle.text) __cpuidle_text_end = .; __noinstr_text_end = .; *(.ref.text) *(.text.asan.* .text.tsan.*)
++  . = ALIGN(0); __sched_text_start = .; *(.sched.text) __sched_text_end = .;
++  . = ALIGN(0); __lock_text_start = .; *(.spinlock.text) __lock_text_end = .;
++  . = ALIGN(0); __irqentry_text_start = .; *(.irqentry.text) __irqentry_text_end = .;
++  . = ALIGN(0); __softirqentry_text_start = .; *(.softirqentry.text) __softirqentry_text_end = .;
++  _etext = .;
++ }
++ __init_begin = .;
++ .init.data : AT(ADDR(.init.data) - 0) { KEEP(*(SORT(___kentry+*))) *(.init.data .init.data.*) *(.init.rodata .init.rodata.*) . = ALIGN(8); __start_ftrace_events = .; KEEP(*(_ftrace_events)) __stop_ftrace_events = .; __start_ftrace_eval_maps = .; KEEP(*(_ftrace_eval_map)) __stop_ftrace_eval_maps = .; . = ALIGN(8); __clk_of_table = .; KEEP(*(__clk_of_table)) KEEP(*(__clk_of_table_end)) . = ALIGN(8); __reservedmem_of_table = .; KEEP(*(__reservedmem_of_table)) KEEP(*(__reservedmem_of_table_end)) . = ALIGN(32); __dtb_start = .; KEEP(*(.dtb.init.rodata)) __dtb_end = .; . = ALIGN(8); __irqchip_of_table = .; KEEP(*(__irqchip_of_table)) KEEP(*(__irqchip_of_table_end)) . = ALIGN(8); __kunit_init_suites_start = .; KEEP(*(.kunit_init_test_suites)) __kunit_init_suites_end = .; . = ALIGN(16); __setup_start = .; KEEP(*(.init.setup)) __setup_end = .; __initcall_start = .; KEEP(*(.initcallearly.init)) __initcall0_start = .; KEEP(*(.initcall0.init)) KEEP(*(.initcall0s.init)) __initcall1_start = .; KEEP(*(.initcall1.init)) KEEP(*(.initcall1s.init)) __initcall2_start = .; KEEP(*(.initcall2.init)) KEEP(*(.initcall2s.init)) __initcall3_start = .; KEEP(*(.initcall3.init)) KEEP(*(.initcall3s.init)) __initcall4_start = .; KEEP(*(.initcall4.init)) KEEP(*(.initcall4s.init)) __initcall5_start = .; KEEP(*(.initcall5.init)) KEEP(*(.initcall5s.init)) __initcallrootfs_start = .; KEEP(*(.initcallrootfs.init)) KEEP(*(.initcallrootfss.init)) __initcall6_start = .; KEEP(*(.initcall6.init)) KEEP(*(.initcall6s.init)) __initcall7_start = .; KEEP(*(.initcall7.init)) KEEP(*(.initcall7s.init)) __initcall_end = .; __con_initcall_start = .; KEEP(*(.con_initcall.init)) __con_initcall_end = .; }
++ . = ALIGN((1 << 12)); .data..percpu : AT(ADDR(.data..percpu) - 0) { __per_cpu_load = .; __per_cpu_start = .; *(.data..percpu..first) . = ALIGN((1 << 12)); *(.data..percpu..page_aligned) . = ALIGN((1 << 5)); *(.data..percpu..read_mostly) . = ALIGN((1 << 5)); *(.data..percpu) *(.data..percpu..shared_aligned) __per_cpu_end = .; }
++ __init_end = .;
++ _sdata = .;
++ . = ALIGN(((1 << 12))); .rodata : AT(ADDR(.rodata) - 0) { __start_rodata = .; *(.rodata) *(.rodata.*) . = ALIGN(32); __sched_class_highest = .; *(__stop_sched_class) *(__dl_sched_class) *(__rt_sched_class) *(__fair_sched_class) *(__ext_sched_class) *(__idle_sched_class) __sched_class_lowest = .; . = ALIGN(8); __start___tracepoints_ptrs = .; KEEP(*(__tracepoints_ptrs)) __stop___tracepoints_ptrs = .; *(__tracepoints_strings) } .rodata1 : AT(ADDR(.rodata1) - 0) { *(.rodata1) } .pci_fixup : AT(ADDR(.pci_fixup) - 0) { __start_pci_fixups_early = .; KEEP(*(.pci_fixup_early)) __end_pci_fixups_early = .; __start_pci_fixups_header = .; KEEP(*(.pci_fixup_header)) __end_pci_fixups_header = .; __start_pci_fixups_final = .; KEEP(*(.pci_fixup_final)) __end_pci_fixups_final = .; __start_pci_fixups_enable = .; KEEP(*(.pci_fixup_enable)) __end_pci_fixups_enable = .; __start_pci_fixups_resume = .; KEEP(*(.pci_fixup_resume)) __end_pci_fixups_resume = .; __start_pci_fixups_suspend = .; KEEP(*(.pci_fixup_suspend)) __end_pci_fixups_suspend = .; __start_pci_fixups_resume_early = .; KEEP(*(.pci_fixup_resume_early)) __end_pci_fixups_resume_early = .; __start_pci_fixups_suspend_late = .; KEEP(*(.pci_fixup_suspend_late)) __end_pci_fixups_suspend_late = .; } __ksymtab : AT(ADDR(__ksymtab) - 0) { __start___ksymtab = .; KEEP(*(SORT(___ksymtab+*))) __stop___ksymtab = .; } __ksymtab_gpl : AT(ADDR(__ksymtab_gpl) - 0) { __start___ksymtab_gpl = .; KEEP(*(SORT(___ksymtab_gpl+*))) __stop___ksymtab_gpl = .; } __kcrctab : AT(ADDR(__kcrctab) - 0) { __start___kcrctab = .; KEEP(*(SORT(___kcrctab+*))) __stop___kcrctab = .; } __kcrctab_gpl : AT(ADDR(__kcrctab_gpl) - 0) { __start___kcrctab_gpl = .; KEEP(*(SORT(___kcrctab_gpl+*))) __stop___kcrctab_gpl = .; } __ksymtab_strings : AT(ADDR(__ksymtab_strings) - 0) { *(__ksymtab_strings) } __init_rodata : AT(ADDR(__init_rodata) - 0) { *(.ref.rodata) } __param : AT(ADDR(__param) - 0) { __start___param = .; KEEP(*(__param)) __stop___param = .; } __modver : AT(ADDR(__modver) - 0) { __start___modver = .; KEEP(*(__modver)) __stop___modver = .; } /DISCARD/ : { *(.note.GNU-stack) *(.note.gnu.property) } .notes : AT(ADDR(.notes) - 0) { __start_notes = .; KEEP(*(.note.*)) __stop_notes = .; } . = ALIGN(((1 << 12))); __end_rodata = .;
++ . = ALIGN((1 << 12)); .data : AT(ADDR(.data) - 0) { . = ALIGN((4096)); __start_init_stack = .; init_thread_union = .; init_stack = .; KEEP(*(.data..init_task)) KEEP(*(.data..init_thread_info)) . = __start_init_stack + (4096); __end_init_stack = .; . = ALIGN((1 << 12)); __nosave_begin = .; *(.data..nosave) . = ALIGN((1 << 12)); __nosave_end = .; . = ALIGN((1 << 12)); *(.data..page_aligned) . = ALIGN((1 << 12)); . = ALIGN((1 << 5)); *(.data..cacheline_aligned) . = ALIGN((1 << 5)); *(.data..read_mostly) . = ALIGN((1 << 5)); *(.xiptext) *(.data) *(.data..decrypted) *(.ref.data) *(.data..shared_aligned) *(.data.unlikely) __start_once = .; *(.data.once) __end_once = .; . = ALIGN(32); *(__tracepoints) . = ALIGN(8); __start___dyndbg_classes = .; KEEP(*(__dyndbg_classes)) __stop___dyndbg_classes = .; __start___dyndbg = .; KEEP(*(__dyndbg)) __stop___dyndbg = .; . = ALIGN(8); __start_alloc_tags = .; KEEP(*(alloc_tags)) __stop_alloc_tags = .; __start___trace_bprintk_fmt = .; KEEP(*(__trace_printk_fmt)) __stop___trace_bprintk_fmt = .; __start___tracepoint_str = .; KEEP(*(__tracepoint_str)) __stop___tracepoint_str = .; . = ALIGN(8); __kunit_suites_start = .; KEEP(*(.kunit_test_suites)) __kunit_suites_end = .; CONSTRUCTORS }
++ _edata = .;
++ __start_ro_after_init = .;
++ .data..ro_after_init : { *(.data..ro_after_init)}
++ . = ALIGN(16); __ex_table : AT(ADDR(__ex_table) - 0) { __start___ex_table = .; KEEP(*(__ex_table)) __stop___ex_table = .; }
++ __end_ro_after_init = .;
++ /DISCARD/ : { *(.note.GNU-stack) *(.note.gnu.property) } .notes : AT(ADDR(.notes) - 0) { __start_notes = .; KEEP(*(.note.*)) __stop_notes = .; }
++ . = ALIGN(0); __bss_start = .; . = ALIGN(0); .sbss : AT(ADDR(.sbss) - 0) { *(.dynsbss) *(.sbss) *(.scommon) } . = ALIGN(0); .bss : AT(ADDR(.bss) - 0) { . = ALIGN((1 << 12)); *(.bss..page_aligned) . = ALIGN((1 << 12)); *(.dynbss) *(.bss) *(COMMON) } . = ALIGN(0); __bss_stop = .;
++ _end = .;
++ .stab 0 : { *(.stab) } .stabstr 0 : { *(.stabstr) } .stab.excl 0 : { *(.stab.excl) } .stab.exclstr 0 : { *(.stab.exclstr) } .stab.index 0 : { *(.stab.index) } .stab.indexstr 0 : { *(.stab.indexstr) }
++ .debug 0 : { *(.debug) } .line 0 : { *(.line) } .debug_srcinfo 0 : { *(.debug_srcinfo) } .debug_sfnames 0 : { *(.debug_sfnames) } .debug_aranges 0 : { *(.debug_aranges) } .debug_pubnames 0 : { *(.debug_pubnames) } .debug_info 0 : { *(.debug_info .gnu.linkonce.wi.*) } .debug_abbrev 0 : { *(.debug_abbrev) } .debug_line 0 : { *(.debug_line) } .debug_frame 0 : { *(.debug_frame) } .debug_str 0 : { *(.debug_str) } .debug_loc 0 : { *(.debug_loc) } .debug_macinfo 0 : { *(.debug_macinfo) } .debug_pubtypes 0 : { *(.debug_pubtypes) } .debug_ranges 0 : { *(.debug_ranges) } .debug_weaknames 0 : { *(.debug_weaknames) } .debug_funcnames 0 : { *(.debug_funcnames) } .debug_typenames 0 : { *(.debug_typenames) } .debug_varnames 0 : { *(.debug_varnames) } .debug_gnu_pubnames 0 : { *(.debug_gnu_pubnames) } .debug_gnu_pubtypes 0 : { *(.debug_gnu_pubtypes) } .debug_types 0 : { *(.debug_types) } .debug_addr 0 : { *(.debug_addr) } .debug_line_str 0 : { *(.debug_line_str) } .debug_loclists 0 : { *(.debug_loclists) } .debug_macro 0 : { *(.debug_macro) } .debug_names 0 : { *(.debug_names) } .debug_rnglists 0 : { *(.debug_rnglists) } .debug_str_offsets 0 : { *(.debug_str_offsets) }
++ /DISCARD/ : { *(.exit.text) *(.text.exit) *(.exit.data .exit.data.*) *(.fini_array .fini_array.*) *(.dtors .dtors.*) *(.exitcall.exit) *(.discard) *(.discard.*) *(.export_symbol) *(.modinfo) *(.gnu.version*) }
++}

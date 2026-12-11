@@ -49,6 +49,11 @@ pub(crate) fn init(d: FbDesc) {
     clear();
 }
 
+/// Stops drawing (a driver now owns the display).
+pub(crate) fn detach() {
+    BPP.store(0, Ordering::Release);
+}
+
 pub(crate) fn present() -> bool {
     BPP.load(Ordering::Acquire) != 0
 }
