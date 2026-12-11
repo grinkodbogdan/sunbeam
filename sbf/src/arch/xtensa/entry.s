@@ -208,6 +208,14 @@ sbf_boot_stack:
 .global sbf_boot_stack_top
 sbf_boot_stack_top:
 
+# Never called: the ESP-IDF bootloader needs a non-empty IROM (flash) segment
+# to map (see linker/esp32s3.ld).
+.section .flash.text, "ax"
+.balign 4
+.global sbf_xt_flash_marker
+sbf_xt_flash_marker:
+    ret
+
 # ---------------------------------------------------------------------------
 .section .text
 # sbf_switch(a2 = save_sp ptr, a3 = load_sp): CALL0 callee-saved a0, a12-a15.

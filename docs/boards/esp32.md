@@ -4,7 +4,7 @@
 |---|---|---|---|
 | Seeed XIAO ESP32C3 | ESP32-C3 (RISC-V RV32IMC), 4 MB flash, 400 KB SRAM | USB-C (native USB Serial/JTAG) | **supported**: needs a first run on hardware |
 | ESP32-C3 DevKitM-1 and similar | ESP32-C3 | USB-UART bridge (UART0) **and** native USB | **supported**: needs a first run on hardware |
-| Seeed XIAO ESP32S3 / S3 Sense | ESP32-S3 (Xtensa LX7, dual core), 8 MB flash, 8 MB PSRAM | USB-C (native USB Serial/JTAG) | **supported** (QEMU-tested): needs a first run on hardware |
+| Seeed XIAO ESP32S3 / S3 Sense | ESP32-S3 (Xtensa LX7, dual core), 8 MB flash, 8 MB PSRAM | USB-C (native USB Serial/JTAG) | **runs on hardware** (2026-12-10): boots to the shell in 13 ms; tasks, preemption, debug exception, heap and OOM all check out |
 | ESP32-S3-WROOM-1 N16R8 dev board (two USB-C) | ESP32-S3, 16 MB flash, 8 MB octal PSRAM | "UART" port (bridge to UART0) and "USB" port (native) | **supported** (QEMU-tested): needs a first run on hardware |
 
 One image serves every ESP32-C3 board, and one every ESP32-S3 board. The
@@ -108,6 +108,21 @@ Flashing works as on the C3, with `--chip esp32s3`. On the WROOM-1 N16R8
 board, either USB-C port works. On the XIAO ESP32S3, hold **B** (BOOT)
 while plugging in if the port isn't detected.
 
+**With esptool instead of espflash** (for example, ESP-IDF's or Arduino's
+esptool on Windows, port COM3): convert the ELF, then write it with any
+ESP32-S3 2nd-stage bootloader and a partition table that has a factory
+app at 0x10000:
+
+```
+esptool --chip esp32s3 elf2image --flash_mode dio --flash_freq 80m --flash_size 8MB -o sunbeam.bin build/esp32s3/sunbeam
+esptool --chip esp32s3 --port COM3 write_flash --flash_mode keep 0x0 bootloader.bin 0x8000 partitions.bin 0x10000 sunbeam.bin
+```
+
+Then connect any serial terminal to the port (PuTTY, `idf.py monitor`,
+`python -m serial.tools.miniterm COM3 115200`) and press Enter. The
+`[sbf]` banner goes only to UART0. The XIAO has no USB-UART bridge, so on
+the USB port output starts at the `[svc] console` line.
+
 Expected output:
 
 ```
@@ -128,8 +143,15 @@ sunbeam>
   rustc warns that `windowed` should be enabled for this target; those
   warnings are expected.
 * **Boot:** ROM → ESP-IDF 2nd-stage bootloader → `_start` in IRAM. The
-  image is RAM-only: the bootloader copies it into internal SRAM, so no
-  flash cache or MMU setup is needed. Core 1 stays parked.
+  kernel runs from RAM: the bootloader copies it into internal SRAM, so
+  Sunbeam needs no flash cache or MMU setup. Core 1 stays parked. The
+  bootloader has no RAM-only app path, though. It always maps a DROM and
+  an IROM flash segment, and aborts in `mmu_hal_map_region` if either is
+  missing. So the image carries two tiny ones: the app descriptor (DROM)
+  and an unused marker (IROM), on separate 64 KiB MMU pages. The QEMU
+  test uses `-kernel` and skips the bootloader, so it cannot catch this.
+  Booting a merged flash image in the same QEMU (`-drive
+  file=merged.bin,if=mtd,format=raw`) does run the bootloader.
 * **Memory:** SRAM1 appears twice, as IRAM at 0x4037_8000 and as DRAM at
   0x3FC8_8000. Code goes into IRAM, and data starts in DRAM just above the
   code's alias (`linker/esp32s3.ld`). SBF manages 0x3FC8_8000–0x3FCD_B000
@@ -156,9 +178,11 @@ sunbeam>
 
 ### Still to do on the S3
 
-1. A first run on real hardware (both boards).
-2. The second core (SMP), and the octal PSRAM (8 MB) on the N16R8 and
+1. A first run on the WROOM-1 N16R8 board (the XIAO runs).
+2. A flash-boot QEMU test (bootloader + partition table + app) in
+   `make test`, so that bootloader regressions are caught without a board.
+3. The second core (SMP), and the octal PSRAM (8 MB) on the N16R8 and
    XIAO S3, through the cache and MMU.
-3. Execute-in-place from flash, which would free about 49 KB of SRAM.
-4. A watchdog service. As on the C3, the watchdogs are switched off at
+4. Execute-in-place from flash, which would free about 49 KB of SRAM.
+5. A watchdog service. As on the C3, the watchdogs are switched off at
    entry.

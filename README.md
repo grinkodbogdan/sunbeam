@@ -121,7 +121,7 @@ to an MCU image. Details and limits:
 | Cortex-M4 (MCU) | Sunbeam-M | Arm MPS2 AN386 | **20 KiB** | 40 KB | ~4–10 ms | 14/14 |
 | RISC-V RV32 (MCU) | Sunbeam-M | virt, M-mode, 4 MB | 73 KiB | 51 KB | ~6–8 ms | 14/14 + 37/37 micro Linux |
 | **ESP32-C3** (XIAO ESP32C3, DevKitM-1) | Sunbeam-M | C3 model (Unicorn); flash image ready | 20 KiB | 41 KB | 34 ms (model) | 10/10 |
-| **ESP32-S3** (XIAO ESP32S3, WROOM-1 N16R8) | Sunbeam-M | Espressif QEMU `esp32s3` | 68 KiB (image in SRAM) | 49 KB | ~75 ms | 14/14 |
+| **ESP32-S3** (XIAO ESP32S3, WROOM-1 N16R8) | Sunbeam-M | Espressif QEMU `esp32s3`; **runs on a real XIAO ESP32S3** | 68 KiB (image in SRAM) | 49 KB | ~75 ms (QEMU), 13 ms (XIAO) | 14/14 |
 
 ESP32 boards (C3 and S3), flashing and the Xtensa port: [docs/boards/esp32.md](docs/boards/esp32.md).
 
