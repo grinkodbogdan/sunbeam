@@ -81,6 +81,8 @@ pub(crate) fn name() -> &'static str {
         (0x41, 0xD08) => "Cortex-A72",
         (0x41, 0xD0B) => "Cortex-A76",
         (0x41, _) => "Arm Cortex-A",
+        (0x51, 0x201 | 0x205 | 0x211) => "Qualcomm Kryo",
+        (0x51, _) => "Qualcomm",
         _ => "ARMv8-A",
     }
 }

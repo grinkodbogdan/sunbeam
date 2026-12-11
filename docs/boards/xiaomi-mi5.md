@@ -1,8 +1,27 @@
 # Xiaomi Mi 5 (gemini, Snapdragon 820)
 
-Status: **device survey done, not booted yet.** This file records which
-driver serves each part of the phone. Getting to boot is the next work
-(see the end of this file).
+Status: **boot image ready for its first run on the phone**
+(`make mi5` makes `build/mi5/boot.img`). In QEMU, with the phone's
+memory layout and LK's load addresses, it boots to the BusyBox shell and
+shows everything on the splash framebuffer (`make test-mi5`). The device
+drivers (display, touch, GPU and the rest) come next; see the end of this
+file.
+
+## Trying it (nothing is written to the phone)
+
+With the bootloader unlocked, hold Volume Down + Power to reach fastboot,
+connect USB, and run:
+
+```
+fastboot boot build/mi5/boot.img
+```
+
+The screen should keep the boot splash, then turn black and show white
+text: Sunbeam's boot log, ending with the BusyBox welcome and a
+`sunbeam:~#` prompt. There is no input device yet, so the prompt just
+sits there. Hold Power for about 10 s to reboot. If it hangs or reboots,
+a photo of the screen (or how many seconds it took to reboot) is the
+debug information.
 
 ## Where each driver comes from
 
