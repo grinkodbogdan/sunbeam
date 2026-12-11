@@ -26,7 +26,7 @@ jobs:
             lld binutils busybox-static musl-tools cpio python3-pip \
             libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
-            gcc-riscv64-unknown-elf curl bzip2 device-tree-compiler flex bison bc libelf-dev
+            gcc-riscv64-unknown-elf curl bzip2 zip unzip openjdk-17-jdk-headless device-tree-compiler flex bison bc libelf-dev
 
       - name: Cache Espressif's Xtensa binutils and QEMU (pinned, checksummed)
         uses: actions/cache@v4
@@ -45,6 +45,7 @@ jobs:
             build/riscv32/busybox
             build/aarch64/musl
             build/riscv64/musl
+            build/deps/android
           key: micro-userland-${{ hashFiles('tools/build-micro-userland.sh', 'tools/build-musl.sh', 'tools/rv32-musl-cc', 'userspace/micro/busybox.config', 'userspace/musl/*') }}
 
       # 1.100: earlier releases cannot build Xtensa (the esp32s3 target's
@@ -53,6 +54,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rust-src
           rustup default 1.100.0
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl
 
       - name: Python model for the ESP32-C3 test
         run: pip install --break-system-packages unicorn

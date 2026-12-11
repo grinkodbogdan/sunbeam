@@ -52,6 +52,8 @@ mod sysfs;
 mod tty;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 mod vfio;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+mod binder;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
 /// Returns false when there is no initramfs (the kernel shell runs instead).

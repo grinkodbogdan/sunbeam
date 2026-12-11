@@ -112,17 +112,19 @@ x86_64)
 esac
 $DYNCC -static -O2 -s -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
 $CC -pthread -o "$STAGE/bin/threads" "$ROOT/userspace/threads.c"
-# Linux UAPI headers (linux/vfio.h) for the VFIO test: musl-gcc does not
-# search the host's kernel headers, so point it at them.
-KHDR=""
+# The UAPI test programs (VFIO, Binder) are small musl programs; musl-gcc
+# does not search the kernel's UAPI headers, so point it at the host's
+# (x86-64) or the cross compiler's.
+KINC=$(mktemp -d)
 if [ "$ARCH" = x86_64 ]; then
-    KINC=$(mktemp -d)
     ln -s /usr/include/linux /usr/include/asm-generic "$KINC/"
     ln -s /usr/include/x86_64-linux-gnu/asm "$KINC/asm"
-    KHDR="-idirafter $KINC"
+else
+    ln -s /usr/$ARCH-linux-gnu/include/linux /usr/$ARCH-linux-gnu/include/asm-generic /usr/$ARCH-linux-gnu/include/asm "$KINC/"
 fi
-$CC $KHDR -o "$STAGE/bin/vfio-test" "$ROOT/userspace/vfio-test.c"
-[ -n "${KINC:-}" ] && rm -rf "$KINC"
+$DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/vfio-test" "$ROOT/userspace/vfio-test.c"
+$DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/binder-test" "$ROOT/userspace/binder-test.c"
+rm -rf "$KINC"
 # Dynamic linking: musl's ld.so (which is also its libc.so), a shared
 # library of our own, and a program using both (and dlopen).
 mkdir -p "$STAGE/lib"
@@ -139,6 +141,13 @@ echo "kernel: $(uname -sr)  machine: $(uname -m)"
 exec /bin/sh
 INIT
 chmod 755 "$STAGE/init"
+# Android: droid and the test apps (ANDROID=1, after tools/build-android.sh).
+if [ -n "${ANDROID:-}" ]; then
+    mkdir -p "$STAGE/data/app"
+    cp "$ROOT/build/$ARCH/droid" "$STAGE/bin/droid"
+    cp "$ROOT"/build/android/apks/*.apk "$STAGE/data/app/"
+    OUT="$ROOT/build/$ARCH/initramfs-android.cpio"
+fi
 # The driver host (Linux's drivers in a process; large, so only in the
 # drivers image): LINUXDRV=path/to/linuxdrv tools/mkinitramfs.sh x86_64
 if [ -n "${LINUXDRV:-}" ]; then

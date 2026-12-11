@@ -56,7 +56,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
             t.write_u64(a[0], p).map(|_| 0)
         }
         130 => sys_sigsuspend(t, a[0]),
-        16 => sys_ioctl(t, a[0], a[1], a[2]),
+        16 => sys_ioctl(t, a[0], a[1] as u32 as usize, a[2]), // the request is an unsigned int
         17 => sys_pread(t, a[0], a[1], a[2], a[3] as u64),
         18 => sys_pwrite(t, a[0], a[1], a[2], a[3] as u64),
         19 => sys_readv(t, a[0], a[1], a[2]),
@@ -241,7 +241,7 @@ fn sys_openat(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, mode: us
     }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY);
     let f = match node.dev() {
-        Some(Dev::Char(major, minor)) => OpenFile::special(crate::devices::open(major, minor)?, keep, path),
+        Some(Dev::Char(major, minor)) => OpenFile::special(crate::devices::open(t, major, minor)?, keep, path),
         _ => OpenFile::node(node, keep, path),
     };
     t.fds.alloc(f, 0, flags & O_CLOEXEC != 0).map(|fd| fd as isize)
@@ -942,15 +942,29 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
     // Device memory (a VFIO BAR): mapped as is, shared, never copied.
     if let Some(Kind::Special(s)) = file.as_ref().map(|f| &f.kind) {
         let m = s.mmap(off as u64, len)?;
-        let mut mm = t.mm.lock();
-        let mut vm = t.space.lock();
-        let at = mm.place(addr, len, fixed)?;
-        if fixed {
-            vm.unmap(at, len);
-            mm.remove(at, at + len);
+        let at = {
+            let mut mm = t.mm.lock();
+            let mut vm = t.space.lock();
+            let at = mm.place(addr, len, fixed)?;
+            if fixed {
+                vm.unmap(at, len);
+                mm.remove(at, at + len);
+            }
+            match &m {
+                Mapping::Device { claim, bar, offset } => {
+                    vm.map_device(at, claim, *bar, *offset, len, perm.write).map_err(|_| EINVAL)?;
+                    mm.add(at, at + len, Perm { write: perm.write, exec: false });
+                }
+                Mapping::KernelFilled(_) => {
+                    vm.map_zeroed(at, len, Perm { write: false, exec: false }).map_err(|_| ENOMEM)?;
+                    mm.add(at, at + len, Perm { write: false, exec: false });
+                }
+            }
+            at
+        };
+        if let Mapping::KernelFilled(owner) = m {
+            owner.mapped(alloc::sync::Arc::downgrade(&t.space), at, len)?;
         }
-        vm.map_device(at, &m.claim, m.bar, m.offset, len, perm.write).map_err(|_| EINVAL)?;
-        mm.add(at, at + len, Perm { write: perm.write, exec: false });
         return Ok(at as isize);
     }
     let node = match &file {

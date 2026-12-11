@@ -10,7 +10,12 @@ pub const MISC_MAJOR: u16 = 10;
 pub const VFIO_MINOR: u16 = 196;
 pub const VFIO_GROUP_MAJOR: u16 = 243;
 
-pub fn open(major: u16, minor: u16) -> Result<Arc<dyn Special>, Errno> {
+pub fn open(t: &crate::process::Thread, major: u16, minor: u16) -> Result<Arc<dyn Special>, Errno> {
+    #[cfg(target_pointer_width = "64")]
+    if crate::binder::is_binder(major, minor) {
+        return crate::binder::open(t, minor);
+    }
+    let _ = t;
     match (major, minor) {
         #[cfg(target_pointer_width = "64")]
         (MISC_MAJOR, VFIO_MINOR) => Ok(crate::vfio::open_container()),
@@ -23,5 +28,8 @@ pub fn open(major: u16, minor: u16) -> Result<Arc<dyn Special>, Errno> {
 /// Creates the device nodes (after the initramfs and /dev exist).
 pub fn populate() {
     #[cfg(target_pointer_width = "64")]
-    crate::vfio::populate();
+    {
+        crate::vfio::populate();
+        crate::binder::populate();
+    }
 }

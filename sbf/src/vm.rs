@@ -332,6 +332,24 @@ impl VmSpace {
         Ok(())
     }
 
+    /// Copies into user memory that the process itself may only read
+    /// (a receive area the kernel fills, as Binder's). The pages must be
+    /// this space's own (not shared, not device registers).
+    pub fn write_kernel(&mut self, va: usize, data: &[u8]) -> Result<(), VmError> {
+        let mut done = 0;
+        while done < data.len() {
+            let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
+            let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
+            let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
+            let Backing::Owned(seg) = &p.backing else { return Err(VmError::PermissionDenied) };
+            let k = (PAGE_SIZE - off).min(data.len() - done);
+            // SAFETY: an owned frame of this space; off + k <= PAGE_SIZE.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), (seg.kaddr() + off) as *mut u8, k) };
+            done += k;
+        }
+        Ok(())
+    }
+
     /// A copy for fork(): private pages are copied, shared pages shared.
     pub fn fork(&self) -> Result<VmSpace, VmError> {
         let mut child = VmSpace::new()?;

@@ -1,0 +1,25 @@
+[package]
+name = "droid"
+description = "Runs Android apps (APKs with DEX bytecode) without Android's userspace: a DEX interpreter with a minimal Java core library and Android API layer"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "droid"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = "0.8"
+
+# A Linux program, not part of the kernel's no_std workspace.
+[workspace]
+
+# droid ships in the initramfs: keep it small.
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true

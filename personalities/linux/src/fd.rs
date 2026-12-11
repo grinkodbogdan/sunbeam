@@ -67,10 +67,17 @@ pub trait Special: Send + Sync {
 
 /// What an mmap of a special file maps.
 #[cfg(target_pointer_width = "64")]
-pub struct Mapping {
-    pub claim: Arc<sbf::pci::PciClaim>,
-    pub bar: usize,
-    pub offset: usize,
+pub enum Mapping {
+    /// Registers of a claimed PCI function (VFIO).
+    Device { claim: Arc<sbf::pci::PciClaim>, bar: usize, offset: usize },
+    /// Fresh pages the process may only read and the kernel fills (a
+    /// Binder receive area); the owner is told where they went.
+    KernelFilled(Arc<dyn KernelFilled>),
+}
+
+#[cfg(target_pointer_width = "64")]
+pub trait KernelFilled: Send + Sync {
+    fn mapped(&self, space: alloc::sync::Weak<SpinLock<sbf::vm::VmSpace>>, at: usize, len: usize) -> Result<(), Errno>;
 }
 #[cfg(target_pointer_width = "32")]
 #[allow(dead_code)]
@@ -139,7 +146,22 @@ impl Default for FdTable {
     }
 }
 
+/// A reference to a descriptor table that does not keep it alive (for
+/// kernel objects reachable from the table itself, like Binder state).
+#[derive(Clone)]
+pub struct WeakFdTable(alloc::sync::Weak<SpinLock<Slots>>);
+
+impl WeakFdTable {
+    pub fn upgrade(&self) -> Option<FdTable> {
+        self.0.upgrade().map(|slots| FdTable { slots })
+    }
+}
+
 impl FdTable {
+    pub fn downgrade(&self) -> WeakFdTable {
+        WeakFdTable(Arc::downgrade(&self.slots))
+    }
+
     /// An independent copy referring to the same open files.
     pub fn fork(&self) -> FdTable {
         FdTable { slots: Arc::new(SpinLock::new(self.slots.lock().clone())) }

@@ -281,7 +281,7 @@ impl Special for Device {
         if bar.kind == BarKind::Io || at as usize + len > bar.size as usize {
             return Err(EINVAL);
         }
-        Ok(Mapping { claim: self.claim.clone(), bar: index, offset: at as usize })
+        Ok(Mapping::Device { claim: self.claim.clone(), bar: index, offset: at as usize })
     }
 
     fn ioctl(&self, t: &mut Thread, req: usize, arg: usize) -> Result<isize, Errno> {

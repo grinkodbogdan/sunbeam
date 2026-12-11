@@ -66,7 +66,7 @@ KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android
 
 all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
 
@@ -168,11 +168,20 @@ test-all: all-arches
 	for a in x86_64 riscv64 aarch64 cortex-m riscv32 esp32s3; do python3 tools/qemu_test.py --arch $$a || exit 1; done
 	python3 tools/esp32c3_test.py
 	python3 tools/port_drivers_test.py
+	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a test-android || exit 1; done
 	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel && \
 	    sh tools/mkinitramfs.sh $$a && python3 tools/linux_test.py --arch $$a || exit 1; done
 	for a in $(MICRO_LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a LINUX=1 kernel && \
 	    sh tools/build-micro-userland.sh && sh tools/mkinitramfs.sh $$a && \
 	    python3 tools/micro_linux_test.py --arch $$a || exit 1; done
+
+# Android: droid and the test APKs (toolchains downloaded once, pinned).
+android:
+	sh tools/build-android.sh $(ARCH)
+	ANDROID=1 sh tools/mkinitramfs.sh $(ARCH)
+
+test-android: kernel android
+	python3 tools/android_test.py --arch $(ARCH)
 
 # Foreign drivers: Linux's own drivers in a process (LKL), over /dev/vfio.
 # The first build compiles Linux (about 30 minutes on 2 cores).

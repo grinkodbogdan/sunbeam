@@ -142,6 +142,8 @@ check(edu is not None and int(edu.group(2)) > 0 and int(edu.group(3), 16) != 0 a
       "PCI enumeration: edu device found, 1 MiB BAR assigned, interrupt routed", out)
 out_vfio = sh("vfio-test 0000:00:05.0 | grep -v '^vfio: ok'", 60)
 check("vfio: all checks passed" in out_vfio, "VFIO: a PCI device driven from user space (BAR, config, INTx; no DMA)", out_vfio)
+out_binder = sh("binder-test", 60)
+check("binder: ok" in out_binder, "Binder: context manager, transactions, objects to handles, fd passing, death notification", out_binder)
 counts = re.findall(r"^(\d+)$", out, re.M)
 check(len(counts) == 2 and counts[0] == counts[1] and int(counts[0]) >= 2, "/sys/bus/pci and /proc/bus/pci agree", out)
 out = sh("ps")
