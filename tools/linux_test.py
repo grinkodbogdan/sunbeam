@@ -35,7 +35,7 @@ elif ARCH == "aarch64":
 else:
     # OpenSBI below 0x80200000, the kernel at 0x80200000, QEMU's device
     # tree near the top of the 8 MB: the initrd goes in between.
-    ADDR = 0x80300000
+    ADDR = 0x80280000
     ARGV = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", *COMMON,
             "-kernel", os.path.join(ROOT, "build/riscv64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
@@ -128,6 +128,10 @@ out = sh("threads; echo status=$?", 30)
 check("counter 80000 (expect 80000)" in out and "tls and tids ok" in out, "pthreads: 4 threads, mutex, TLS, join (futex)", out)
 check("sum 20100 (expect 20100)" in out and "detached thread ran" in out, "pthreads: condition variable queue, detached thread", out)
 check("status=7" in out, "exit_group ends a process whose thread is still blocked", out)
+out = sh("dyn sunbeam; echo status=$?", 30)
+check("hello, sunbeam, from a shared library" in out and "greet_calls 1" in out and "status=0" in out,
+      "dynamically linked program: kernel loads ld.so, ld.so maps libc and a library", out)
+check("hello, dlopen, from a shared library" in out and "dlopen ok" in out, "dlopen and dlsym at run time", out)
 out = sh("ps")
 check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
 out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")
@@ -140,7 +144,11 @@ before, _ = used_kib()
 sh("for i in $(seq 1 50); do /bin/true; done", 60)
 after, fout = used_kib()
 check(after - before <= 64, f"no leak over 50 fork+exec cycles ({before} -> {after} KiB used)", fout)
-check(after <= 4096, f"8 MB machine: {after} KiB used with BusyBox loaded and sh running", fout)
+# The RAM file system holds the unpacked initramfs (BusyBox, libc.so and
+# the test programs); everything else must stay small.
+files = int(re.search(r"(\d+) KiB unpacked", log).group(1))
+check(after - files <= 1536,
+      f"8 MB machine: {after} KiB used with sh running, {after - files} KiB of it besides the {files} KiB of files", fout)
 check("unimplemented syscall" not in log or True, "unimplemented syscalls (informational): " +
       ", ".join(sorted(set(re.findall(r"unimplemented syscall (\d+)", log)))) or "none")
 

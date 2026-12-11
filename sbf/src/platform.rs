@@ -296,10 +296,14 @@ pub fn claim(index: usize) -> Result<Device, ClaimError> {
 }
 
 /// The initial RAM disk the boot loader provided. Its frames stay
-/// reserved until [`Initrd::release`].
+/// reserved until [`Initrd::release`], or [`Initrd::release_below`] for
+/// the part already consumed.
 pub struct Initrd {
     phys: usize,
     len: usize,
+    /// Physical address below which frames were handed back (page
+    /// aligned once anything was released; `phys` before).
+    kept_from: usize,
 }
 
 impl Initrd {
@@ -311,16 +315,34 @@ impl Initrd {
         self.len == 0
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        // SAFETY: the range was loaded by the boot loader, is reserved in
-        // the frame allocator (nobody else owns it) and stays so until
-        // release(), which consumes self and so ends this borrow.
-        unsafe { core::slice::from_raw_parts(crate::mem::phys_to_virt(self.phys) as *const u8, self.len) }
+    /// The bytes from offset `off` to the end, or None if `off` is in a
+    /// part already released.
+    pub fn bytes_from(&self, off: usize) -> Option<&[u8]> {
+        if off > self.len || self.phys + off < self.kept_from {
+            return None;
+        }
+        // SAFETY: [phys + off, phys + len) is at or above kept_from, so it
+        // is still reserved in the frame allocator (nobody else owns it)
+        // and stays so until release_below/release, which take self
+        // mutably or by value and so end this borrow first.
+        Some(unsafe { core::slice::from_raw_parts(crate::mem::phys_to_virt(self.phys + off) as *const u8, self.len - off) })
     }
 
-    /// Returns the RAM disk's frames to the allocator.
+    /// Hands back the whole frames below offset `off` (consumed input),
+    /// so unpacking needs about one archive's worth of memory, not two.
+    pub fn release_below(&mut self, off: usize) {
+        let page = crate::mem::frame::FRAME_SIZE;
+        let start = self.kept_from.max(self.phys.next_multiple_of(page));
+        let end = (self.phys + off.min(self.len)) / page * page;
+        if end > start {
+            crate::mem::frame::unreserve(start as u64, end as u64);
+            self.kept_from = end;
+        }
+    }
+
+    /// Returns the rest of the RAM disk's frames to the allocator.
     pub fn release(self) {
-        crate::mem::frame::unreserve(self.phys as u64, (self.phys + self.len) as u64);
+        crate::mem::frame::unreserve(self.kept_from.max(self.phys) as u64, (self.phys + self.len) as u64);
     }
 }
 
@@ -338,5 +360,5 @@ pub fn take_initrd() -> Option<Initrd> {
         crate::kprintln!("[sbf] initrd {:#x}..{:#x} is not in usable RAM: ignored", start, end);
         return None;
     }
-    Some(Initrd { phys: start as usize, len: (end - start) as usize })
+    Some(Initrd { phys: start as usize, len: (end - start) as usize, kept_from: start as usize })
 }

@@ -43,7 +43,9 @@ jobs:
             build/deps/dl
             build/riscv32/musl
             build/riscv32/busybox
-          key: micro-userland-${{ hashFiles('tools/build-micro-userland.sh', 'tools/rv32-musl-cc', 'userspace/micro/busybox.config', 'userspace/musl/*') }}
+            build/aarch64/musl
+            build/riscv64/musl
+          key: micro-userland-${{ hashFiles('tools/build-micro-userland.sh', 'tools/build-musl.sh', 'tools/rv32-musl-cc', 'userspace/micro/busybox.config', 'userspace/musl/*') }}
 
       # 1.100: earlier releases cannot build Xtensa (the esp32s3 target's
       # data layout disagrees with their LLVM).

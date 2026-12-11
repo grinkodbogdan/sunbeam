@@ -7,8 +7,12 @@
 //! (`load_nommu`), the program must be position-independent (static-PIE):
 //! the whole image, its stack and the signal trampoline go into one
 //! region at whatever address the kernel finds, and the program relocates
-//! itself (as musl's rcrt1 does). Dynamically linked programs (PT_INTERP)
-//! are not supported yet.
+//! itself (as musl's rcrt1 does).
+//!
+//! A dynamically linked program (PT_INTERP, MMU targets) gets its
+//! interpreter (ld.so) loaded too, in the mmap area: execution starts
+//! there, with AT_BASE, AT_ENTRY and AT_PHDR telling it where everything
+//! is. The interpreter then maps the libraries itself with mmap.
 
 use crate::mm::{page_down, page_up, Mm};
 use alloc::string::{String, ToString};
@@ -39,7 +43,10 @@ const PT_PHDR: u32 = 6;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 #[cfg(target_pointer_width = "64")]
-const PIE_BASE: usize = 0x5555_5555_4000;
+/// Where a position-independent program goes: two thirds up the user
+/// half, as on Linux (0x5555_5555_4000 on x86-64).
+#[cfg(target_pointer_width = "64")]
+const PIE_BASE: usize = (sbf::vm::USER_TOP / 3 * 2) & !(0x10_0000 - 1);
 /// ELFCLASS64 or ELFCLASS32: the native word size.
 const CLASS: u8 = if usize::BITS == 64 { 2 } else { 1 };
 const WORD: usize = core::mem::size_of::<usize>();
@@ -124,10 +131,7 @@ fn parse(path: &str, node: &Inode, head: &[u8]) -> Result<Elf, Errno> {
             }
         })
         .collect();
-    if phdrs.iter().any(|p| p.kind == PT_INTERP) {
-        sbf::kprintln!("[linux] {}: dynamically linked programs are not supported yet", path);
-        return Err(ENOEXEC);
-    }
+    let _ = path;
     Ok(Elf { etype, entry, phoff, phentsize, phdrs })
 }
 
@@ -173,48 +177,53 @@ pub fn load(path: &str, argv: &[String], envp: &[String], depth: u32) -> Result<
     load_mmu(path, &node, elf, argv, envp, name)
 }
 
+/// The file's frames (shared program text); a file written at run time
+/// gets a one-off copy.
 #[cfg(target_pointer_width = "64")]
-fn load_mmu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String], name: String) -> Result<Image, Errno> {
-    let Elf { etype, entry, phoff, phentsize, phdrs } = elf;
-    let phnum = phdrs.len();
-    let bias = if etype == ET_DYN { PIE_BASE } else { 0 };
-
-    // Program text is shared from the file's frames; a file written at run
-    // time gets a one-off frame copy.
-    let frames: Arc<SharedFrames> = match node.frames() {
-        Some(f) => f,
+fn file_frames(node: &Inode) -> Result<Arc<SharedFrames>, Errno> {
+    match node.frames() {
+        Some(f) => Ok(f),
         None => {
             let mut all = vec![0u8; node.size() as usize];
             node.read_at(0, &mut all)?;
-            SharedFrames::from_bytes(&all).map_err(vm_err)?
+            SharedFrames::from_bytes(&all).map_err(vm_err)
         }
-    };
+    }
+}
 
-    let mut space = VmSpace::new().map_err(vm_err)?;
-    let mut max_end = 0usize;
-    let mut phdr_addr = 0usize;
-    let mut areas: Vec<(usize, usize, Perm)> = Vec::new();
-    for p in phdrs.iter().filter(|p| p.kind == PT_LOAD && p.memsz > 0) {
+/// What mapping an ELF file's segments produced.
+#[cfg(target_pointer_width = "64")]
+struct Mapped {
+    end: usize,
+    phdr: usize,
+    areas: Vec<(usize, usize, Perm)>,
+}
+
+/// Maps the PT_LOAD segments of an ELF file at `bias`.
+#[cfg(target_pointer_width = "64")]
+fn map_segments(space: &mut VmSpace, frames: &Arc<SharedFrames>, elf: &Elf, bias: usize) -> Result<Mapped, Errno> {
+    let mut m = Mapped { end: 0, phdr: 0, areas: Vec::new() };
+    for p in elf.phdrs.iter().filter(|p| p.kind == PT_LOAD && p.memsz > 0) {
         if p.offset % PAGE_SIZE != p.vaddr % PAGE_SIZE || p.filesz > p.memsz {
             return Err(ENOEXEC);
         }
         let va = p.vaddr.checked_add(bias).ok_or(ENOEXEC)?;
         let perm = Perm { write: p.flags & 2 != 0, exec: p.flags & 1 != 0 };
         let start = page_down(va);
-        let end = page_up(va + p.memsz);
-        if end > crate::mm::STACK_TOP / 2 {
+        let end = page_up(va.checked_add(p.memsz).ok_or(ENOEXEC)?);
+        if end > crate::mm::STACK_TOP - crate::mm::STACK_SIZE {
             return Err(ENOEXEC);
         }
         if p.offset == 0 {
-            phdr_addr = va + phoff;
+            m.phdr = va + elf.phoff;
         }
-        max_end = max_end.max(end);
-        areas.push((start, end, perm));
+        m.end = m.end.max(end);
+        m.areas.push((start, end, perm));
         if !perm.write {
             let file_page = p.offset / PAGE_SIZE;
             let pages = (page_up(va + p.filesz) - start) / PAGE_SIZE;
             let pages = pages.min(frames.pages().saturating_sub(file_page));
-            space.map_shared(start, &frames, file_page, pages, perm).map_err(vm_err)?;
+            space.map_shared(start, frames, file_page, pages, perm).map_err(vm_err)?;
             let tail = start + pages * PAGE_SIZE;
             if end > tail {
                 space.map_zeroed(tail, end - tail, perm).map_err(vm_err)?;
@@ -246,29 +255,82 @@ fn load_mmu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String]
             space.write(va + p.filesz, &z).map_err(vm_err)?;
         }
     }
-    if let Some(p) = phdrs.iter().find(|p| p.kind == PT_PHDR) {
-        phdr_addr = p.vaddr + bias;
+    if let Some(p) = elf.phdrs.iter().find(|p| p.kind == PT_PHDR) {
+        m.phdr = p.vaddr + bias;
     }
+    Ok(m)
+}
 
-    let mut mm = Mm::new(max_end);
-    for (s, e, p) in areas {
+/// The interpreter path a dynamically linked program names, if any.
+#[cfg(target_pointer_width = "64")]
+fn interp_path(node: &Inode, elf: &Elf) -> Result<Option<String>, Errno> {
+    let Some(p) = elf.phdrs.iter().find(|p| p.kind == PT_INTERP) else { return Ok(None) };
+    if p.filesz == 0 || p.filesz > 256 {
+        return Err(ENOEXEC);
+    }
+    let mut b = vec![0u8; p.filesz];
+    node.read_at(p.offset as u64, &mut b)?;
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    let s = core::str::from_utf8(&b[..end]).map_err(|_| ENOEXEC)?;
+    Ok(Some(s.to_string()))
+}
+
+#[cfg(target_pointer_width = "64")]
+fn load_mmu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String], name: String) -> Result<Image, Errno> {
+    let bias = if elf.etype == ET_DYN { PIE_BASE } else { 0 };
+    let interp = interp_path(node, &elf)?;
+    let mut space = VmSpace::new().map_err(vm_err)?;
+    let main = map_segments(&mut space, &file_frames(node)?, &elf, bias)?;
+    let mut mm = Mm::new(main.end);
+    for (s, e, p) in main.areas {
         mm.remove(s, e);
         mm.add(s, e, p);
     }
+    let program_entry = elf.entry + bias;
+
+    // ld.so: ET_DYN, placed in the mmap area like any library.
+    let (start_pc, interp_base) = match interp {
+        None => (program_entry, 0),
+        Some(ipath) => {
+            let inode = vfs::lookup(&ipath, true).inspect_err(|_| {
+                sbf::kprintln!("[linux] {}: interpreter {} not found", path, ipath);
+            })?;
+            let mut head = [0u8; 256];
+            let n = inode.read_at(0, &mut head)?;
+            let ielf = parse(&ipath, &inode, &head[..n])?;
+            if ielf.etype != ET_DYN || ielf.phdrs.iter().any(|p| p.kind == PT_INTERP) {
+                return Err(ELIBBAD);
+            }
+            let loads = ielf.phdrs.iter().filter(|p| p.kind == PT_LOAD && p.memsz > 0);
+            let lo = loads.clone().map(|p| page_down(p.vaddr)).min().ok_or(ELIBBAD)?;
+            let hi = loads.map(|p| page_up(p.vaddr + p.memsz)).max().ok_or(ELIBBAD)?;
+            let base = mm.place(0, hi - lo, false)? - lo;
+            let im = map_segments(&mut space, &file_frames(&inode)?, &ielf, base)?;
+            for (s, e, p) in im.areas {
+                mm.add(s, e, p);
+            }
+            (ielf.entry + base, base)
+        }
+    };
+
     let top = crate::mm::STACK_TOP;
-    let st = stack_layout(top, argv, envp, path, phdr_addr, phentsize, phnum, entry + bias)?;
+    let st = stack_layout(top, argv, envp, path, main.phdr, elf.phentsize, elf.phdrs.len(), program_entry, interp_base)?;
     let low = page_down(st.sp);
     space.map_zeroed(low, top - low, Perm::RW).map_err(vm_err)?;
     crate::abi::map_sigpage(&mut space).map_err(vm_err)?;
     space.write(st.sp, &st.table).map_err(vm_err)?;
     space.write(st.strings_at, &st.strings).map_err(vm_err)?;
-    Ok(Image { space, ctx: UserContext::new(entry + bias, st.sp), mm, name, exe: path.to_string() })
+    Ok(Image { space, ctx: UserContext::new(start_pc, st.sp), mm, name, exe: path.to_string() })
 }
 
 /// Without an MMU: one region holds the image (at its link-time layout,
 /// shifted), the signal trampoline, and the stack on top.
 #[cfg(target_pointer_width = "32")]
 fn load_nommu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[String], name: String) -> Result<Image, Errno> {
+    if elf.phdrs.iter().any(|p| p.kind == PT_INTERP) {
+        sbf::kprintln!("[linux] {}: dynamically linked programs need an MMU", path);
+        return Err(ENOEXEC);
+    }
     const PT_GNU_STACK: u32 = 0x6474_e551;
     if elf.etype != ET_DYN {
         sbf::kprintln!("[linux] {}: not position-independent (link with -static-pie): no MMU to place it", path);
@@ -312,7 +374,7 @@ fn load_nommu(path: &str, node: &Inode, elf: Elf, argv: &[String], envp: &[Strin
         None => loads.iter().find(|p| p.offset == 0).map_or(0, |p| base + p.vaddr + elf.phoff),
     };
     let top = region + total;
-    let st = stack_layout(top, argv, envp, path, phdr_addr, elf.phentsize, elf.phdrs.len(), base + elf.entry)?;
+    let st = stack_layout(top, argv, envp, path, phdr_addr, elf.phentsize, elf.phdrs.len(), base + elf.entry, 0)?;
     if st.sp < region + page_up(image_len) {
         return Err(E2BIG);
     }
@@ -355,6 +417,7 @@ fn stack_layout(
     phent: usize,
     phnum: usize,
     entry: usize,
+    interp_base: usize,
 ) -> Result<StackImage, Errno> {
     let strings: usize = argv.iter().chain(envp).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1 + 7 + 16;
     if strings > 128 * 1024 {
@@ -384,7 +447,7 @@ fn stack_layout(
         (4, phent),
         (5, phnum),
         (6, PAGE_SIZE),
-        (7, 0),
+        (7, interp_base),
         (8, 0),
         (9, entry),
         (11, 0),

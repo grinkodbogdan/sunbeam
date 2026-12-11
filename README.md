@@ -33,18 +33,28 @@ Mem:           7672        3044        4628
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl and glibc programs, including POSIX threads |
 | Fast boot on QEMU | **20–22 ms** from kernel entry to the first user instruction on all three, initramfs unpack included |
 
-`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 21
+`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 23
 checks on each, including a pthreads program (musl on x86-64, glibc on
-AArch64 and RV64) and no memory growth over 50 fork+exec cycles.
-With BusyBox loaded and `sh` running, 3.0 MB (x86-64), 3.2 MB (AArch64)
-and 3.3 MB (RV64) of the 8 MB are in use. No unimplemented syscall is
-hit in the test session.
+AArch64 and RV64), a dynamically linked program with its own shared
+library and `dlopen` (musl's ld.so), and no memory growth over 50
+fork+exec cycles. With `sh` running, under 1.2 MB of the 8 MB is in use
+besides the files of the RAM file system (2.8–3.4 MB: BusyBox, libc.so
+and the test programs). No unimplemented syscall is hit in the test
+session.
 
 What the personality provides (`personalities/linux`, ~3,200 lines, no
 `unsafe`):
 
-* **Processes:** fork/vfork/clone, execve (static ELF, static-PIE, `#!`
-  scripts), wait4, process groups and sessions.
+* **Processes:** fork/vfork/clone, execve (static ELF, static-PIE,
+  dynamically linked ELF, `#!` scripts), wait4, process groups and
+  sessions.
+* **Dynamic linking:** for a program with PT_INTERP the kernel also
+  loads the interpreter (ld.so) into the mmap area and starts there,
+  with AT_BASE, AT_ENTRY and AT_PHDR; ld.so maps libc and the other
+  libraries with ordinary file mmap (read-only parts shared from the
+  RAM file system's frames). Tested with musl's ld.so; glibc's works the
+  same way but its libc.so.6 (1.7 MB) does not fit the 8 MB test
+  machine alongside BusyBox.
 * **Threads:** clone with CLONE_VM/CLONE_THREAD shares the address space,
   mappings and (with CLONE_FILES) the descriptor table; TLS, set/clear
   child tid, gettid, tkill/tgkill. Futexes (wait, wake, bitsets,
@@ -197,6 +207,7 @@ tools/check_tcb.py       build gate: no unsafe outside SBF, every unsafe justifi
 tools/qemu_test.py       boot test, any target
 tools/linux_test.py      BusyBox test (MMU targets); micro_linux_test.py: RV32 no-MMU
 tools/build-micro-userland.sh, rv32-musl-cc   musl + NOMMU BusyBox for RV32
+tools/build-musl.sh      musl (static and libc.so) for AArch64/RV64 test programs
 docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
@@ -240,7 +251,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | Trusted core, safe services, boot to shell on x86-64 | done |
 | RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
-| Linux programs (user mode, syscalls, file system, threads) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
+| Linux programs (user mode, syscalls, file system, threads, dynamic linking) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
@@ -261,8 +272,8 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 ## Next steps
 
-1. Dynamic linking (ld.so), per-thread signal masks and delivery, and
-   more of /proc and /dev.
+1. Per-thread signal masks and delivery, execve from a multithreaded
+   process, and more of /proc and /dev.
 2. Machine-checked proofs: the frame allocator and page tables first.
 3. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;
    MPU/PMP stack guards, tickless idle. Micro Linux personality on Cortex-M (unprivileged Thread mode,

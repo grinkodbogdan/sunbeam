@@ -56,9 +56,20 @@ pub fn start() -> bool {
 
     let Some(initrd) = platform::take_initrd() else { return false };
     let t = sbf::time::Instant::now();
-    let unpacked = vfs::cpio::unpack(initrd.bytes());
     let size = initrd.len();
-    initrd.release();
+    // The archive's frames are handed back as unpacking passes them.
+    struct Archive(platform::Initrd);
+    impl vfs::cpio::Source for Archive {
+        fn from(&self, off: usize) -> Option<&[u8]> {
+            self.0.bytes_from(off)
+        }
+        fn consumed(&mut self, off: usize) {
+            self.0.release_below(off);
+        }
+    }
+    let mut archive = Archive(initrd);
+    let unpacked = vfs::cpio::unpack(&mut archive);
+    archive.0.release();
     match unpacked {
         Ok((files, bytes)) => kprintln!(
             "[linux] initramfs: {} entries, {} KiB unpacked in {} ms ({} KiB archive freed)",

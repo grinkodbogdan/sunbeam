@@ -14,11 +14,27 @@ fn align4(x: usize) -> usize {
     (x + 3) & !3
 }
 
-/// Unpacks `data` into the root file system; returns (files, bytes).
-pub fn unpack(data: &[u8]) -> Result<(usize, usize)> {
+/// Where an archive comes from: read at an offset, and told when
+/// everything before an offset has been consumed (so it can be freed).
+pub trait Source {
+    /// The bytes from `off` on.
+    fn from(&self, off: usize) -> Option<&[u8]>;
+    fn consumed(&mut self, _off: usize) {}
+}
+
+impl Source for &[u8] {
+    fn from(&self, off: usize) -> Option<&[u8]> {
+        self.get(off..)
+    }
+}
+
+/// Unpacks the archive into the root file system; returns (files, bytes).
+pub fn unpack(src: &mut dyn Source) -> Result<(usize, usize)> {
     let (mut off, mut files, mut bytes) = (0usize, 0usize, 0usize);
     loop {
-        let hdr = data.get(off..off + 110).ok_or(EINVAL)?;
+        src.consumed(off);
+        let data = src.from(off).ok_or(EINVAL)?;
+        let hdr = data.get(..110).ok_or(EINVAL)?;
         if &hdr[..6] != b"070701" && &hdr[..6] != b"070702" {
             return Err(EINVAL);
         }
@@ -26,16 +42,18 @@ pub fn unpack(data: &[u8]) -> Result<(usize, usize)> {
         let mode = field(1)?;
         let size = field(6)? as usize;
         let namesize = field(11)? as usize;
-        let name_bytes = data.get(off + 110..off + 110 + namesize).ok_or(EINVAL)?;
+        let name_bytes = data.get(110..110 + namesize).ok_or(EINVAL)?;
         let name = core::str::from_utf8(name_bytes.strip_suffix(&[0]).unwrap_or(name_bytes)).map_err(|_| EINVAL)?;
-        let body_off = align4(off + 110 + namesize);
+        // Offsets inside the archive are 4-aligned from its start.
+        let body_off = align4(off + 110 + namesize) - off;
         let body = data.get(body_off..body_off + size).ok_or(EINVAL)?;
-        off = align4(body_off + size);
+        let next = align4(off + body_off + size);
         if name == "TRAILER!!!" {
             return Ok((files, bytes));
         }
         let path = name.trim_start_matches("./").trim_start_matches('/');
         if path.is_empty() || path == "." {
+            off = next;
             continue;
         }
         let abs = alloc::format!("/{}", path);
@@ -54,8 +72,12 @@ pub fn unpack(data: &[u8]) -> Result<(usize, usize)> {
                 let (dir, leaf) = lookup_parent(&abs)?;
                 dir.link(&leaf, Inode::new_symlink(target))?;
             }
-            _ => continue, // device nodes etc. are created by populate_dev
+            _ => {
+                off = next;
+                continue; // device nodes etc. are created by populate_dev
+            }
         }
         files += 1;
+        off = next;
     }
 }

@@ -96,8 +96,28 @@ for app in sh ash ls cat echo mkdir rmdir rm cp mv ln pwd uname env sleep wc hea
            clear more vi which du df id whoami hostname dmesg sync; do
     ln -s busybox "$STAGE/bin/$app"
 done
-$CC -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
+# musl for hello (static) and the dynamic-linking test; the pthreads test
+# uses the distribution's C library ($CC: musl on x86-64, glibc on the
+# others), so both libcs' thread code runs.
+case "$ARCH" in
+x86_64)
+    DYNCC="musl-gcc"
+    LIBC_SO=/lib/x86_64-linux-musl/libc.so
+    ;;
+*)
+    sh "$ROOT/tools/build-musl.sh" "$ARCH"
+    DYNCC="env REALGCC=$ARCH-linux-gnu-gcc $ROOT/build/$ARCH/musl/bin/musl-gcc"
+    LIBC_SO=$ROOT/build/$ARCH/musl/lib/libc.so
+    ;;
+esac
+$DYNCC -static -O2 -s -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
 $CC -pthread -o "$STAGE/bin/threads" "$ROOT/userspace/threads.c"
+# Dynamic linking: musl's ld.so (which is also its libc.so), a shared
+# library of our own, and a program using both (and dlopen).
+mkdir -p "$STAGE/lib"
+cp "$LIBC_SO" "$STAGE/lib/ld-musl-$ARCH.so.1"
+$DYNCC -O2 -s -shared -fPIC -o "$STAGE/lib/libgreet.so" "$ROOT/userspace/dyn/greet.c"
+$DYNCC -O2 -s -o "$STAGE/bin/dyn" "$ROOT/userspace/dyn/dyn.c" -L"$STAGE/lib" -lgreet
 cat > "$STAGE/etc/motd" <<'MOTD'
 Welcome to Sunbeam: a framekernel running unmodified Linux programs.
 MOTD
