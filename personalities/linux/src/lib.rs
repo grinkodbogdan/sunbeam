@@ -1,7 +1,14 @@
 //! Linux personality (UNTRUSTED, compiler-confined; PERS-1).
 //!
-//! Runs unmodified, statically linked x86-64 and AArch64 Linux programs on top of
-//! SBF's `VmSpace` and `user::run`. Each Linux process is one kernel task
+//! Runs unmodified, statically linked Linux programs on top of SBF's
+//! `VmSpace` and `user::run`: x86-64, AArch64 and RISC-V RV64 with an MMU,
+//! and RISC-V RV32 on Sunbeam-M without one (the micro personality).
+//!
+//! `target_pointer_width = "32"` selects the micro (no-MMU) variant: every
+//! Sunbeam-M target is 32-bit without an MMU, every MMU target 64-bit.
+//! Without an MMU, processes live in kernel-chosen regions at physical
+//! addresses, programs must be position-independent (static-PIE ELF32),
+//! there is vfork but no fork, and mmap hands out whole regions. Each Linux process is one kernel task
 //! whose closure owns the address space and register context and loops
 //! around `user::run`, dispatching system calls.
 //!
@@ -14,28 +21,31 @@
 
 extern crate alloc;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod abi;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod elf;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod fd;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")), target_pointer_width = "64"))]
 mod mm;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")), target_pointer_width = "32"))]
+#[path = "mm_nommu.rs"]
+mod mm;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod process;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod procfs;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod signal;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod syscall;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod tty;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
 /// Returns false when there is no initramfs (the kernel shell runs instead).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 pub fn start() -> bool {
     use alloc::string::{String, ToString};
     use alloc::vec;
@@ -94,7 +104,7 @@ pub fn start() -> bool {
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro"))))]
 pub fn start() -> bool {
     false
 }

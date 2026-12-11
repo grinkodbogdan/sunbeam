@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: arm64 and riscv64 package source (BusyBox for those initramfs images)
+      - name: arm64 and riscv64 package sources (BusyBox for the AArch64 and RV64 initramfs)
         run: |
           sudo dpkg --add-architecture arm64
           sudo dpkg --add-architecture riscv64
@@ -24,16 +24,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc \
             lld binutils busybox-static musl-tools cpio python3-pip \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+            libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            gcc-riscv64-unknown-elf curl bzip2
 
-      - name: Rust 1.97 with rust-src (core is built from source)
+      - name: Cache Espressif's Xtensa binutils and QEMU (pinned, checksummed)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/deps/xtensa-esp-elf
+            build/deps/qemu-esp
+          key: xtensa-tools-${{ hashFiles('tools/get-xtensa-tools.sh') }}
+
+      - name: Cache musl and BusyBox for the micro (no-MMU) initramfs
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/deps/dl
+            build/riscv32/musl
+            build/riscv32/busybox
+          key: micro-userland-${{ hashFiles('tools/build-micro-userland.sh', 'tools/rv32-musl-cc', 'userspace/micro/busybox.config', 'userspace/musl/*') }}
+
+      # 1.100: earlier releases cannot build Xtensa (the esp32s3 target's
+      # data layout disagrees with their LLVM).
+      - name: Rust 1.100 with rust-src (core is built from source)
         run: |
-          rustup toolchain install 1.97.0 --profile minimal --component rust-src
-          rustup default 1.97.0
+          rustup toolchain install 1.100.0 --profile minimal --component rust-src
+          rustup default 1.100.0
 
       - name: Python model for the ESP32-C3 test
         run: pip install --break-system-packages unicorn
 
-      - name: ARCH-1 / FW-2 gate, all six targets, Linux personality on x86-64, AArch64 and RISC-V
+      - name: ARCH-1 / FW-2 gate, all seven targets, Linux personality on x86-64, AArch64, RV64 and RV32 (no MMU)
         run: make test-all

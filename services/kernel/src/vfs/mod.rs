@@ -327,10 +327,17 @@ pub fn normalize(cwd: &str, path: &str) -> String {
 /// Resolves an absolute path. Follows symlinks in every component and,
 /// if `follow` is set, in the last one too.
 pub fn lookup(path: &str, follow: bool) -> Result<Arc<Inode>> {
-    lookup_depth(path, follow, 0)
+    resolve(path, follow, 0).map(|(node, _)| node)
 }
 
-fn lookup_depth(path: &str, follow: bool, depth: u32) -> Result<Arc<Inode>> {
+/// The canonical form of an absolute path: every symlink resolved, as
+/// realpath(3) gives it.
+pub fn realpath(path: &str) -> Result<String> {
+    resolve(path, true, 0).map(|(_, p)| p)
+}
+
+/// Walks an absolute path; returns the node and the path it resolved to.
+fn resolve(path: &str, follow: bool, depth: u32) -> Result<(Arc<Inode>, String)> {
     if depth > 8 {
         return Err(ELOOP);
     }
@@ -347,7 +354,7 @@ fn lookup_depth(path: &str, follow: bool, depth: u32) -> Result<Arc<Inode>> {
                 rest.push('/');
                 rest.push_str(r);
             }
-            return lookup_depth(&normalize("/", &rest), follow, depth + 1);
+            return resolve(&normalize("/", &rest), follow, depth + 1);
         }
         if !walked.ends_with('/') {
             walked.push('/');
@@ -355,7 +362,7 @@ fn lookup_depth(path: &str, follow: bool, depth: u32) -> Result<Arc<Inode>> {
         walked.push_str(c);
         node = next;
     }
-    Ok(node)
+    Ok((node, walked))
 }
 
 /// Parent directory and final name of an absolute path.

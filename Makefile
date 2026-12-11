@@ -5,8 +5,11 @@
 #   make ARCH=aarch64    phones/ARM boards (EL1)    -> build/aarch64/sunbeam
 #   make ARCH=cortex-m   Sunbeam-M, Cortex-M4 MCU     -> build/cortex-m/sunbeam
 #   make ARCH=riscv32    Sunbeam-M, RISC-V RV32 MCU   -> build/riscv32/sunbeam
+#                        (`make ARCH=riscv32 linux`: micro Linux personality, no MMU)
 #   make ARCH=esp32c3    Sunbeam-M, ESP32-C3 boards   -> build/esp32c3/sunbeam + flash image
 #                        (XIAO ESP32C3, DevKitM-1, ...; flash with espflash)
+#   make ARCH=esp32s3    Sunbeam-M, ESP32-S3 boards   -> build/esp32s3/sunbeam (Xtensa)
+#                        (XIAO ESP32S3, WROOM-1 N16R8, ...; needs tools/get-xtensa-tools.sh)
 #   make all-arches / make test-all
 #
 # core/alloc are built from source (-Z build-std, via RUSTC_BOOTSTRAP on a
@@ -21,37 +24,70 @@ TARGET_cortex-m := thumbv7em-none-eabi
 TARGET_riscv32  := riscv32imac-unknown-none-elf
 TARGET_esp32c3  := riscv32imc-unknown-none-elf
 FEATURES_esp32c3 := --features sbf/esp32c3
+TARGET_esp32s3  := xtensa-esp32s3-none-elf
 TARGET := $(TARGET_$(ARCH))
 ifeq ($(TARGET),)
 $(error unknown ARCH '$(ARCH)')
 endif
 
-ARCHES  := x86_64 riscv64 aarch64 cortex-m riscv32 esp32c3
+ARCHES  := x86_64 riscv64 aarch64 cortex-m riscv32 esp32c3 esp32s3
 OUT     := build/$(ARCH)
-KERNEL  := target/$(ARCH)/$(TARGET)/release/sunbeam
+LINUX_ARCHES := x86_64 aarch64 riscv64
+# Sunbeam-M targets with the micro Linux personality (no MMU). It is
+# opt-in, LINUX=1, because it adds ~100 KiB of code to an MCU image:
+# the result is build/<arch>/sunbeam-linux next to the plain sunbeam.
+MICRO_LINUX_ARCHES := riscv32
+ifeq ($(LINUX)$(filter $(ARCH),$(MICRO_LINUX_ARCHES)),1$(ARCH))
+FEATURES_LINUX := --features sunbeam-boot/micro-linux
+KDIR    := target/$(ARCH)-linux
+KNAME   := sunbeam-linux
+else
+KDIR    := target/$(ARCH)
+KNAME   := sunbeam
+endif
+KERNEL  := $(KDIR)/$(TARGET)/release/sunbeam
+
+# Xtensa: rustc's LLVM compiles (CALL0 ABI), Espressif's GNU ld links
+# (ld.lld has no Xtensa support). Both fetched by tools/get-xtensa-tools.sh.
+XTENSA_BIN := $(CURDIR)/build/deps/xtensa-esp-elf/bin
+LINKER := ld.lld
+LINKER_esp32s3 := $(XTENSA_BIN)/xtensa-esp32s3-elf-ld -C linker-flavor=ld
+# Upstream LLVM knows no "esp32s3" CPU: name the core's options instead.
+# S32C1I gives native atomics (compare-and-swap). -n: no page alignment, so
+# the ELF headers are not loaded over the code's DRAM alias.
+KFLAGS_esp32s3 := -C target-feature=+s32c1i,+density,+mul32,+mul32high,+div32,+nsa,+sext,+minmax,+clamps,+loop,+bool,+exception,+interrupt,+highpriinterrupts,+debug,+prid,+threadptr,+miscsr,+timers3,+coprocessor,+mac16,+rvector \
+                  -C link-arg=-n
 
 KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
-          -C linker=ld.lld \
+          -C linker=$(if $(LINKER_$(ARCH)),$(LINKER_$(ARCH)),$(LINKER)) \
           -C link-arg=-T$(CURDIR)/linker/$(ARCH).ld -C link-arg=--gc-sections \
           -C link-arg=-zmax-page-size=4096 -C link-arg=-nostdlib -C link-arg=-static
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
-LINUX_ARCHES := x86_64 aarch64 riscv64
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools
 
-all: check kernel
+all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
+
+# Espressif binutils (GNU ld for Xtensa) and QEMU, fetched once, pinned.
+xtensa-tools:
+	@sh tools/get-xtensa-tools.sh >/dev/null
 
 check:
 	python3 tools/check_tcb.py
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) --target-dir target/$(ARCH)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) $(FEATURES_LINUX) --target-dir $(KDIR)
 	mkdir -p $(OUT)
-	cp $(KERNEL) $(OUT)/sunbeam
+	cp $(KERNEL) $(OUT)/$(KNAME)
 ifeq ($(ARCH),x86_64)
 	objcopy -O binary $(OUT)/sunbeam $(OUT)/sunbeam.bin
+endif
+ifeq ($(ARCH),esp32s3)
+	@if command -v espflash >/dev/null; then \
+	    espflash save-image --chip esp32s3 --merge --flash-size 8mb $(OUT)/sunbeam $(OUT)/sunbeam-esp32s3-merged.bin; \
+	else echo "espflash not installed: skipping the merged flash image"; fi
 endif
 ifeq ($(ARCH),esp32c3)
 	@if command -v espflash >/dev/null; then \
@@ -68,6 +104,8 @@ run: all
 test: all
 ifeq ($(ARCH),esp32c3)
 	python3 tools/esp32c3_test.py
+else ifeq ($(ARCH),esp32s3)
+	python3 tools/qemu_test.py --arch esp32s3
 else
 	python3 tools/qemu_test.py --arch $(ARCH)
 endif
@@ -75,38 +113,67 @@ ifneq ($(filter $(ARCH),$(LINUX_ARCHES)),)
 	sh tools/mkinitramfs.sh $(ARCH)
 	python3 tools/linux_test.py --arch $(ARCH)
 endif
+ifneq ($(filter $(ARCH),$(MICRO_LINUX_ARCHES)),)
+	$(MAKE) --no-print-directory ARCH=$(ARCH) LINUX=1 kernel
+	sh tools/build-micro-userland.sh
+	sh tools/mkinitramfs.sh $(ARCH)
+	python3 tools/micro_linux_test.py --arch $(ARCH)
+endif
 
+# The micro initramfs gets musl and BusyBox (NOMMU) built from source:
+# downloaded once into build/deps, checksummed, then cached.
 initramfs:
+ifneq ($(filter $(ARCH),$(MICRO_LINUX_ARCHES)),)
+	sh tools/build-micro-userland.sh
+endif
 	sh tools/mkinitramfs.sh $(ARCH)
 
 INITRD := build/$(ARCH)/initramfs.cpio
-LOADER = -device loader,file=$(INITRD),addr=$(1),force-raw=on \
-	    -append "qemu_exit initrd=$(1),$$(stat -c %s $(INITRD))"
+INITRD_ADDR_aarch64 := 0x40500000
+INITRD_ADDR_riscv64 := 0x80300000
+INITRD_ADDR_riscv32 := 0x80100000
+INITRD_ADDR := $(INITRD_ADDR_$(ARCH))
 linux: all initramfs
+ifneq ($(filter $(ARCH),$(MICRO_LINUX_ARCHES)),)
+	$(MAKE) --no-print-directory ARCH=$(ARCH) LINUX=1 kernel
+endif
 ifeq ($(ARCH),x86_64)
 	qemu-system-x86_64 -m 8M -display none -serial stdio -no-reboot \
 	    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel build/x86_64/sunbeam.bin \
 	    -initrd $(INITRD) -append qemu_exit
-else ifeq ($(ARCH),aarch64)
-	qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -m 8M -display none \
-	    -serial stdio -no-reboot -kernel build/aarch64/sunbeam $(call LOADER,0x40500000)
-else
+else ifeq ($(ARCH),riscv32)
+	qemu-system-riscv32 -machine virt -bios none -m 4M -display none \
+	    -serial stdio -no-reboot -kernel build/riscv32/sunbeam-linux \
+	    -device loader,file=$(INITRD),addr=$(INITRD_ADDR),force-raw=on \
+	    -append "qemu_exit initrd=$(INITRD_ADDR),$$(stat -c %s $(INITRD))"
+else ifeq ($(ARCH),riscv64)
 	qemu-system-riscv64 -machine virt -bios default -m 8M -display none \
-	    -serial stdio -no-reboot -kernel build/riscv64/sunbeam $(call LOADER,0x80300000)
+	    -serial stdio -no-reboot -kernel build/riscv64/sunbeam \
+	    -device loader,file=$(INITRD),addr=$(INITRD_ADDR),force-raw=on \
+	    -append "qemu_exit initrd=$(INITRD_ADDR),$$(stat -c %s $(INITRD))"
+else
+	qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -m 8M -display none \
+	    -serial stdio -no-reboot -kernel build/aarch64/sunbeam \
+	    -device loader,file=$(INITRD),addr=$(INITRD_ADDR),force-raw=on \
+	    -append "qemu_exit initrd=$(INITRD_ADDR),$$(stat -c %s $(INITRD))"
 endif
 
 flash: all
 	espflash flash --chip $(ARCH) --monitor $(OUT)/sunbeam
 
-all-arches: check
+all-arches: check xtensa-tools
 	for a in $(ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel || exit 1; done
 
 test-all: all-arches
-	for a in x86_64 riscv64 aarch64 cortex-m riscv32; do python3 tools/qemu_test.py --arch $$a || exit 1; done
+	for a in x86_64 riscv64 aarch64 cortex-m riscv32 esp32s3; do python3 tools/qemu_test.py --arch $$a || exit 1; done
 	python3 tools/esp32c3_test.py
 	for a in $(LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a kernel && \
 	    sh tools/mkinitramfs.sh $$a && python3 tools/linux_test.py --arch $$a || exit 1; done
+	for a in $(MICRO_LINUX_ARCHES); do $(MAKE) --no-print-directory ARCH=$$a LINUX=1 kernel && \
+	    sh tools/build-micro-userland.sh && sh tools/mkinitramfs.sh $$a && \
+	    python3 tools/micro_linux_test.py --arch $$a || exit 1; done
 
+# Keeps build/deps (downloaded musl and BusyBox sources).
 clean:
 	cargo clean
-	rm -rf build
+	if [ -d build ]; then find build -mindepth 1 -maxdepth 1 ! -name deps -exec rm -r {} +; fi

@@ -2,11 +2,12 @@
 //!
 //! * **Sunbeam** (full): MMU-class CPUs - PCs (x86-64), phones (AArch64),
 //!   RISC-V RV64. The whole spec applies.
-//! * **Sunbeam-M** (micro): MCUs without an MMU - Cortex-M, RISC-V RV32.
+//! * **Sunbeam-M** (micro): MCUs without an MMU - Cortex-M, RISC-V RV32,
+//!   Xtensa (ESP32-S3).
 //!   Same SBF API and the same safe-Rust services, smaller granules; no
 //!   personalities and no foreign drivers (see docs/sunbeam-m.md).
 
-pub const MICRO: bool = cfg!(any(target_arch = "arm", target_arch = "riscv32"));
+pub const MICRO: bool = cfg!(any(target_arch = "arm", target_arch = "riscv32", target_arch = "xtensa"));
 
 pub const NAME: &str = if MICRO { "Sunbeam-M" } else { "Sunbeam" };
 

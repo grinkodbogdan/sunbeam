@@ -21,6 +21,8 @@ use alloc::vec::Vec;
 pub const PAGE_SIZE: usize = paging::PAGE;
 /// First address above user space.
 pub const USER_TOP: usize = paging::USER_TOP;
+/// Whether user address spaces are translated (see vm_nommu.rs otherwise).
+pub const MMU: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Perm {

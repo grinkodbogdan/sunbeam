@@ -23,17 +23,21 @@ if ARCH == "x86_64":
     ARGV = ["qemu-system-x86_64", *COMMON, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
     EXIT_OK = 33
+elif ARCH == "aarch64":
+    # QEMU does not hand an initrd to ELF kernels, so the generic loader
+    # places it in RAM and the command line says where (initrd=ADDR,SIZE).
+    ADDR = 0x40500000
+    ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
+            "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
+            "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
+            "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
+    EXIT_OK = 0
 else:
-    # In 8 MB, QEMU's own initrd placement would run past the end of RAM,
-    # so the generic loader places it after the kernel and the command
-    # line says where (initrd=ADDR,SIZE).
-    if ARCH == "aarch64":
-        ADDR = 0x40500000
-        MACHINE = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53"]
-    else:
-        ADDR = 0x80300000  # OpenSBI below 0x80200000, device tree at 0x80600000
-        MACHINE = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default"]
-    ARGV = [*MACHINE, *COMMON, "-kernel", os.path.join(ROOT, "build", ARCH, "sunbeam"),
+    # OpenSBI below 0x80200000, the kernel at 0x80200000, QEMU's device
+    # tree near the top of the 8 MB: the initrd goes in between.
+    ADDR = 0x80300000
+    ARGV = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", *COMMON,
+            "-kernel", os.path.join(ROOT, "build/riscv64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
             "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
     EXIT_OK = 0
@@ -122,8 +126,9 @@ out = sh("hello | head -1")
 check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
 out = sh("ps")
 check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
-out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1")
-check("Name:\tcat" in out and "MemTotal:" in out, "/proc/self and /proc/meminfo", out)
+out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")
+check("Name:\tcat" in out and "MemTotal:" in out and "-> /bin/busybox" in out,
+      "/proc/self, /proc/meminfo, /proc/self/exe (the binary, also for #! scripts)", out)
 out = sh("nosuchcmd")
 check("not found" in out, "missing command reported", out)
 

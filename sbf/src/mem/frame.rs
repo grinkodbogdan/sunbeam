@@ -131,11 +131,13 @@ impl Bitmap {
     }
 
     /// First-fit search for `n` contiguous free frames; returns an address.
-    fn take(&mut self, n: usize, p: Purpose) -> Option<usize> {
+    /// First fit of `n` free frames whose first address is a multiple of
+    /// `align` bytes (a power of two; FRAME_SIZE or less means any).
+    fn take(&mut self, n: usize, p: Purpose, align: usize) -> Option<usize> {
         let scan = |bm: &mut Bitmap, from: usize, to: usize| -> Option<usize> {
             let mut run = 0;
             for f in from..to {
-                if bm.used(f) {
+                if bm.used(f) || (run == 0 && bm.addr(f) % align != 0) {
                     run = 0;
                 } else {
                     run += 1;
@@ -279,10 +281,16 @@ pub(crate) fn unreserve(start: u64, end: u64) {
 
 /// Allocates `frames` contiguous zeroed frames.
 pub fn alloc_segment(frames: usize, purpose: Purpose) -> Option<Segment> {
-    if frames == 0 {
+    alloc_segment_aligned(frames, FRAME_SIZE, purpose)
+}
+
+/// Allocates `frames` contiguous zeroed frames starting at a multiple of
+/// `align` bytes (a power of two).
+pub fn alloc_segment_aligned(frames: usize, align: usize, purpose: Purpose) -> Option<Segment> {
+    if frames == 0 || !align.is_power_of_two() {
         return None;
     }
-    let start = FRAMES.lock().as_mut()?.take(frames, purpose)?;
+    let start = FRAMES.lock().as_mut()?.take(frames, purpose, align)?;
     // SAFETY: the frames were just marked used for us alone and are mapped
     // RAM (below MAX_PHYS). Zeroing on allocation keeps boot fast and leaks
     // no stale data.

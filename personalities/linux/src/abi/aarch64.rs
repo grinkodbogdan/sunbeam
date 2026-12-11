@@ -3,24 +3,71 @@
 use super::{get_u32, get_u64, Out};
 use crate::process::Thread;
 use crate::signal::SigAction;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sunbeam_kernel::vfs::errno::*;
+use sbf::sync::SpinLock;
+use sbf::vm::{Perm, SharedFrames, VmError, VmSpace};
+use sbf::user::UserContext;
+use sunbeam_kernel::vfs::{errno::*, Stat};
 
-pub const HAS_SA_RESTORER: bool = true;
 pub const ELF_MACHINE: u16 = 183;
 pub const PLATFORM: &str = "aarch64";
 pub const UNAME_MACHINE: &str = "aarch64";
+/// struct sigaction has sa_restorer (between sa_flags and sa_mask).
+pub const SIGACTION_HAS_RESTORER: bool = true;
+const SVC_LEN: usize = 4;
 
-pub use super::generic::{map_sigpage, normalize, restart, stat_bytes, SIGPAGE};
-
-pub const TRAMPOLINE: [u32; 2] = [
+/// HWCAP_FP | HWCAP_ASIMD.
+/// Signal return trampoline (the role of the vDSO's __kernel_rt_sigreturn):
+/// handlers registered without SA_RESTORER return here. One read-only page
+/// shared by every process, mapped just above the stack.
+pub const SIGPAGE: usize = crate::mm::STACK_TOP;
+const TRAMPOLINE: [u32; 2] = [
     0xD280_1168, // mov x8, #139 (rt_sigreturn)
     0xD400_0001, // svc #0
 ];
+static SIGPAGE_FRAMES: SpinLock<Option<Arc<SharedFrames>>> = SpinLock::new(None);
 
-/// HWCAP_FP | HWCAP_ASIMD.
+pub fn map_sigpage(space: &mut VmSpace) -> Result<(), VmError> {
+    let sf = {
+        let mut g = SIGPAGE_FRAMES.lock();
+        if g.is_none() {
+            let mut code = Vec::new();
+            for w in TRAMPOLINE {
+                code.extend_from_slice(&w.to_le_bytes());
+            }
+            *g = Some(SharedFrames::from_bytes(&code)?);
+        }
+        g.as_ref().map(Arc::clone).ok_or(VmError::OutOfMemory)?
+    };
+    space.map_shared(SIGPAGE, &sf, 0, 1, Perm::RX)
+}
+
 pub fn hwcap() -> u64 {
     0b11
+}
+
+pub use super::generic::normalize;
+
+/// Re-executes the interrupted system call (SA_RESTART): x0 held the first
+/// argument before the result overwrote it.
+pub fn restart(ctx: &mut UserContext, _native_nr: usize, arg0: usize) {
+    ctx.set_return(arg0);
+    ctx.set_pc(ctx.pc() - SVC_LEN);
+}
+
+/// asm-generic struct stat (128 bytes).
+pub fn stat_bytes(st: &Stat) -> Vec<u8> {
+    let mut o = Out::new(128);
+    o.u64(0, 1)
+        .u64(8, st.ino)
+        .u32(16, st.mode)
+        .u32(20, st.nlink)
+        .u64(32, st.rdev)
+        .u64(48, st.size)
+        .u32(56, 4096)
+        .u64(64, super::blocks(st));
+    o.0
 }
 
 // rt_sigframe at the new sp: siginfo (128) then ucontext:

@@ -1,15 +1,6 @@
-//! The asm-generic Linux ABI shared by AArch64 and RISC-V: system-call
-//! numbering, `struct stat`, restart rule, and the signal-return page.
-
-use super::Out;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use sbf::sync::SpinLock;
-use sbf::user::UserContext;
-use sbf::vm::{Perm, SharedFrames, VmError, VmSpace};
-use sunbeam_kernel::vfs::Stat;
-
-const SYSCALL_INSN_LEN: usize = 4;
+//! The asm-generic system-call table, shared by AArch64 and RISC-V
+//! (RV64). Both also pass clone's arguments as (flags, newsp, ptid, tls,
+//! ctid), as their glibc `arch_fork` shows.
 
 /// asm-generic number -> internal (x86-64) number.
 pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
@@ -56,6 +47,7 @@ pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
         82 => 74,   // fsync
         83 => 75,   // fdatasync
         93 => 60,   // exit
+        95 => 247,  // waitid
         94 => 231,  // exit_group
         96 => 218,  // set_tid_address
         98 => 202,  // futex
@@ -125,46 +117,4 @@ pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
         _ => return None,
     };
     Some((x, a))
-}
-
-/// Re-executes the interrupted system call (SA_RESTART): the first
-/// argument register held arg0 before the result overwrote it.
-pub fn restart(ctx: &mut UserContext, _native_nr: usize, arg0: usize) {
-    ctx.set_return(arg0);
-    ctx.set_pc(ctx.pc() - SYSCALL_INSN_LEN);
-}
-
-/// asm-generic struct stat (128 bytes).
-pub fn stat_bytes(st: &Stat) -> Vec<u8> {
-    let mut o = Out::new(128);
-    o.u64(0, 1)
-        .u64(8, st.ino)
-        .u32(16, st.mode)
-        .u32(20, st.nlink)
-        .u64(32, st.rdev)
-        .u64(48, st.size)
-        .u32(56, 4096)
-        .u64(64, super::blocks(st));
-    o.0
-}
-
-/// Signal-return trampoline (the role of the vDSO's rt_sigreturn):
-/// handlers registered without SA_RESTORER return here. One read-only page
-/// shared by every process, mapped just above the stack.
-pub const SIGPAGE: usize = crate::mm::STACK_TOP;
-static SIGPAGE_FRAMES: SpinLock<Option<Arc<SharedFrames>>> = SpinLock::new(None);
-
-pub fn map_sigpage(space: &mut VmSpace) -> Result<(), VmError> {
-    let sf = {
-        let mut g = SIGPAGE_FRAMES.lock();
-        if g.is_none() {
-            let mut code = Vec::new();
-            for w in super::TRAMPOLINE {
-                code.extend_from_slice(&w.to_le_bytes());
-            }
-            *g = Some(SharedFrames::from_bytes(&code)?);
-        }
-        g.as_ref().map(Arc::clone).ok_or(VmError::OutOfMemory)?
-    };
-    space.map_shared(SIGPAGE, &sf, 0, 1, Perm::RX)
 }

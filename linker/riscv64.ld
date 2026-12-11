@@ -1,32 +1,35 @@
-/* Sunbeam kernel image layout (riscv64, QEMU virt). OpenSBI occupies the
- * first 2 MiB of RAM, so the kernel is loaded at 0x80200000. Everything is
- * linked in the Sv39 direct map (KERNEL_VMA + physical) and loaded at its
- * physical address. Code is PC-relative, so boot.s runs at the physical
- * address until it turns on the MMU and jumps up by KERNEL_VMA. */
+/* Sunbeam kernel image layout (riscv64, QEMU virt). OpenSBI enters at
+ * 0x80200000 with translation off. The entry code and the boot root table
+ * run at their physical addresses; the kernel proper runs in the Sv39
+ * direct map (KERNEL_VMA + physical). */
 OUTPUT_ARCH(riscv)
+ENTRY(_start)
 KERNEL_VMA = 0xFFFFFFC000000000;
-sbf_phys_entry = _start - KERNEL_VMA;
-ENTRY(sbf_phys_entry)
 
 SECTIONS
 {
-    . = KERNEL_VMA + 0x80200000;
-    __kernel_start = .;
+    . = 0x80200000;
+    __kernel_start = .;                         /* physical */
 
-    .text : AT(ADDR(.text) - KERNEL_VMA) { KEEP(*(.text.boot)) *(.text .text.*) }
+    .boot : { KEEP(*(.text.boot)) }
+    .boot.data : ALIGN(4K) { KEEP(*(.boot.data)) }
+
+    . = ALIGN(4K);
+    . += KERNEL_VMA;
+
+    .text : AT(ADDR(.text) - KERNEL_VMA) { *(.text .text.*) }
     .rodata ALIGN(16) : AT(ADDR(.rodata) - KERNEL_VMA) { *(.srodata .srodata.*) *(.rodata .rodata.*) }
     .data ALIGN(16) : AT(ADDR(.data) - KERNEL_VMA) { *(.sdata .sdata.*) *(.data .data.*) *(.got .got.*) }
 
-    .bss ALIGN(4K) (NOLOAD) : AT(ADDR(.bss) - KERNEL_VMA) {
+    .bss ALIGN(16) (NOLOAD) : AT(ADDR(.bss) - KERNEL_VMA) {
         __bss_start = .;
-        *(.bss.boot)
         *(.sbss .sbss.*) *(.bss .bss.*) *(COMMON)
         . = ALIGN(16);
         __bss_end = .;
     }
 
     . = ALIGN(4K);
-    __kernel_end = .;
+    __kernel_end = . - KERNEL_VMA;              /* physical */
 
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) *(.riscv.attributes) }
 }
