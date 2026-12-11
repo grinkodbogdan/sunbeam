@@ -168,6 +168,7 @@ check("42" in screen, "the shell session is on the screen too", screen)
 if DTHOST:
     check("device tree from Sunbeam" in log or "device tree from Sunbeam" in boot + out,
           "the board's driver host starts on the phone's device tree (hw=1 dthost)", boot + out + log)
+open(f"{OUT}/serial.log", "w").write(boot + out + log)
 ro = open(f"{OUT}/ramoops.raw", "rb").read()
 import struct
 sig, pos, size = struct.unpack("<III", ro[:12])
