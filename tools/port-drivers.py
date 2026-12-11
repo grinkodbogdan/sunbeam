@@ -39,12 +39,30 @@ DECLARE_RE = re.compile(r'\b[A-Z]+(?:_OF)?_DECLARE\w*\s*\(\s*\w+\s*,\s*"([^"]+)"
 # a local wrapper: #define NAME(x) ... PCI_DEVICE(VENDOR, x)
 WRAPPER_RE = re.compile(r'#\s*define\s+(\w+)\s*\(\s*(\w+)\s*\)[^\n]*(?:\\\n[^\n]*)*?PCI_(?:DEVICE|VDEVICE)\s*\(\s*(\w+)\s*,\s*\2\s*\)')
 DEFINE_RE = re.compile(r'^\s*#\s*define\s+(PCI_\w+)\s+(0x[0-9A-Fa-f]+|\d+)\b', re.M)
+# any numeric #define in the driver or the headers next to it (vendor
+# drivers name their ids locally: #define EDU_VENDOR 0x1234)
+LOCAL_DEFINE_RE = re.compile(r'^\s*#\s*define\s+(\w+)\s+\(?(0x[0-9A-Fa-f]+|[1-9]\d*|0)[uUlL]*\)?\s*$', re.M)
 DRIVER_DIRS = ("drivers", "sound", "net", "arch")
+# test and self-test code that happens to match real ids (drivers/of/
+# unittest.c claims pci-testdev): never what a board wants
+TEST_CONFIG_RE = re.compile(r"UNITTEST|KUNIT|SELFTEST|_TEST$|_TESTS$")
+# raw entries inside a pci_device_id table: { 0x8086, 0x7010, ... } and
+# { .vendor = 0x1234, .device = 0x1111, ... }
+PCI_TABLE_RE = re.compile(r'struct\s+pci_device_id\s+\w+\s*\[\s*\w*\s*\]\s*(?:__\w+\s*)*=\s*\{(.*?)\n\s*\}\s*;', re.S)
+PCI_RAW_RE = re.compile(r'\{\s*(0x[0-9A-Fa-f]+|PCI_VENDOR_ID_\w+)\s*,\s*(0x[0-9A-Fa-f]+|PCI_DEVICE_ID_\w+)\s*[,}]')
+PCI_DESIG_RE = re.compile(r'\.vendor\s*=\s*(\w+)\s*,\s*\.device\s*=\s*(\w+)')
 
 
 def git_head(tree):
+    """HEAD, if the tree is a whole, unmodified git checkout (else the
+    index is keyed by file times)."""
     try:
-        return subprocess.run(["git", "-C", tree, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        g = lambda *a: subprocess.run(["git", "-C", tree, *a], capture_output=True, text=True, check=True).stdout.strip()
+        if os.path.realpath(g("rev-parse", "--show-toplevel")) != os.path.realpath(tree):
+            return None
+        if g("status", "--porcelain", "--untracked-files=no", "--", *[d for d in DRIVER_DIRS if os.path.isdir(os.path.join(tree, d))]):
+            return None
+        return g("rev-parse", "HEAD")
     except Exception:
         return None
 
@@ -53,13 +71,14 @@ def tree_key(tree):
     h = git_head(tree)
     if h:
         return h
-    newest = 0
-    for d in DRIVER_DIRS:
+    newest, count = 0, 0
+    for d in [d for d in DRIVER_DIRS if os.path.isdir(os.path.join(tree, d))] or ["."]:
         for root, _, files in os.walk(os.path.join(tree, d)):
             for f in files:
-                if f.endswith((".c", "Makefile", "Kbuild")):
+                if f.endswith((".c", ".h", "Makefile", "Kbuild")):
                     newest = max(newest, os.path.getmtime(os.path.join(root, f)))
-    return f"mtime-{int(newest)}"
+                    count += 1
+    return f"mtime-{int(newest)}-{count}"
 
 
 def pci_macros(tree):
@@ -94,6 +113,14 @@ def makefile_objects(dirpath, cache={}):
                 text += f.read().replace("\\\n", " ") + "\n"
     direct, composite = {}, {}
     for line in text.splitlines():
+        # out-of-tree module repositories (Android vendor modules): no
+        # Kconfig, built as modules unconditionally; named by the object
+        m = re.match(r"\s*obj-m\s*[+:]?=\s*(.*)", line)
+        if m:
+            for o in m.group(1).split():
+                if o.endswith(".o"):
+                    direct[o[:-2]] = "CONFIG_SBPORT_" + re.sub(r"\W", "_", o[:-2]).upper()
+            continue
         m = re.match(r"\s*obj-\$\((CONFIG_\w+)\)\s*[+:]?=\s*(.*)", line)
         if m:
             for o in m.group(2).split():
@@ -128,8 +155,11 @@ def index_tree(tree):
     """{'compatible': {string: [(file, CONFIG)]}, 'pci': [[vendor, device, file, CONFIG]], 'class': [...]}"""
     macros = pci_macros(tree)
     idx = {"compatible": {}, "pci": [], "class": [], "amba": []}
-    for top in DRIVER_DIRS:
-        for root, _, files in os.walk(os.path.join(tree, top)):
+    # a kernel tree's driver directories, or all of a module repository
+    tops = [d for d in DRIVER_DIRS if os.path.isdir(os.path.join(tree, d))] or ["."]
+    for top in tops:
+        for root, dirs, files in os.walk(os.path.join(tree, top)):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
             for fn in files:
                 if not fn.endswith(".c"):
                     continue
@@ -147,7 +177,7 @@ def index_tree(tree):
                 rel = os.path.relpath(path, tree)
                 cfg = config_for(tree, rel)
                 local = dict(macros)
-                for name, v in DEFINE_RE.findall(src):
+                for name, v in DEFINE_RE.findall(src) + LOCAL_DEFINE_RE.findall(src):
                     local[name] = int(v, 0)
                 if has_amba and cfg:
                     idx["amba"].append([rel, cfg])
@@ -157,6 +187,8 @@ def index_tree(tree):
                 if has_pci:
                     pairs = PCI_RE.findall(src) + PCI_DEVICE_SUB_RE.findall(src)
                     pairs += [("PCI_VENDOR_ID_" + v, f"PCI_DEVICE_ID_{v}_{d}") for v, d in PCI_DATA_RE.findall(src)]
+                    for table in PCI_TABLE_RE.findall(src):
+                        pairs += PCI_RAW_RE.findall(table) + PCI_DESIG_RE.findall(table)
                     # wrappers defined here or in the driver's own headers
                     headers = src
                     for h in os.listdir(root):
@@ -166,8 +198,8 @@ def index_tree(tree):
                                     hs = f.read()
                                 if "PCI_DEVICE" in hs:
                                     headers += hs
-                                    for name, v in DEFINE_RE.findall(hs):
-                                        local.setdefault(name, int(v, 0))
+                                for name, v in DEFINE_RE.findall(hs) + LOCAL_DEFINE_RE.findall(hs):
+                                    local.setdefault(name, int(v, 0))
                             except OSError:
                                 pass
                     for wrap, _, vend in WRAPPER_RE.findall(headers):
@@ -245,12 +277,11 @@ def pci_devices(text):
 
 
 def kconfig_depends(tree, symbols):
-    """Simple 'depends on A && B' symbols of the given options."""
-    want = {s[len("CONFIG_"):] for s in symbols}
-    deps = {}
-    for root, _, files in os.walk(tree):
-        if "/.git" in root or "/Documentation" in root:
-            continue
+    """What the given options need switched on: simple `depends on A && B`
+    symbols and enclosing `if A` blocks, followed transitively."""
+    table = {}  # symbol -> set of symbols it needs
+    for root, dirs, files in os.walk(tree):
+        dirs[:] = [d for d in dirs if d not in (".git", "Documentation", "tools", "scripts", "samples")]
         for fn in files:
             if not fn.startswith("Kconfig"):
                 continue
@@ -259,17 +290,41 @@ def kconfig_depends(tree, symbols):
                     lines = f.read().splitlines()
             except OSError:
                 continue
-            cur = None
+            cur, ifs = None, []
             for l in lines:
+                m = re.match(r"\s*if\s+([A-Za-z0-9_ &()]+?)\s*(#.*)?$", l)
+                if m:
+                    ifs.append(set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", m.group(1))) if "|" not in m.group(1) and "!" not in m.group(1) else set())
+                    cur = None
+                    continue
+                if re.match(r"\s*endif\b", l):
+                    if ifs:
+                        ifs.pop()
+                    cur = None
+                    continue
                 m = re.match(r"\s*(?:menu)?config\s+(\w+)", l)
                 if m:
-                    cur = m.group(1) if m.group(1) in want else None
+                    cur = m.group(1)
+                    t = table.setdefault(cur, set())
+                    for e in ifs:
+                        t |= e
+                    continue
+                if re.match(r"\s*(choice|endchoice|menu\b|endmenu|comment|source)", l):
+                    cur = None
                     continue
                 if cur:
                     m = re.match(r"\s*depends on\s+(.*)", l)
                     if m and "||" not in m.group(1) and "!" not in m.group(1) and "=" not in m.group(1):
-                        for t in re.findall(r"\b[A-Z][A-Z0-9_]+\b", m.group(1)):
-                            deps.setdefault("CONFIG_" + cur, set()).add("CONFIG_" + t)
+                        table[cur] |= set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", m.group(1)))
+    deps = {}
+    for sym in symbols:
+        seen, todo = set(), [sym[len("CONFIG_"):]]
+        while todo:
+            for d in table.get(todo.pop(), ()):
+                if d not in seen and d not in ("y", "m", "n", "MODULES", "COMPILE_TEST"):
+                    seen.add(d)
+                    todo.append(d)
+        deps[sym] = {"CONFIG_" + d for d in seen}
     return deps
 
 
@@ -308,7 +363,7 @@ def main():
         for name, path, ix in idx:
             if kind == "dt":
                 for c in key:  # most specific compatible first
-                    drv = [e for e in ix["compatible"].get(c, []) if e[1]]
+                    drv = [e for e in ix["compatible"].get(c, []) if e[1] and not TEST_CONFIG_RE.search(e[1])]
                     if drv:
                         hit = (name, c, drv[0][0], drv[0][1])
                         break
@@ -325,9 +380,9 @@ def main():
                 v, d, cls = key
                 # exact ids only: wildcard entries (PCI_ANY_ID) come with
                 # class conditions this index does not keep
-                drv = [e for e in ix["pci"] if e[3] and e[0] == v and e[1] == d]
+                drv = [e for e in ix["pci"] if e[3] and e[0] == v and e[1] == d and not TEST_CONFIG_RE.search(e[3])]
                 if not drv and cls is not None:
-                    drv = [e for e in ix["class"] if e[3] and (cls & e[1]) == (e[0] & e[1])]
+                    drv = [e for e in ix["class"] if e[3] and (cls & e[1]) == (e[0] & e[1]) and not TEST_CONFIG_RE.search(e[3])]
                     drv = [[0, 0, e[2], e[3]] for e in drv]
                 if drv:
                     hit = (name, f"{v:04x}:{d:04x}", drv[0][2], drv[0][3])

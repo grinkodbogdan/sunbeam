@@ -1,0 +1,3 @@
+config VENDOR_EDU_ACCEL
+	tristate "Vendor accelerator (edu)"
+	depends on PCI

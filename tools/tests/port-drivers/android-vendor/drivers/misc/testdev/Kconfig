@@ -1,0 +1,3 @@
+config VENDOR_LEGACY_TESTDEV
+	tristate "pci-testdev"
+	depends on PCI

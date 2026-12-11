@@ -58,32 +58,87 @@ linuxdrv: watchdog: timeout 30 s, set to 20 s (ok), keepalive ok
 driver binds, drives the watchdog through Linux's watchdog API, is killed
 with `kill -9` while it owns the device, and binds again when restarted.
 
-## Porting a board: `tools/port-drivers.py`
+## Porting a machine in one command: `tools/port.py`
 
-The fast path to a new board or phone: give the tool the hardware and
-kernel trees in order of preference.
+```
+tools/port.py --name pc --qemu x86_64 --qemu-device edu,addr=0x5 \
+    --tree android=~/android-common --tree vendor=~/vendor-kernel --build
+tools/port.py --name phone --pci-file pci.txt --dtb phone.dtb --tree vendor=~/vendor-modules --build
+make test-port               # the whole loop on QEMU's PC, then boot and bind
+```
+
+1. **Hardware.** `--qemu` boots Sunbeam with the machine's devices and
+   reads `/proc/bus/pci/devices` from its shell, plus the device tree QEMU
+   generates on ARM and RISC-V. For a real board, give Sunbeam's own
+   `/proc/bus/pci/devices` (`--pci-file`) and/or the board's `--dtb`.
+   `--only` limits the port to some PCI slots.
+2. **Drivers, best source first.** For each device, `tools/port-drivers.py`
+   (below) looks first in the driver host's own kernel (Linux 6.12). A
+   driver found there is built unchanged. After that it tries each
+   `--tree` in the order given: a newer mainline, Android common, a vendor
+   kernel, or an out-of-tree vendor module repository (`Kbuild` with
+   `obj-m`, the way Android device trees ship their `.ko` files).
+3. **Carry-in.** A driver found only in another tree, usually an Android
+   vendor driver, is copied with its directory's sources and headers into
+   an overlay (`drivers/sbport` in the driver host's kernel). The overlay
+   gets a generated Makefile, including any composite objects. The
+   driver's own option is defined for its code, and its Kconfig
+   dependencies, followed transitively through `depends on` and enclosing
+   `if` blocks, go into the board's config fragment.
+4. **Build with triage** (`--build`). The driver host is built from a
+   copy of its kernel tree (`build/deps/lkl-port`) with the fragment and
+   the overlay. Only what changed is rebuilt: about 20 s to 2.5 min after
+   the first build. Each carried driver is first compiled on its own. A
+   driver that does not build against 6.12 is left out, and the
+   compiler's errors are reported next to it. That driver is the one that
+   needs hand porting. Finally the driver host goes into the initramfs.
+
+Output, in `build/port/NAME`: `PORT.txt` (the summary), `report.json`,
+`config-board`, `overlay/`, `linuxdrv` and `initramfs.cpio`.
+
+On QEMU's PC (`make test-port`):
+
+```
+  0028 [1234:11e8]  CONFIG_VENDOR_EDU_ACCEL from vendor: drivers/misc/edu/edu_accel.c - carried in, builds
+  0030 [8086:25ab]  CONFIG_I6300ESB_WDT (Linux 6.12, unchanged)
+  0038 [1b36:0005]  CONFIG_VENDOR_LEGACY_TESTDEV from vendor: ... - carried in, needs hand porting:
+      legacy_testdev.c:16:16: error: implicit declaration of function 'pci_set_dma_mask'
+```
+
+The test then boots the result. The vendor accelerator driver binds
+through VFIO and drives its device (ID, liveness and factorial unit).
+Linux's watchdog driver binds from the same build. The device whose
+driver was left out is reported as having no driver. The vendor trees in
+this test are fixtures (`tools/tests/port-drivers/android-vendor`,
+`vendor-modules`).
+
+## The matcher: `tools/port-drivers.py`
 
 ```
 tools/port-drivers.py --dtb board.dtb --pci-file proc_bus_pci_devices \
     --tree mainline=~/linux --tree android=~/vendor-kernel --out build/port
 ```
 
-It indexes every driver's match tables in each tree (`of_device_id`
-compatibles, early-boot `*_DECLARE` compatibles, AMBA drivers, PCI ids
-including drivers' own wrapper macros), resolves each driver file to its
-Kconfig option through the Makefiles (composite objects included), and
-for every device takes the first tree that drives it: **mainline first,
-then the Android (common or vendor) kernel** for what mainline lacks. It
-writes one config fragment per tree, with the options' `depends on`
-symbols, and reports the devices nothing drives. Against Linux 6.12 and
-QEMU's ARM64 virt machine plus a PC's PCI devices it finds drivers for
-47 of 49 devices in about 3 seconds (the other two are QEMU's test
-device and the board node itself). `tools/port_drivers_test.py` checks
-the mainline-first, Android-fallback logic on two fixture trees.
+The tool indexes every driver's match tables in each tree:
 
-The fragments go into the driver host's configuration
-(`drivers/linuxdrv/config-qemu` is this machine's); a vendor tree is
-built as a second driver host from that tree.
+* `of_device_id` compatibles and early-boot `*_DECLARE` compatibles,
+* AMBA drivers,
+* PCI ids, including drivers' own wrapper macros, raw `{ 0x8086, 0x7010 }`
+  and `.vendor =`/`.device =` table entries, and ids defined in the
+  driver's own headers.
+
+It resolves each driver file to its Kconfig option through the Makefiles,
+composite objects included. For every device it takes the first tree
+that drives it. Test and self-test code (`*_UNITTEST`, KUnit) is never
+picked. It writes one config fragment per tree, with each option's
+dependencies, and reports the devices nothing drives.
+
+Indexes are cached per tree. The cache key is the tree's git HEAD when
+the tree is a clean, whole checkout, and its file times otherwise.
+Against Linux 6.12 and QEMU's ARM64 virt machine plus a PC's PCI devices,
+it finds drivers for 47 of 49 devices in about 3 seconds.
+`tools/port_drivers_test.py` checks the logic on fixture trees, including
+the overlay that `port.py` generates.
 
 ## Not yet
 
@@ -91,6 +146,9 @@ built as a second driver host from that tree.
   driver can use DMA, which rules out NICs, storage and GPUs. MSI waits
   for the same reason.
 * One device per LKL instance (LKL's VFIO host bridge takes one).
+* Carried-in drivers are built into the driver host. Loading a vendor's
+  prebuilt `.ko` against Android's GKI ABI would need a GKI-compatible
+  driver host kernel. Ported drivers are built from source.
 * Device-tree (platform) devices for the driver host: MMIO regions and
   interrupts of non-PCI devices, as flare's `/dev/flarehw` gives them.
 * The driver host is tested on x86-64; ARM64 and RISC-V need LKL built

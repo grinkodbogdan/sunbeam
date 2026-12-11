@@ -133,7 +133,8 @@ static void h_print(const char *s, int len)
 		line[line_len] = 0;
 		/* Always show what drivers say; the rest of boot with -v. */
 		if (verbose || strstr(line, "pci ") || strstr(line, "i6300") || strstr(line, "watchdog") ||
-		    strstr(line, "probe") || strstr(line, "error") || strstr(line, "BUG") || strstr(line, "lkl_vfio"))
+		    strstr(line, "probe") || strstr(line, "error") || strstr(line, "BUG") || strstr(line, "lkl_vfio") ||
+		    strstr(line, "0000:00:00.0:") /* what any driver says about its device */)
 			printf("linux: %s\n", line);
 		line_len = 0;
 	}

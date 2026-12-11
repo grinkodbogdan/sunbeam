@@ -6,6 +6,13 @@
 # without file systems), linked with linuxdrv.c into one static program.
 # LKL's own VFIO PCI backend (tools/lkl/lib/vfio_pci.c) talks to Sunbeam's
 # /dev/vfio. First build: about 30 minutes on 2 cores.
+#
+# For a ported board (tools/port.py): SBPORT_CONFIG is the board's config
+# fragment, added after config-qemu; SBPORT_OVERLAY is a directory of
+# drivers carried in from other kernel trees (Android vendor drivers),
+# built into the library as drivers/sbport. Each carried driver is first
+# compiled on its own; one that does not build against this kernel is
+# left out and its errors go to OUT.triage instead of failing the build.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=$1
@@ -20,16 +27,47 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
     git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
 cd "$src"
-want=$(sha256sum "$here/config-qemu" | cut -d' ' -f1)
+frag=$(mktemp)
+trap 'rm -f "$frag"' EXIT
+cat "$here/config-qemu" > "$frag"
+[ -n "${SBPORT_CONFIG:-}" ] && cat "$SBPORT_CONFIG" >> "$frag"
+# The carried-in drivers: drivers/sbport, hooked into drivers/Makefile.
+rm -rf drivers/sbport
+sed -i '/^obj-y += sbport\/$/d' drivers/Makefile
+if [ -n "${SBPORT_OVERLAY:-}" ]; then
+    cp -r "$SBPORT_OVERLAY" drivers/sbport
+    echo 'obj-y += sbport/' >> drivers/Makefile
+fi
+want=$( (cat "$frag"; [ -n "${SBPORT_OVERLAY:-}" ] && find "$SBPORT_OVERLAY" -type f | sort | xargs cat) | sha256sum | cut -d' ' -f1)
 if [ "$(cat .sunbeam-config 2>/dev/null)" != "$want" ]; then
     make ARCH=lkl defconfig >/dev/null
     make -C tools/lkl "$src/.config" >/dev/null 2>&1 || true
-    cat "$here/config-qemu" >> .config
+    cat "$frag" >> .config
     make ARCH=lkl olddefconfig >/dev/null 2>&1
     for kv in $(grep -E '^CONFIG_[A-Za-z0-9_]+=y' "$here/config-qemu"); do
         grep -q "^$kv$" .config || { echo "linuxdrv/build.sh: ${kv%=*} did not take" >&2; exit 1; }
     done
+    # A board's options can name symbols this kernel lacks (an Android
+    # tree's architecture options): reported, not fatal.
+    if [ -n "${SBPORT_CONFIG:-}" ]; then
+        for kv in $(grep -E '^CONFIG_[A-Za-z0-9_]+=y' "$SBPORT_CONFIG"); do
+            grep -q "^$kv$" .config || echo "linuxdrv/build.sh: ${kv%=*} is not in this kernel (skipped)" >&2
+        done
+    fi
     echo "$want" > .sunbeam-config
+fi
+if [ -n "${SBPORT_OVERLAY:-}" ]; then
+    : > "$out.triage"
+    make ARCH=lkl prepare >/dev/null 2>&1
+    for d in $(sed -n 's/^obj-y += \(.*\)\/$/\1/p' drivers/sbport/Makefile); do
+        if make ARCH=lkl -k "drivers/sbport/$d/" > "$out.triage.$d" 2>&1; then
+            echo "built $d" >> "$out.triage"
+        else
+            { echo "left out $d:"; grep -E ": (fatal )?error:" "$out.triage.$d" | head -15; } >> "$out.triage"
+            sed -i "\|^obj-y += $d/\$|d" drivers/sbport/Makefile
+        fi
+        rm -f "$out.triage.$d"
+    done
 fi
 make -C tools/lkl -j"$(nproc)" "$src/tools/lkl/lib/lkl.o" "$src/tools/lkl/liblkl.a" >"$out.log" 2>&1 || { tail -30 "$out.log"; exit 1; }
 gcc -static -O2 -Wall -I tools/lkl/include -o "$out" "$here/linuxdrv.c" tools/lkl/liblkl.a -lpthread -lrt

@@ -1,0 +1,4 @@
+# An out-of-tree vendor module repository (as Android device trees ship
+# them: built with the GKI kernel's headers, loaded as .ko at boot).
+obj-m += mystery_sensor.o
+mystery_sensor-y := core.o of.o

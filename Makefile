@@ -66,7 +66,7 @@ KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port
 
 all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
 
@@ -202,6 +202,21 @@ test-drivers:
 	$(MAKE) --no-print-directory ARCH=x86_64 kernel linuxdrv
 	LINUXDRV=build/linuxdrv/linuxdrv sh tools/mkinitramfs.sh x86_64
 	python3 tools/linuxdrv_test.py
+
+# One-command porting, end to end on QEMU's PC: probe the hardware through
+# Sunbeam, take the watchdog's driver from the driver host's Linux and the
+# accelerator's from an Android vendor tree (a fixture), build, boot, bind.
+# Needs the driver host's kernel (make linuxdrv) the first time.
+PORT_ARGS ?= --qemu x86_64 --qemu-device edu,addr=0x5 --qemu-device i6300esb,addr=0x6 \
+	--qemu-device pci-testdev,addr=0x7 --only 0028,0030,0038 \
+	--tree vendor=tools/tests/port-drivers/android-vendor
+port:
+	$(MAKE) --no-print-directory ARCH=x86_64 kernel
+	sh tools/mkinitramfs.sh x86_64
+	python3 tools/port.py --name pc $(PORT_ARGS) --build
+
+test-port: port
+	python3 tools/port_test.py
 
 # Keeps build/deps (downloaded musl and BusyBox sources).
 clean:

@@ -220,6 +220,7 @@ tools/qemu_test.py       boot test, any target
 tools/linux_test.py      BusyBox test (MMU targets); micro_linux_test.py: RV32 no-MMU
 tools/build-micro-userland.sh, rv32-musl-cc   musl + NOMMU BusyBox for RV32
 tools/build-musl.sh      musl (static and libc.so) for AArch64/RV64 test programs
+tools/port.py            port a machine's drivers in one command (probe, match, carry in, build)
 tools/port-drivers.py    which Linux/Android drivers a board needs (config fragments)
 tools/linuxdrv_test.py   driver host test (make test-drivers)
 drivers/linuxdrv/        the driver host: Linux's drivers in a process (LKL over VFIO)
@@ -279,7 +280,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | Device enumeration | PCI (ECAM or ports, ACPI MCFG, device-tree routing) on PCs, ARM64 and RISC-V boards; shown in `/sys` and `/proc` |
 | Android | Binder (native service) and Android apps from their APKs with droid (both from flare), in 8 MB on all three architectures ([docs/android.md](docs/android.md)) |
 | Windows programs | 64-bit Win32 console programs run unmodified on x86-64: kernel PE loader, Sunbeam's ntdll and kernel32, threads, events, mutexes, files, heap ([docs/windows.md](docs/windows.md)). No SEH, CRT DLLs or GUI yet |
-| Foreign drivers | Linux's own drivers in a user-mode driver host (LKL) over VFIO; kill and restart without reboot; porting tool for mainline and Android kernels ([docs/drivers.md](docs/drivers.md)). No DMA until IOMMU domains |
+| Foreign drivers | Linux's own drivers in a user-mode driver host (LKL) over VFIO; kill and restart without reboot; one-command porting: the driver host's Linux first, then Android and vendor trees whose drivers are carried in and built, with a report of those that need hand porting ([docs/drivers.md](docs/drivers.md)). No DMA until IOMMU domains |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
