@@ -210,6 +210,15 @@ int dthost_init(struct lkl_host_operations *ops)
 	return 0;
 }
 
+/* Linux's command line for a board: leave on what Linux finds unused (the
+ * boot loader's display, the kernel's console and devices Linux has no
+ * driver for depend on it), do not wait for suppliers without drivers,
+ * and no DMA yet. */
+const char *dthost_cmdline(void)
+{
+	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive sunbeam_nodma";
+}
+
 /* What bound: every device on the platform and AMBA buses with a driver. */
 void dthost_report(void)
 {
@@ -251,36 +260,73 @@ void dthost_report(void)
 /* Input devices (keys, touch): their events, printed; -t keeps watching. */
 struct lkl_input_event { long long sec, usec; unsigned short type, code; int value; };
 
-void dthost_watch_input(int seconds)
+static int open_new_inputs(int *fds, int n)
 {
-	lkl_mount_fs("devtmpfs");
-	int fds[16], n = 0;
 	for (int i = 0; i < 16; i++) {
+		if (fds[i] >= 0)
+			continue;
 		char p[64];
 		snprintf(p, sizeof p, "/devtmpfs/input/event%d", i);
 		int fd = lkl_sys_open(p, LKL_O_RDONLY | LKL_O_NONBLOCK, 0);
-		if (fd >= 0) {
-			char name[64] = "?";
-			snprintf(p, sizeof p, "/sysfs/class/input/event%d/device/name", i);
-			int nf = lkl_sys_open(p, LKL_O_RDONLY, 0);
-			if (nf >= 0) {
-				long k = lkl_sys_read(nf, name, sizeof name - 1);
-				name[k > 0 ? k - 1 : 0] = 0;
-				lkl_sys_close(nf);
-			}
-			printf("linuxdrv: input event%d: %s\n", i, name);
-			fds[n++] = fd;
+		if (fd < 0)
+			continue;
+		char name[64] = "?";
+		snprintf(p, sizeof p, "/sysfs/class/input/event%d/device/name", i);
+		int nf = lkl_sys_open(p, LKL_O_RDONLY, 0);
+		if (nf >= 0) {
+			long k = lkl_sys_read(nf, name, sizeof name - 1);
+			name[k > 0 ? k - 1 : 0] = 0;
+			lkl_sys_close(nf);
 		}
+		printf("linuxdrv: input event%d: %s\n", i, name);
+		fds[i] = fd;
+		n++;
 	}
-	if (!n || seconds <= 0)
+	return n;
+}
+
+/* Input devices (keys, touch): their events, printed; -t keeps watching
+ * (and picks up devices whose drivers finish probing later). */
+void dthost_watch_input(int seconds)
+{
+	lkl_mount_fs("devtmpfs");
+	int fds[16];
+	for (int i = 0; i < 16; i++)
+		fds[i] = -1;
+	int n = open_new_inputs(fds, 0);
+	if (seconds <= 0)
 		return;
 	printf("linuxdrv: watching input for %d s\n", seconds);
-	for (int t = 0; t < seconds * 20; t++) {
-		for (int i = 0; i < n; i++) {
+	int x = -1, y = -1, down = 0, moved = 0;
+	for (long t = 0; t < seconds * 20L; t++) {
+		if (t % 40 == 39) {
+			int before = n;
+			n = open_new_inputs(fds, n);
+			if (n != before)
+				dthost_report();
+		}
+		for (int i = 0; i < 16; i++) {
 			struct lkl_input_event ev;
-			while (lkl_sys_read(fds[i], (void *)&ev, sizeof ev) == sizeof ev)
-				if (ev.type == 1) /* EV_KEY */
+			if (fds[i] < 0)
+				continue;
+			while (lkl_sys_read(fds[i], (void *)&ev, sizeof ev) == sizeof ev) {
+				if (ev.type == 1 && ev.code == 330) { /* BTN_TOUCH */
+					down = ev.value;
+					if (!down && x >= 0)
+						printf("linuxdrv: touch up at %d,%d\n", x, y);
+				} else if (ev.type == 1) { /* EV_KEY */
 					printf("linuxdrv: key %u %s\n", ev.code, ev.value ? "down" : "up");
+				} else if (ev.type == 3 && (ev.code == 0x35 || ev.code == 0)) { /* ABS_MT_POSITION_X / ABS_X */
+					x = ev.value;
+					moved = 1;
+				} else if (ev.type == 3 && (ev.code == 0x36 || ev.code == 1)) {
+					y = ev.value;
+					moved = 1;
+				} else if (ev.type == 0 && moved && down) { /* SYN_REPORT */
+					printf("linuxdrv: touch %d,%d\n", x, y);
+					moved = 0;
+				}
+			}
 		}
 		usleep(50000);
 	}

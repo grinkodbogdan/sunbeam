@@ -139,6 +139,11 @@ cat > "$STAGE/init" <<'INIT'
 #!/bin/sh
 cat /etc/motd
 echo "kernel: $(uname -sr)  machine: $(uname -m)"
+# dthost on the kernel command line: start Linux's drivers on the board's
+# own devices (the driver host stays up; its output comes here).
+if [ -x /bin/linuxdrv ] && grep -qw dthost /proc/cmdline 2>/dev/null; then
+    /bin/linuxdrv --dt -m 64 -t 86400 &
+fi
 exec /bin/sh
 INIT
 chmod 755 "$STAGE/init"

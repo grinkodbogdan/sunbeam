@@ -1,0 +1,4 @@
+# Mi 5 driver host: what the device tree does not name (Synaptics RMI4
+# function 12, the touch sensor itself).
+CONFIG_RMI4_F12=y
+CONFIG_RMI4_F11=y

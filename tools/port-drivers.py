@@ -344,13 +344,24 @@ def kconfig_depends(tree, symbols):
                     if m and "||" not in m.group(1) and "!" not in m.group(1) and "=" not in m.group(1):
                         table[cur] |= set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", m.group(1)))
     deps = {}
+    # Never switch on architecture or core options from a driver's
+    # dependencies (the driver host's kernel is its own architecture: LKL),
+    # and follow direct dependencies only (deeper, Kconfig's "if" blocks
+    # pull in whole unrelated subsystems; olddefconfig drops what is
+    # still missing, and the build reports it).
+    deny = re.compile(r"^(MMU|SMP|64BIT|ARM|ARM64|X86|X86_64|RISCV|PPC.*|MIPS.*|COMPILE_TEST|EXPERT|BROKEN|NUMA|"
+                      r"HAVE_.*|ARCH_HAS_.*|ARCH_WANT.*|ARCH_SUPPORTS.*|GENERIC_.*|CPU_.*|.*TRACE.*|.*TRACING.*|"
+                      r"DEBUG_.*|STACKTRACE.*|PCI_MSI|IOMMU_DMA|DMA_.*|SWIOTLB|KVM.*)$")
     for sym in symbols:
-        seen, todo = set(), [sym[len("CONFIG_"):]]
-        while todo:
-            for d in table.get(todo.pop(), ()):
-                if d not in seen and d not in ("y", "m", "n", "MODULES", "COMPILE_TEST"):
-                    seen.add(d)
-                    todo.append(d)
+        seen, frontier = set(), [sym[len("CONFIG_"):]]
+        for _ in range(1):
+            nxt = []
+            for f in frontier:
+                for d in table.get(f, ()):
+                    if d not in seen and d not in ("y", "m", "n", "MODULES") and not deny.match(d):
+                        seen.add(d)
+                        nxt.append(d)
+            frontier = nxt
         deps[sym] = {"CONFIG_" + d for d in seen}
     return deps
 

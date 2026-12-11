@@ -12,8 +12,8 @@ unsafe extern "Rust" {
 pub(crate) fn start(boot: BootData, entry_cycles: u64) -> ! {
     bootchart::set_entry(entry_cycles);
     let fb = boot.fb;
-    if let Some(fb) = fb {
-        crate::fbcon::init(fb);
+    if fb.is_some() && !crate::fbcon::present() {
+        crate::fbcon::init(fb.unwrap_or_else(|| unreachable!()));
     }
     platform::init(boot);
     arch::init_cpu();

@@ -3,4 +3,5 @@ struct lkl_host_operations;
 extern int dthost_verbose;
 int dthost_init(struct lkl_host_operations *ops);
 void dthost_report(void);
+const char *dthost_cmdline(void);
 void dthost_watch_input(int seconds);

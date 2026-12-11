@@ -1,0 +1,4 @@
+# Mi 5, first device-tree bring-up: the SoC base (clocks, pins, RPM over
+# GLINK, regulators, PMICs) plus the keys and the touchscreen. Nothing that
+# needs DMA (display, GPU, UFS, USB, remoteprocs) yet.
+xo-board|sleep-clk|divclk|^/remoteproc$|glink-edge$|rpm-requests$|rpm-requests/clock-controller|rpm-requests/regulators|^/smem$|hwlock@|mailbox@9820000|clock-controller@300000|pinctrl@1010000|spmi@400f000$|pmic@[0-3]$|pwrkey|resin|pmic@[02]/gpio|pmic@0/rtc|i2c@75ba000|synaptics|gpio-keys|vph-pwr|vdd-3v2-tp

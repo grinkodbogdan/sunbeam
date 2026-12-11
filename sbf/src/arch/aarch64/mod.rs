@@ -61,15 +61,19 @@ extern "C" fn sbf_a64_entry(dtb: usize, entry_cycles: u64) -> ! {
     if let Some(f) = fdt {
         f.fill(&mut b);
     }
-    if b.msm8996 {
-        msm8996::early(&mut b);
-    }
-    if found {
-        refine_direct_map(&mut b);
-    }
+    // Consoles first, so that anything going wrong below is seen.
     if let Some((i, d)) = b.first_device(|d| d.kind == DeviceKind::Pl011) {
         console::early_init(&d);
         b.early_console = Some(i);
+    }
+    if b.msm8996 {
+        msm8996::early(&mut b);
+    }
+    if let Some(fb) = b.fb {
+        crate::fbcon::init(fb);
+    }
+    if found {
+        refine_direct_map(&mut b);
     }
     if !found {
         panic!("no device tree found");

@@ -1,5 +1,5 @@
 diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
-index ffb706aa7..09cfe1b4c 100644
+index ffb706aa7..2d6a26860 100644
 --- a/arch/lkl/Kconfig
 +++ b/arch/lkl/Kconfig
 @@ -15,6 +15,10 @@ config LKL
@@ -13,6 +13,295 @@ index ffb706aa7..09cfe1b4c 100644
  
  config LKL_FUZZING
  	bool "LLVM fuzzing instrumentation"
+@@ -196,3 +200,4 @@ config LKL_HOST_MEMMOVE
+ 	help
+ 	  Set to "y" if LKL should call the host memmove hook instead of
+ 	  performing memory moves manually.
++source "arch/lkl/Kconfig.platforms"
+diff --git a/arch/lkl/Kconfig.platforms b/arch/lkl/Kconfig.platforms
+new file mode 100644
+index 000000000..e37d8b28a
+--- /dev/null
++++ b/arch/lkl/Kconfig.platforms
+@@ -0,0 +1,278 @@
++# SoC platform symbols as on arm64 and riscv, so a board's drivers
++# ("depends on ARCH_QCOM") can be built into a Sunbeam driver host.
++# Only GPIOLIB and PINCTRL are selected: no architecture code comes
++# with them (interrupts, timers and cores belong to Sunbeam's kernel).
++
++menu "SoC platforms (driver host)"
++
++config ARCH_ACTIONS
++	bool "ARCH_ACTIONS"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_AIROHA
++	bool "ARCH_AIROHA"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_ALPINE
++	bool "ARCH_ALPINE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_APPLE
++	bool "ARCH_APPLE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BCM2835
++	bool "ARCH_BCM2835"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BCMBCA
++	bool "ARCH_BCMBCA"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BCM_IPROC
++	bool "ARCH_BCM_IPROC"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BERLIN
++	bool "ARCH_BERLIN"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BITMAIN
++	bool "ARCH_BITMAIN"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_BRCMSTB
++	bool "ARCH_BRCMSTB"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_EXYNOS
++	bool "ARCH_EXYNOS"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_HISI
++	bool "ARCH_HISI"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_INTEL_SOCFPGA
++	bool "ARCH_INTEL_SOCFPGA"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_K3
++	bool "ARCH_K3"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_KEEMBAY
++	bool "ARCH_KEEMBAY"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_LAYERSCAPE
++	bool "ARCH_LAYERSCAPE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_LG1K
++	bool "ARCH_LG1K"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MA35
++	bool "ARCH_MA35"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MEDIATEK
++	bool "ARCH_MEDIATEK"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MESON
++	bool "ARCH_MESON"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MVEBU
++	bool "ARCH_MVEBU"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MXC
++	bool "ARCH_MXC"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_NPCM
++	bool "ARCH_NPCM"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_PENSANDO
++	bool "ARCH_PENSANDO"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_QCOM
++	bool "ARCH_QCOM"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_REALTEK
++	bool "ARCH_REALTEK"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_RENESAS
++	bool "ARCH_RENESAS"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_ROCKCHIP
++	bool "ARCH_ROCKCHIP"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_S32
++	bool "ARCH_S32"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SEATTLE
++	bool "ARCH_SEATTLE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SPARX5
++	bool "ARCH_SPARX5"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SPRD
++	bool "ARCH_SPRD"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_STM32
++	bool "ARCH_STM32"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SUNXI
++	bool "ARCH_SUNXI"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SYNQUACER
++	bool "ARCH_SYNQUACER"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_TEGRA
++	bool "ARCH_TEGRA"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_TESLA_FSD
++	bool "ARCH_TESLA_FSD"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_THUNDER
++	bool "ARCH_THUNDER"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_THUNDER2
++	bool "ARCH_THUNDER2"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_UNIPHIER
++	bool "ARCH_UNIPHIER"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_VEXPRESS
++	bool "ARCH_VEXPRESS"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_VISCONTI
++	bool "ARCH_VISCONTI"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_XGENE
++	bool "ARCH_XGENE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_ZYNQMP
++	bool "ARCH_ZYNQMP"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_CANAAN
++	bool "ARCH_CANAAN"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MICROCHIP
++	bool "ARCH_MICROCHIP"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_MICROCHIP_POLARFIRE
++	bool "ARCH_MICROCHIP_POLARFIRE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SIFIVE
++	bool "ARCH_SIFIVE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_SOPHGO
++	bool "ARCH_SOPHGO"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_STARFIVE
++	bool "ARCH_STARFIVE"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_THEAD
++	bool "ARCH_THEAD"
++	select GPIOLIB
++	select PINCTRL
++
++config ARCH_VIRT
++	bool "ARCH_VIRT"
++	select GPIOLIB
++	select PINCTRL
++
++config SOC_CANAAN_K210
++	bool "SOC_CANAAN_K210"
++	select GPIOLIB
++	select PINCTRL
++
++config SOC_STARFIVE
++	bool "SOC_STARFIVE"
++	select GPIOLIB
++	select PINCTRL
++
++endmenu
 diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
 index 003ca5a75..03ff7b897 100644
 --- a/arch/lkl/Makefile
@@ -256,18 +545,19 @@ index fdbabc3e6..b65b72b56 100644
  }
  
 diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
-index 57b075200..a0f58bf6e 100644
+index 57b075200..4b6f67b8e 100644
 --- a/arch/lkl/kernel/setup.c
 +++ b/arch/lkl/kernel/setup.c
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  #include <asm/syscalls.h>
  #include <asm/cpu.h>
  #include <linux/screen_info.h>
 +#include <linux/of_fdt.h>
++#include <linux/of.h>
  
  struct lkl_host_operations *lkl_ops;
  static char cmd_line[COMMAND_LINE_SIZE];
-@@ -22,6 +23,10 @@ static int is_running;
+@@ -22,6 +24,40 @@ static int is_running;
  void (*pm_power_off)(void) = NULL;
  static unsigned long mem_size = 64 * 1024 * 1024;
  
@@ -275,62 +565,50 @@ index 57b075200..a0f58bf6e 100644
 + * lkl_start_kernel (a Sunbeam driver host reads it from /dev/sunbeam-hw). */
 +void *lkl_dtb;
 +
++/* "sunbeam_nodma": the host cannot give devices DMA yet (no IOMMU domains),
++ * so drivers must not get DMA channels: their "dmas" are taken out of the
++ * tree and drivers that can (I2C/SPI QUP, UARTs) use PIO. */
++static bool lkl_nodma __initdata;
++
++static int __init setup_nodma(char *str)
++{
++	lkl_nodma = true;
++	return 0;
++}
++early_param("sunbeam_nodma", setup_nodma);
++
++#ifdef CONFIG_OF
++static void __init strip_dma(void)
++{
++	struct device_node *np;
++
++	for_each_of_allnodes(np) {
++		struct property *p;
++
++		p = of_find_property(np, "dmas", NULL);
++		if (p)
++			of_remove_property(np, p);
++		p = of_find_property(np, "dma-names", NULL);
++		if (p)
++			of_remove_property(np, p);
++	}
++}
++#endif
++
  struct screen_info screen_info;
  
  static long lkl_panic_blink(int state)
-@@ -43,6 +48,10 @@ void __init setup_arch(char **cl)
+@@ -43,6 +79,13 @@ void __init setup_arch(char **cl)
  	panic_blink = lkl_panic_blink;
  	parse_early_param();
  	bootmem_init(mem_size);
 +#ifdef CONFIG_OF
-+	if (lkl_dtb && early_init_dt_verify(lkl_dtb))
++	if (lkl_dtb && early_init_dt_verify(lkl_dtb)) {
 +		unflatten_and_copy_device_tree();
++		if (lkl_nodma)
++			strip_dma();
++	}
 +#endif
  }
  
  static void __init lkl_run_kernel(void *arg)
-diff --git a/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds b/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds
-new file mode 100644
-index 000000000..3276213cb
---- /dev/null
-+++ b/arch/lkl/kernel/vmlinux-fuzzing-postlink.lds
-@@ -0,0 +1,39 @@
-+OUTPUT_FORMAT("elf64-littleaarch64")
-+jiffies = jiffies_64;
-+SECTIONS
-+{
-+ .text :
-+ {
-+  _stext = .;
-+  _text = . ;
-+  text = . ;
-+  . = ALIGN((1 << 12));
-+  _sinittext = .;
-+  *(.init.text .init.text.*) *(.text.startup)
-+  _einittext = .;
-+  . = ALIGN(0); *(.text.hot .text.hot.*) *(.text .text.fixup) *(.text.unlikely .text.unlikely.*) *(.text.unknown .text.unknown.*) . = ALIGN(0); __noinstr_text_start = .; *(.noinstr.text) __cpuidle_text_start = .; *(.cpuidle.text) __cpuidle_text_end = .; __noinstr_text_end = .; *(.ref.text) *(.text.asan.* .text.tsan.*)
-+  . = ALIGN(0); __sched_text_start = .; *(.sched.text) __sched_text_end = .;
-+  . = ALIGN(0); __lock_text_start = .; *(.spinlock.text) __lock_text_end = .;
-+  . = ALIGN(0); __irqentry_text_start = .; *(.irqentry.text) __irqentry_text_end = .;
-+  . = ALIGN(0); __softirqentry_text_start = .; *(.softirqentry.text) __softirqentry_text_end = .;
-+  _etext = .;
-+ }
-+ __init_begin = .;
-+ .init.data : AT(ADDR(.init.data) - 0) { KEEP(*(SORT(___kentry+*))) *(.init.data .init.data.*) *(.init.rodata .init.rodata.*) . = ALIGN(8); __start_ftrace_events = .; KEEP(*(_ftrace_events)) __stop_ftrace_events = .; __start_ftrace_eval_maps = .; KEEP(*(_ftrace_eval_map)) __stop_ftrace_eval_maps = .; . = ALIGN(8); __clk_of_table = .; KEEP(*(__clk_of_table)) KEEP(*(__clk_of_table_end)) . = ALIGN(8); __reservedmem_of_table = .; KEEP(*(__reservedmem_of_table)) KEEP(*(__reservedmem_of_table_end)) . = ALIGN(32); __dtb_start = .; KEEP(*(.dtb.init.rodata)) __dtb_end = .; . = ALIGN(8); __irqchip_of_table = .; KEEP(*(__irqchip_of_table)) KEEP(*(__irqchip_of_table_end)) . = ALIGN(8); __kunit_init_suites_start = .; KEEP(*(.kunit_init_test_suites)) __kunit_init_suites_end = .; . = ALIGN(16); __setup_start = .; KEEP(*(.init.setup)) __setup_end = .; __initcall_start = .; KEEP(*(.initcallearly.init)) __initcall0_start = .; KEEP(*(.initcall0.init)) KEEP(*(.initcall0s.init)) __initcall1_start = .; KEEP(*(.initcall1.init)) KEEP(*(.initcall1s.init)) __initcall2_start = .; KEEP(*(.initcall2.init)) KEEP(*(.initcall2s.init)) __initcall3_start = .; KEEP(*(.initcall3.init)) KEEP(*(.initcall3s.init)) __initcall4_start = .; KEEP(*(.initcall4.init)) KEEP(*(.initcall4s.init)) __initcall5_start = .; KEEP(*(.initcall5.init)) KEEP(*(.initcall5s.init)) __initcallrootfs_start = .; KEEP(*(.initcallrootfs.init)) KEEP(*(.initcallrootfss.init)) __initcall6_start = .; KEEP(*(.initcall6.init)) KEEP(*(.initcall6s.init)) __initcall7_start = .; KEEP(*(.initcall7.init)) KEEP(*(.initcall7s.init)) __initcall_end = .; __con_initcall_start = .; KEEP(*(.con_initcall.init)) __con_initcall_end = .; }
-+ . = ALIGN((1 << 12)); .data..percpu : AT(ADDR(.data..percpu) - 0) { __per_cpu_load = .; __per_cpu_start = .; *(.data..percpu..first) . = ALIGN((1 << 12)); *(.data..percpu..page_aligned) . = ALIGN((1 << 5)); *(.data..percpu..read_mostly) . = ALIGN((1 << 5)); *(.data..percpu) *(.data..percpu..shared_aligned) __per_cpu_end = .; }
-+ __init_end = .;
-+ _sdata = .;
-+ . = ALIGN(((1 << 12))); .rodata : AT(ADDR(.rodata) - 0) { __start_rodata = .; *(.rodata) *(.rodata.*) . = ALIGN(32); __sched_class_highest = .; *(__stop_sched_class) *(__dl_sched_class) *(__rt_sched_class) *(__fair_sched_class) *(__ext_sched_class) *(__idle_sched_class) __sched_class_lowest = .; . = ALIGN(8); __start___tracepoints_ptrs = .; KEEP(*(__tracepoints_ptrs)) __stop___tracepoints_ptrs = .; *(__tracepoints_strings) } .rodata1 : AT(ADDR(.rodata1) - 0) { *(.rodata1) } .pci_fixup : AT(ADDR(.pci_fixup) - 0) { __start_pci_fixups_early = .; KEEP(*(.pci_fixup_early)) __end_pci_fixups_early = .; __start_pci_fixups_header = .; KEEP(*(.pci_fixup_header)) __end_pci_fixups_header = .; __start_pci_fixups_final = .; KEEP(*(.pci_fixup_final)) __end_pci_fixups_final = .; __start_pci_fixups_enable = .; KEEP(*(.pci_fixup_enable)) __end_pci_fixups_enable = .; __start_pci_fixups_resume = .; KEEP(*(.pci_fixup_resume)) __end_pci_fixups_resume = .; __start_pci_fixups_suspend = .; KEEP(*(.pci_fixup_suspend)) __end_pci_fixups_suspend = .; __start_pci_fixups_resume_early = .; KEEP(*(.pci_fixup_resume_early)) __end_pci_fixups_resume_early = .; __start_pci_fixups_suspend_late = .; KEEP(*(.pci_fixup_suspend_late)) __end_pci_fixups_suspend_late = .; } __ksymtab : AT(ADDR(__ksymtab) - 0) { __start___ksymtab = .; KEEP(*(SORT(___ksymtab+*))) __stop___ksymtab = .; } __ksymtab_gpl : AT(ADDR(__ksymtab_gpl) - 0) { __start___ksymtab_gpl = .; KEEP(*(SORT(___ksymtab_gpl+*))) __stop___ksymtab_gpl = .; } __kcrctab : AT(ADDR(__kcrctab) - 0) { __start___kcrctab = .; KEEP(*(SORT(___kcrctab+*))) __stop___kcrctab = .; } __kcrctab_gpl : AT(ADDR(__kcrctab_gpl) - 0) { __start___kcrctab_gpl = .; KEEP(*(SORT(___kcrctab_gpl+*))) __stop___kcrctab_gpl = .; } __ksymtab_strings : AT(ADDR(__ksymtab_strings) - 0) { *(__ksymtab_strings) } __init_rodata : AT(ADDR(__init_rodata) - 0) { *(.ref.rodata) } __param : AT(ADDR(__param) - 0) { __start___param = .; KEEP(*(__param)) __stop___param = .; } __modver : AT(ADDR(__modver) - 0) { __start___modver = .; KEEP(*(__modver)) __stop___modver = .; } /DISCARD/ : { *(.note.GNU-stack) *(.note.gnu.property) } .notes : AT(ADDR(.notes) - 0) { __start_notes = .; KEEP(*(.note.*)) __stop_notes = .; } . = ALIGN(((1 << 12))); __end_rodata = .;
-+ . = ALIGN((1 << 12)); .data : AT(ADDR(.data) - 0) { . = ALIGN((4096)); __start_init_stack = .; init_thread_union = .; init_stack = .; KEEP(*(.data..init_task)) KEEP(*(.data..init_thread_info)) . = __start_init_stack + (4096); __end_init_stack = .; . = ALIGN((1 << 12)); __nosave_begin = .; *(.data..nosave) . = ALIGN((1 << 12)); __nosave_end = .; . = ALIGN((1 << 12)); *(.data..page_aligned) . = ALIGN((1 << 12)); . = ALIGN((1 << 5)); *(.data..cacheline_aligned) . = ALIGN((1 << 5)); *(.data..read_mostly) . = ALIGN((1 << 5)); *(.xiptext) *(.data) *(.data..decrypted) *(.ref.data) *(.data..shared_aligned) *(.data.unlikely) __start_once = .; *(.data.once) __end_once = .; . = ALIGN(32); *(__tracepoints) . = ALIGN(8); __start___dyndbg_classes = .; KEEP(*(__dyndbg_classes)) __stop___dyndbg_classes = .; __start___dyndbg = .; KEEP(*(__dyndbg)) __stop___dyndbg = .; . = ALIGN(8); __start_alloc_tags = .; KEEP(*(alloc_tags)) __stop_alloc_tags = .; __start___trace_bprintk_fmt = .; KEEP(*(__trace_printk_fmt)) __stop___trace_bprintk_fmt = .; __start___tracepoint_str = .; KEEP(*(__tracepoint_str)) __stop___tracepoint_str = .; . = ALIGN(8); __kunit_suites_start = .; KEEP(*(.kunit_test_suites)) __kunit_suites_end = .; CONSTRUCTORS }
-+ _edata = .;
-+ __start_ro_after_init = .;
-+ .data..ro_after_init : { *(.data..ro_after_init)}
-+ . = ALIGN(16); __ex_table : AT(ADDR(__ex_table) - 0) { __start___ex_table = .; KEEP(*(__ex_table)) __stop___ex_table = .; }
-+ __end_ro_after_init = .;
-+ /DISCARD/ : { *(.note.GNU-stack) *(.note.gnu.property) } .notes : AT(ADDR(.notes) - 0) { __start_notes = .; KEEP(*(.note.*)) __stop_notes = .; }
-+ . = ALIGN(0); __bss_start = .; . = ALIGN(0); .sbss : AT(ADDR(.sbss) - 0) { *(.dynsbss) *(.sbss) *(.scommon) } . = ALIGN(0); .bss : AT(ADDR(.bss) - 0) { . = ALIGN((1 << 12)); *(.bss..page_aligned) . = ALIGN((1 << 12)); *(.dynbss) *(.bss) *(COMMON) } . = ALIGN(0); __bss_stop = .;
-+ _end = .;
-+ .stab 0 : { *(.stab) } .stabstr 0 : { *(.stabstr) } .stab.excl 0 : { *(.stab.excl) } .stab.exclstr 0 : { *(.stab.exclstr) } .stab.index 0 : { *(.stab.index) } .stab.indexstr 0 : { *(.stab.indexstr) }
-+ .debug 0 : { *(.debug) } .line 0 : { *(.line) } .debug_srcinfo 0 : { *(.debug_srcinfo) } .debug_sfnames 0 : { *(.debug_sfnames) } .debug_aranges 0 : { *(.debug_aranges) } .debug_pubnames 0 : { *(.debug_pubnames) } .debug_info 0 : { *(.debug_info .gnu.linkonce.wi.*) } .debug_abbrev 0 : { *(.debug_abbrev) } .debug_line 0 : { *(.debug_line) } .debug_frame 0 : { *(.debug_frame) } .debug_str 0 : { *(.debug_str) } .debug_loc 0 : { *(.debug_loc) } .debug_macinfo 0 : { *(.debug_macinfo) } .debug_pubtypes 0 : { *(.debug_pubtypes) } .debug_ranges 0 : { *(.debug_ranges) } .debug_weaknames 0 : { *(.debug_weaknames) } .debug_funcnames 0 : { *(.debug_funcnames) } .debug_typenames 0 : { *(.debug_typenames) } .debug_varnames 0 : { *(.debug_varnames) } .debug_gnu_pubnames 0 : { *(.debug_gnu_pubnames) } .debug_gnu_pubtypes 0 : { *(.debug_gnu_pubtypes) } .debug_types 0 : { *(.debug_types) } .debug_addr 0 : { *(.debug_addr) } .debug_line_str 0 : { *(.debug_line_str) } .debug_loclists 0 : { *(.debug_loclists) } .debug_macro 0 : { *(.debug_macro) } .debug_names 0 : { *(.debug_names) } .debug_rnglists 0 : { *(.debug_rnglists) } .debug_str_offsets 0 : { *(.debug_str_offsets) }
-+ /DISCARD/ : { *(.exit.text) *(.text.exit) *(.exit.data .exit.data.*) *(.fini_array .fini_array.*) *(.dtors .dtors.*) *(.exitcall.exit) *(.discard) *(.discard.*) *(.export_symbol) *(.modinfo) *(.gnu.version*) }
-+}

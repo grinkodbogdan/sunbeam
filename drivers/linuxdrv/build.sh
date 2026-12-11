@@ -33,9 +33,17 @@ fi
 cd "$src"
 # Sunbeam's device-tree support: the board's tree from /dev/sunbeam-hw,
 # its interrupt controller replaced by host-forwarded interrupts.
-if ! git apply -R --check "$here/lkl/sunbeam-dt.patch" 2>/dev/null; then
-    git apply "$here/lkl/sunbeam-dt.patch"
+# (A tree with an older version of the patch gets it swapped. patch(1),
+# not git: build trees may be plain copies.)
+if ! cmp -s "$here/lkl/sunbeam-dt.patch" .sunbeam-dt.patch; then
+    if [ -f .sunbeam-dt.patch ]; then
+        patch -s -R -p1 < .sunbeam-dt.patch
+    elif patch -s -R -p1 --dry-run < "$here/lkl/sunbeam-dt.patch" >/dev/null 2>&1; then
+        patch -s -R -p1 < "$here/lkl/sunbeam-dt.patch" # applied by hand earlier
+    fi
+    patch -s -p1 < "$here/lkl/sunbeam-dt.patch"
 fi
+cp "$here/lkl/sunbeam-dt.patch" .sunbeam-dt.patch
 CROSS=${CROSS_COMPILE:-}
 BASE=$here/${LINUXDRV_CONFIG:-config-qemu}
 frag=$(mktemp)

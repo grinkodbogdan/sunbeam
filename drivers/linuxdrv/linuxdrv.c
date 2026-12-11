@@ -233,7 +233,7 @@ int main(int argc, char **argv)
 	if (dt) {
 		if (dthost_init(&ops) < 0)
 			return 1;
-		snprintf(cmd, sizeof(cmd), "mem=%dM loglevel=7", mib);
+		snprintf(cmd, sizeof(cmd), "mem=%dM loglevel=7 %s", mib, dthost_cmdline());
 		printf("linuxdrv: starting Linux 6.12 (LKL) with %d MiB for the board's devices\n", mib);
 		if (lkl_init(&ops) < 0 || lkl_start_kernel(cmd) < 0) {
 			printf("linuxdrv: Linux did not start\n");

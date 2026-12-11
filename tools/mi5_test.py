@@ -21,7 +21,9 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "build", "mi5")
-FB, W, H = 0x83401000, 1080, 1920
+# (QEMU has no MDP to move the scanout off a big ramdisk, as Sunbeam does
+# on the phone: the test tree puts the splash buffer past it instead.)
+FB, W, H = 0x84001000, 1080, 1920
 PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
 passed = 0
 
@@ -39,7 +41,12 @@ def check(cond, what, out=""):
 subprocess.run(["qemu-system-aarch64", "-machine", f"virt,gic-version=3,dumpdtb={OUT}/virt.dtb", "-cpu", "cortex-a53",
                 "-m", "5G", "-display", "none"], check=True, capture_output=True)
 dts = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", f"{OUT}/virt.dtb"], check=True, capture_output=True, text=True).stdout
-initrd = os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
+# With the board's driver host (make mi5 after tools/port.py --name mi5):
+# booted with hw=1 dthost, Linux's Snapdragon drivers start against QEMU's
+# empty address space and fail; Sunbeam must not care.
+PORTED = os.path.join(ROOT, "build", "port", "mi5", "initramfs.cpio")
+DTHOST = os.path.exists(PORTED)
+initrd = PORTED if DTHOST else os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
 isz = os.path.getsize(initrd)
 dts = dts.replace('compatible = "linux,dummy-virt";', 'compatible = "xiaomi,gemini", "qcom,msm8996";', 1)
 # The 3 GB Mi 5's banks as LK reports them: the one above 4 GiB first.
@@ -50,12 +57,13 @@ dts = dts[:i] + dts[i:].replace("\tchosen {", f"""\tchosen {{
 		#size-cells = <2>;
 		ranges;
 		linux,initrd-start = <0x0 0x82a00000>;
-		linux,initrd-end = <0x0 {0x82a00000 + isz:#x}>;""", 1)
+		linux,initrd-end = <0x0 {0x82a00000 + isz:#x}>;
+		bootargs = "{'hw=1 dthost' if DTHOST else ''}";""", 1)
 i = dts.index("\tchosen {")
 j = dts.index("\t};", i)
 dts = dts[:j] + f"""\t\tframebuffer@83401000 {{
 			compatible = "simple-framebuffer";
-			reg = <0x0 0x83401000 0x0 {W * H * 3:#x}>;
+			reg = <0x0 {FB:#x} 0x0 {W * H * 3:#x}>;
 			width = <{W}>; height = <{H}>; stride = <{W * 3}>; format = "r8g8b8";
 		}};
 """ + dts[j:]
@@ -108,7 +116,7 @@ def wait_for(rx, timeout):
 
 boot = wait_for(PROMPT, 60)
 check("on Xiaomi Mi 5" in boot, "boots from 0x80008000 (moved to its link address) as \"Xiaomi Mi 5\"", boot)
-check("framebuffer console: 1080x1920 at 0x83401000" in boot, "framebuffer console on the splash buffer", boot)
+check(f"framebuffer console: 1080x1920 at {FB:#x}" in boot, "framebuffer console on the splash buffer", boot)
 for ch in "uname -m; echo $((6*7))\r":
     p.stdin.write(ch.encode())
     p.stdin.flush()
@@ -157,6 +165,9 @@ screen = "\n".join(l for l in lines if l)
 open(f"{OUT}/screen.txt", "w").write(screen + "\n")
 check("Sunbeam" in screen and "Xiaomi Mi 5" in screen, "the boot log is on the screen (decoded from the framebuffer)", screen)
 check("42" in screen, "the shell session is on the screen too", screen)
+if DTHOST:
+    check("device tree from Sunbeam" in log or "device tree from Sunbeam" in boot + out,
+          "the board's driver host starts on the phone's device tree (hw=1 dthost)", boot + out + log)
 ro = open(f"{OUT}/ramoops.raw", "rb").read()
 import struct
 sig, pos, size = struct.unpack("<III", ro[:12])

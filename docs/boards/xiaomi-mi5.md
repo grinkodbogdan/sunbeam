@@ -41,6 +41,44 @@ listed first) and every carve-out of its tree; it reproduced the panic,
 and passes with the zone mapped. The panic handler now collects its text
 first and shows it in one piece, and a nested panic shows on the screen.
 
+**Third try:** boots to the BusyBox prompt on the phone (photo of the
+screen, 11 December 2026).
+
+## Linux's drivers on the phone (stage 1: keys and touch)
+
+`tools/port.py` builds the driver host for the phone from its own device
+tree, the same way for any board:
+
+```
+python3 tools/port.py --name mi5 --arch arm64 --dtb build/mi5/gemini.dtb \
+    --host-tree build/deps/lkl-arm64 --tree msm8996=~/msm8996-mainline \
+    --include "$(grep -v '^#' boards/mi5/port-stage1.txt | tr -d '\n')" \
+    --config-extra boards/mi5/config-extra --build
+RAMDISK=build/port/mi5/initramfs.cpio CMDLINE="hw=1 dthost" sh tools/build-mi5.sh
+```
+
+Stage 1 (`boards/mi5/port-stage1.txt`) is the SoC base and the input
+devices:
+* clocks (GCC, RPM clocks over GLINK and shared memory);
+* pins;
+* PMICs over SPMI;
+* RPM and PMIC regulators;
+* the power and volume keys, the home key, and the Synaptics touchscreen
+  on BLSP2 I2C 6.
+
+It leaves out everything that needs DMA (display, GPU, UFS, USB, the
+DSPs), since there are no IOMMU domains yet. Linux runs with
+`clk_ignore_unused pd_ignore_unused regulator_ignore_unused`, so it
+switches off nothing that the boot loader, the console or devices
+without drivers depend on. With `sunbeam_nodma`, I2C uses PIO.
+
+With `hw=1 dthost` the image starts the driver host at boot. Its lines
+start with `linuxdrv:`:
+* each Linux driver that bound to a device of the phone;
+* then key presses (`key 116` power, `115` volume up, `114` volume down,
+  `102` home);
+* then touches (`touch x,y`).
+
 ## Trying it (nothing is written to the phone)
 
 With the bootloader unlocked, hold Volume Down + Power to reach fastboot,

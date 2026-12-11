@@ -159,6 +159,7 @@ def main():
     ap.add_argument("--exclude", help="regex: leave out devices whose node, driver or option matches")
     ap.add_argument("--arch", choices=["x86_64", "arm64"], default="x86_64",
                     help="the driver host's CPU (arm64: phones and boards, with the device-tree base config)")
+    ap.add_argument("--config-extra", help="file of CONFIG_ lines to add (what the device tree does not name)")
     ap.add_argument("--build", action="store_true", help="build the driver host and the initramfs")
     a = ap.parse_args()
 
@@ -194,10 +195,10 @@ def main():
     report = json.load(open(os.path.join(out, "report.json")))
     # Narrow the port (a first bring-up enables a few subsystems at a time).
     def keep(r):
-        text = " ".join(str(r.get(k) or "") for k in ("device", "driver", "config", "match"))
-        if a.include and not re.search(a.include, text):
+        fields = [str(r.get(k) or "") for k in ("device", "driver", "config", "match")]
+        if a.include and not any(re.search(a.include, f) for f in fields):
             return False
-        return not (a.exclude and re.search(a.exclude, text))
+        return not (a.exclude and any(re.search(a.exclude, f) for f in fields))
     dropped = [r for r in report if r["tree"] and not keep(r)]
     report = [r for r in report if keep(r) or not r["tree"]]
     if dropped:
@@ -239,6 +240,9 @@ def main():
                     continue
                 seen.add(l)
                 f.write(l + "\n")
+    if a.config_extra:
+        with open(frag, "a") as f:
+            f.write(open(a.config_extra).read())
     if carried:
         with open(os.path.join(overlay, "Makefile"), "w") as f:
             f.write("# Drivers carried in from other kernel trees, by tools/port.py\n")

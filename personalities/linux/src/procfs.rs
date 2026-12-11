@@ -93,6 +93,7 @@ fn root_entries() -> Vec<(String, Arc<Inode>)> {
     let mut v: Vec<(String, Arc<Inode>)> = alloc::vec![
         ("meminfo".to_string(), file(meminfo)),
         ("uptime".to_string(), file(uptime)),
+        ("cmdline".to_string(), file(|| sbf::platform::with_cmdline(|c| alloc::format!("{}\n", c)))),
         ("version".to_string(), file(|| "Linux version 6.8.0-sunbeam (Sunbeam framekernel, Linux personality) #1\n".to_string())),
         ("loadavg".to_string(), file(|| format!("0.00 0.00 0.00 1/{} 0\n", process::all().len()))),
         ("cpuinfo".to_string(), file(|| format!("processor\t: 0\nmodel name\t: {}\ncpu MHz\t\t: {}\n\n", sbf::platform::cpu_name(), sbf::time::cycle_hz() / 1_000_000))),

@@ -34,8 +34,9 @@ pub struct MmioClaim {
 }
 
 static CLAIMS: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
-/// Ranges the kernel borrows until a driver host wants them.
-static BORROWED: SpinLock<Vec<(u64, u64, fn())>> = SpinLock::new(Vec::new());
+/// Ranges the kernel borrows until a driver host wants them (filled
+/// before the heap exists: a fixed table).
+static BORROWED: SpinLock<[Option<(u64, u64, fn())>; 4]> = SpinLock::new([None; 4]);
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
@@ -44,7 +45,9 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 /// The kernel lends `[base, base+len)` (a boot display, say) and gives it
 /// up, calling `release`, when a driver host claims it.
 pub(crate) fn lend(base: u64, len: u64, release: fn()) {
-    BORROWED.lock().push((base, len, release));
+    if let Some(slot) = BORROWED.lock().iter_mut().find(|s| s.is_none()) {
+        *slot = Some((base, len, release));
+    }
 }
 
 impl MmioClaim {
@@ -100,9 +103,16 @@ pub fn claim_mmio(base: u64, len: u64) -> Result<Arc<MmioClaim>, HwError> {
     // hand over anything the kernel only borrowed
     let released: Vec<fn()> = {
         let mut b = BORROWED.lock();
-        let (hit, keep): (Vec<_>, Vec<_>) = b.drain(..).partition(|&(s, l, _)| overlaps(r, (s, l)));
-        *b = keep;
-        hit.into_iter().map(|h| h.2).collect()
+        let mut out = Vec::new();
+        for slot in b.iter_mut() {
+            if let Some((s, l, f)) = *slot {
+                if overlaps(r, (s, l)) {
+                    out.push(f);
+                    *slot = None;
+                }
+            }
+        }
+        out
     };
     for f in released {
         f();
