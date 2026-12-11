@@ -122,13 +122,15 @@ tools/port-drivers.py --dtb board.dtb --pci-file proc_bus_pci_devices \
 The tool indexes every driver's match tables in each tree:
 
 * `of_device_id` compatibles and early-boot `*_DECLARE` compatibles,
-* AMBA drivers,
+* AMBA drivers and SLIMbus devices (`slimMMM,PPP` against
+  `slim_device_id`),
 * PCI ids, including drivers' own wrapper macros, raw `{ 0x8086, 0x7010 }`
   and `.vendor =`/`.device =` table entries, and ids defined in the
   driver's own headers.
 
 It resolves each driver file to its Kconfig option through the Makefiles,
-composite objects included. For every device it takes the first tree
+composite objects and parent Makefiles that name a subdirectory's files
+included. For every device it takes the first tree
 that drives it. Test and self-test code (`*_UNITTEST`, KUnit) is never
 picked. It writes one config fragment per tree, with each option's
 dependencies, and reports the devices nothing drives.

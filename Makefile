@@ -66,7 +66,7 @@ KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port halium
 
 all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
 
@@ -217,6 +217,11 @@ port:
 
 test-port: port
 	python3 tools/port_test.py
+
+# The Halium layer's kernel: Xiaomi's Mi 5 Android kernel (3.18) as a
+# library; boots it in a process and runs LKL's syscall tests.
+halium:
+	sh drivers/halium/build.sh $(CURDIR)/build/deps/halium-mi5
 
 # Keeps build/deps (downloaded musl and BusyBox sources).
 clean:

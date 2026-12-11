@@ -45,6 +45,9 @@ LOCAL_DEFINE_RE = re.compile(r'^\s*#\s*define\s+(\w+)\s+\(?(0x[0-9A-Fa-f]+|[1-9]
 DRIVER_DIRS = ("drivers", "sound", "net", "arch")
 # test and self-test code that happens to match real ids (drivers/of/
 # unittest.c claims pci-testdev): never what a board wants
+# SLIMbus devices: compatible "slimMMMM,PPPP" (hex) against slim_device_id
+SLIM_TABLE_RE = re.compile(r'struct\s+slim_device_id\s+\w+\s*\[\s*\]\s*=\s*\{(.*?)\n\s*\}\s*;', re.S)
+SLIM_ENTRY_RE = re.compile(r'\{\s*(\w+)\s*,\s*(\w+)\s*,')
 TEST_CONFIG_RE = re.compile(r"UNITTEST|KUNIT|SELFTEST|_TEST$|_TESTS$")
 # raw entries inside a pci_device_id table: { 0x8086, 0x7010, ... } and
 # { .vendor = 0x1234, .device = 0x1111, ... }
@@ -145,10 +148,20 @@ def makefile_objects(dirpath, cache={}):
 
 
 def config_for(tree, cfile):
+    """The option that builds a source file: from its directory's
+    Makefile, or a parent's that names it by relative path
+    (msm-$(CONFIG_DRM_MSM_DSI) += dsi/dsi.o)."""
     d, base = os.path.split(cfile)
     obj = base[:-2]
-    m = makefile_objects(os.path.join(tree, d))
-    return m.get(obj)
+    rel = obj
+    while True:
+        m = makefile_objects(os.path.join(tree, d))
+        if rel in m:
+            return m[rel]
+        if not d or d in DRIVER_DIRS or d == ".":
+            return None
+        d, last = os.path.split(d)
+        rel = f"{last}/{rel}"
 
 
 def index_tree(tree):
@@ -172,7 +185,8 @@ def index_tree(tree):
                 has_of = "of_device_id" in src or "_DECLARE" in src
                 has_pci = "pci_device_id" in src
                 has_amba = "amba_driver" in src
-                if not (has_of or has_pci or has_amba):
+                has_slim = "slim_device_id" in src
+                if not (has_of or has_pci or has_amba or has_slim):
                     continue
                 rel = os.path.relpath(path, tree)
                 cfg = config_for(tree, rel)
@@ -184,6 +198,19 @@ def index_tree(tree):
                 if has_of:
                     for c in set(COMPAT_RE.findall(src)) | set(DECLARE_RE.findall(src)):
                         idx["compatible"].setdefault(c, []).append((rel, cfg))
+                if has_slim:
+                    defs = dict(local)
+                    for h in os.listdir(root):
+                        if h.endswith(".h"):
+                            try:
+                                defs.update({n: int(v, 0) for n, v in LOCAL_DEFINE_RE.findall(open(os.path.join(root, h), errors="replace").read())})
+                            except (OSError, ValueError):
+                                pass
+                    for table in SLIM_TABLE_RE.findall(src):
+                        for m_, p_ in SLIM_ENTRY_RE.findall(table):
+                            mv, pv = num(m_, defs), num(p_, defs)
+                            if mv is not None and pv is not None:
+                                idx["compatible"].setdefault(f"slim{mv:x},{pv:x}", []).append((rel, cfg))
                 if has_pci:
                     pairs = PCI_RE.findall(src) + PCI_DEVICE_SUB_RE.findall(src)
                     pairs += [("PCI_VENDOR_ID_" + v, f"PCI_DEVICE_ID_{v}_{d}") for v, d in PCI_DATA_RE.findall(src)]

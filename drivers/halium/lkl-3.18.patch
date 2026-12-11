@@ -1,0 +1,335 @@
+diff --git a/arch/lkl/defconfig b/arch/lkl/defconfig
+index 8b36c677..98d85b13 100644
+--- a/arch/lkl/defconfig
++++ b/arch/lkl/defconfig
+@@ -22,10 +22,6 @@ CONFIG_VIRTIO_BLK=y
+ CONFIG_EXT4_FS=y
+ CONFIG_EXT4_FS_POSIX_ACL=y
+ CONFIG_EXT4_FS_SECURITY=y
+-CONFIG_XFS_FS=y
+-CONFIG_XFS_POSIX_ACL=y
+-CONFIG_BTRFS_FS=y
+-CONFIG_BTRFS_FS_POSIX_ACL=y
+ # CONFIG_FILE_LOCKING is not set
+ # CONFIG_DNOTIFY is not set
+ # CONFIG_INOTIFY_USER is not set
+diff --git a/arch/lkl/include/asm/Kbuild b/arch/lkl/include/asm/Kbuild
+index 0afdb517..7a6a529b 100644
+--- a/arch/lkl/include/asm/Kbuild
++++ b/arch/lkl/include/asm/Kbuild
+@@ -20,6 +20,7 @@ generic-y += exec.h
+ generic-y += ftrace.h
+ generic-y += futex.h
+ generic-y += hardirq.h
++generic-y += hash.h
+ generic-y += hw_irq.h
+ generic-y += ioctl.h
+ generic-y += ipcbuf.h
+diff --git a/arch/lkl/include/asm/io.h b/arch/lkl/include/asm/io.h
+index fd6f4afa..07716aee 100644
+--- a/arch/lkl/include/asm/io.h
++++ b/arch/lkl/include/asm/io.h
+@@ -92,13 +92,16 @@ static inline void __raw_writeq(u64 value, volatile void __iomem *addr)
+ }
+ #endif /* CONFIG_64BIT */
+ 
++/* 3.18's asm-generic/io.h defines ioremap() itself (no MMU): keep the
++ * host's (VFIO BARs) by renaming the generic one out of the way. */
++#define ioremap __generic_ioremap
++#include <asm-generic/io.h>
++#undef ioremap
+ #define ioremap ioremap
+ static inline void __iomem *ioremap(phys_addr_t offset, size_t size)
+ {
+ 	return (void __iomem *)lkl_ops->ioremap(offset, size);
+ }
+ 
+-#include <asm-generic/io.h>
+-
+ #endif /* _ASM_LKL_IO_H */
+ 
+diff --git a/arch/lkl/include/asm/pgtable.h b/arch/lkl/include/asm/pgtable.h
+index 9bb4593c..55ebe704 100644
+--- a/arch/lkl/include/asm/pgtable.h
++++ b/arch/lkl/include/asm/pgtable.h
+@@ -32,6 +32,8 @@ void paging_init(void);
+ #define __swp_entry(typ, off)	((swp_entry_t) { ((typ) | ((off) << 7)) })
+ #define __pte_to_swp_entry(pte)	((swp_entry_t) { pte_val(pte) })
+ #define __swp_entry_to_pte(x)	((pte_t) { (x).val })
++/* 3.18 still has nonlinear file mappings */
++#define pte_file(pte)		(0)
+ 
+ /*
+  * ZERO_PAGE is a global shared page that is always zero: used
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index 8acd1edf..3a1fc77b 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -59,4 +59,6 @@ struct thread_struct { };
+ #define KSTK_EIP(tsk)	(0)
+ #define KSTK_ESP(tsk)	(0)
+ 
++#define cpu_relax_lowlatency() cpu_relax()
++
+ #endif
+diff --git a/arch/lkl/include/asm/smp_plat.h b/arch/lkl/include/asm/smp_plat.h
+new file mode 100644
+index 00000000..357453db
+--- /dev/null
++++ b/arch/lkl/include/asm/smp_plat.h
+@@ -0,0 +1,7 @@
++/* Qualcomm's PM headers (included from Xiaomi's core changes) want this;
++ * a library kernel has one logical CPU per host thread and no MPIDR. */
++#ifndef _ASM_LKL_SMP_PLAT_H
++#define _ASM_LKL_SMP_PLAT_H
++#define cpu_logical_map(cpu) (cpu)
++#define wfi() do { } while (0)
++#endif
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 7636227a..f2938163 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -7,6 +7,10 @@
+ #include <asm/types.h>
+ #include <asm/processor.h>
+ 
++struct exec_domain;
++extern struct exec_domain default_exec_domain;
++/* struct restart_block: linux/thread_info.h (3.18) defines it first */
++
+ typedef struct {
+ 	unsigned long seg;
+ } mm_segment_t;
+@@ -25,6 +29,8 @@ struct thread_info {
+ 	struct thread_exit_info *exit_info;
+ 	struct task_struct *prev_sched;
+ 	unsigned long stackend;
++	struct exec_domain *exec_domain;	/* 3.18 */
++	struct restart_block restart_block;	/* 3.18 */
+ };
+ 
+ #define INIT_THREAD_INFO(tsk)				\
+@@ -33,6 +39,8 @@ struct thread_info {
+ 	.preempt_count	= INIT_PREEMPT_COUNT,		\
+ 	.flags		= 0,				\
+ 	.addr_limit	= KERNEL_DS,			\
++	.exec_domain	= &default_exec_domain,		\
++	.restart_block	= { .fn = do_no_restart_syscall },	\
+ }
+ 
+ #define init_thread_info	(init_thread_union.thread_info)
+@@ -59,6 +67,7 @@ void threads_cleanup(void);
+ #define TIF_RESTORE_SIGMASK		4
+ #define TIF_MEMDIE			5
+ #define TIF_NOHZ			6
++#define TIF_MM_RELEASED			7	/* Qualcomm (kernel/exit.c) */
+ 
+ #define __HAVE_THREAD_FUNCTIONS
+ 
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index d099736e..5a369df4 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -87,12 +87,29 @@ static int clockevent_next_event(unsigned long hz,
+ 	return lkl_ops->timer_set_oneshot(timer, ns);
+ }
+ 
++/* 3.18 has one set_mode() callback instead of the per-state ones. */
++static void clockevent_set_mode(enum clock_event_mode mode, struct clock_event_device *evt)
++{
++	switch (mode) {
++	case CLOCK_EVT_MODE_ONESHOT:
++	case CLOCK_EVT_MODE_RESUME:
++		if (!timer)
++			clockevent_set_state_oneshot(evt);
++		break;
++	case CLOCK_EVT_MODE_SHUTDOWN:
++	case CLOCK_EVT_MODE_UNUSED:
++		clockevent_set_state_shutdown(evt);
++		break;
++	default:
++		break;
++	}
++}
++
+ static struct clock_event_device clockevent = {
+ 	.name			= "lkl",
+ 	.features		= CLOCK_EVT_FEAT_ONESHOT,
+-	.set_state_oneshot	= clockevent_set_state_oneshot,
++	.set_mode		= clockevent_set_mode,
+ 	.set_next_event		= clockevent_next_event,
+-	.set_state_shutdown	= clockevent_set_state_shutdown,
+ };
+ 
+ static struct irqaction irq0  = {
+diff --git a/arch/lkl/scripts/headers_install.py b/arch/lkl/scripts/headers_install.py
+index e7deec4d..a1c762f5 100755
+--- a/arch/lkl/scripts/headers_install.py
++++ b/arch/lkl/scripts/headers_install.py
+@@ -72,7 +72,7 @@ def lkl_prefix(w):
+     return r
+ 
+ def replace(h):
+-    content = open(h).read()
++    content = open(h, encoding="latin-1").read()
+     for i in includes:
+         search_str = "(#[ \t]*include[ \t]*[<\"][ \t]*)" + i + "([ \t]*[>\"])"
+         replace_str = "\\1" + "lkl/" + i + "\\2"
+@@ -89,7 +89,7 @@ def replace(h):
+         search_str = "(\W?union\s+)" + s + "(\W)"
+         replace_str = "\\1" + lkl_prefix(s) + "\\2"
+         content = re.sub(search_str, replace_str, content, flags = re.MULTILINE)
+-    open(h, 'w').write(content)
++    open(h, "w", encoding="latin-1").write(content)
+ 
+ parser = argparse.ArgumentParser(description='install lkl headers')
+ parser.add_argument('path', help='path to install to', )
+@@ -126,15 +126,17 @@ def generate_syscalls(h):
+         for name in files:
+             if fnmatch.fnmatch(name, "*.c"):
+                 path = os.path.join(root, name)
+-                for i in p.finditer(open(path).read()):
++                for i in p.finditer(open(path, encoding="latin-1").read()):
+                     if "old_kernel_stat" in i.group(0):
+                         continue
+                     if "old_utsname" in i.group(0):
+                         continue
+                     syscalls[i.group(1)] = i.group(0)
+-    f = open(h, "r+")
+-    f.seek(-8, 2);
+-    f.write("\n")
++    # Python 3: drop the trailing "#endif\n" by truncating, then append
++    content = open(h, encoding="latin-1").read()
++    content = content[:content.rstrip().rfind("#endif")]
++    f = open(h, "w")
++    f.write(content + "\n")
+     for s in syscalls:
+         f.write("#ifdef __lkl__NR_%s" % s)
+         f.write("%s\n" % syscalls[s])
+diff --git a/include/asm-generic/dma-mapping-broken.h b/include/asm-generic/dma-mapping-broken.h
+index 6c32af91..170f6704 100644
+--- a/include/asm-generic/dma-mapping-broken.h
++++ b/include/asm-generic/dma-mapping-broken.h
+@@ -92,4 +92,9 @@ extern void
+ dma_cache_sync(struct device *dev, void *vaddr, size_t size,
+ 	       enum dma_data_direction direction);
+ 
+-#endif /* _ASM_GENERIC_DMA_MAPPING_H */
++/* Sunbeam (library kernel without DMA): Qualcomm's dma_remap() in
++ * linux/dma-mapping.h asks for the device's DMA ops; there are none. */
++struct dma_map_ops;
++static inline struct dma_map_ops *get_dma_ops(struct device *dev) { return NULL; }
++
++#endif
+diff --git a/include/linux/compiler-gcc9.h b/include/linux/compiler-gcc9.h
+new file mode 100644
+index 00000000..efee4937
+--- /dev/null
++++ b/include/linux/compiler-gcc9.h
+@@ -0,0 +1,67 @@
++#ifndef __LINUX_COMPILER_H
++#error "Please don't include <linux/compiler-gcc5.h> directly, include <linux/compiler.h> instead."
++#endif
++
++#define __used				__attribute__((__used__))
++#define __must_check			__attribute__((warn_unused_result))
++#define __compiler_offsetof(a, b)	__builtin_offsetof(a, b)
++
++/* Mark functions as cold. gcc will assume any path leading to a call
++   to them will be unlikely.  This means a lot of manual unlikely()s
++   are unnecessary now for any paths leading to the usual suspects
++   like BUG(), printk(), panic() etc. [but let's keep them for now for
++   older compilers]
++
++   Early snapshots of gcc 4.3 don't support this and we can't detect this
++   in the preprocessor, but we can live with this because they're unreleased.
++   Maketime probing would be overkill here.
++
++   gcc also has a __attribute__((__hot__)) to move hot functions into
++   a special section, but I don't see any sense in this right now in
++   the kernel context */
++#define __cold			__attribute__((__cold__))
++
++#define __UNIQUE_ID(prefix) __PASTE(__PASTE(__UNIQUE_ID_, prefix), __COUNTER__)
++
++#ifndef __CHECKER__
++# define __compiletime_warning(message) __attribute__((warning(message)))
++# define __compiletime_error(message) __attribute__((error(message)))
++#endif /* __CHECKER__ */
++
++/*
++ * Mark a position in code as unreachable.  This can be used to
++ * suppress control flow warnings after asm blocks that transfer
++ * control elsewhere.
++ *
++ * Early snapshots of gcc 4.5 don't support this and we can't detect
++ * this in the preprocessor, but we can live with this because they're
++ * unreleased.  Really, we need to have autoconf for the kernel.
++ */
++#define unreachable() __builtin_unreachable()
++
++/* Mark a function definition as prohibited from being cloned. */
++#define __noclone	__attribute__((__noclone__))
++
++/*
++ * Tell the optimizer that something else uses this function or variable.
++ */
++#define __visible __attribute__((externally_visible))
++
++/*
++ * GCC 'asm goto' miscompiles certain code sequences:
++ *
++ *   http://gcc.gnu.org/bugzilla/show_bug.cgi?id=58670
++ *
++ * Work it around via a compiler barrier quirk suggested by Jakub Jelinek.
++ *
++ * (asm goto is automatically volatile - the naming reflects this.)
++ */
++#define asm_volatile_goto(x...)	do { asm goto(x); asm (""); } while (0)
++
++#ifdef CONFIG_ARCH_USE_BUILTIN_BSWAP
++#define __HAVE_BUILTIN_BSWAP32__
++#define __HAVE_BUILTIN_BSWAP64__
++#define __HAVE_BUILTIN_BSWAP16__
++#endif /* CONFIG_ARCH_USE_BUILTIN_BSWAP */
++
++#define KASAN_ABI_VERSION 4
+diff --git a/init/main.c b/init/main.c
+index 7af21747..7efd677f 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -903,13 +903,15 @@ void __init load_default_modules(void)
+ 	load_default_elevator_module();
+ }
+ 
+-static int run_init_process(const char *init_filename)
++#ifndef ARCH_RUN_INIT_PROCESS	/* LKL provides its own (asm/setup.h) */
++int run_init_process(const char *init_filename)
+ {
+ 	argv_init[0] = init_filename;
+ 	return do_execve(getname_kernel(init_filename),
+ 		(const char __user *const __user *)argv_init,
+ 		(const char __user *const __user *)envp_init);
+ }
++#endif
+ 
+ static int try_to_run_init_process(const char *init_filename)
+ {
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 9a0b2791..d086acdf 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1235,9 +1235,10 @@ retry_reserve:
+ static struct page *__rmqueue_cma(struct zone *zone, unsigned int order)
+ {
+ 	struct page *page = 0;
+-	if (IS_ENABLED(CONFIG_CMA))
+-		if (!zone->cma_alloc)
+-			page = __rmqueue_smallest(zone, order, MIGRATE_CMA);
++#ifdef CONFIG_CMA	/* IS_ENABLED() left the code compiled without CMA */
++	if (!zone->cma_alloc)
++		page = __rmqueue_smallest(zone, order, MIGRATE_CMA);
++#endif
+ 	return page;
+ }
+ 
