@@ -70,8 +70,13 @@ machine-checked proofs yet.**
   must be in the lower half) and sanitizes RFLAGS (IF on, IOPL 0) and
   MXCSR, so the personality cannot make `iretq` or `fxrstor` fault in the
   kernel.
-* **Frame lifetime.** `user::run` borrows the `VmSpace` for the whole time
-  user code runs. Dropping a VmSpace first switches CR3 away from it.
+* **Frame lifetime.** `user::run` takes a reference to the `SharedSpace`
+  for the whole time user code runs, so the root and its frames outlive
+  it. Other threads may change the space meanwhile (the lock is held
+  only to read the root): every unmap invalidates the TLB of the CPU if
+  the space is active there, and switching to a space flushes. With one
+  CPU this leaves no stale translation; SMP will need TLB shootdown.
+  Dropping a VmSpace first switches CR3 away from it.
 
 ### RV64 differences
 
@@ -102,10 +107,12 @@ machine-checked proofs yet.**
   `VmSpace::alloc` refuses a region the 8 PMP pairs could not cover, so
   nothing a process owns is ever left out and nothing is widened.
 * **Lifetime.** A region is freed only when it is unmapped or its space
-  drops. A space is never shared: the personality's vfork moves it to
-  the child and back. `user::run` borrows the space for the
-  whole time user code runs, and the PMP image is rebuilt from it on
-  every entry and after every preemption.
+  drops. A space may be shared (a vfork child, threads), and another
+  context may free a region while this one is suspended, so the PMP
+  image is rebuilt from the space's current regions on every entry and
+  whenever the context resumes after preemption (`user::refresh_regions`;
+  the lock is free then, since holders never get preempted). `user::run`
+  holds a reference to the space the whole time user code runs.
 * **No pointer checks are needed for pc and sp.** RISC-V has no
   equivalent of the x86 non-canonical `sysret` hazard; a bad pc or sp
   faults in U-mode and becomes SIGSEGV.

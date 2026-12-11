@@ -150,8 +150,10 @@ raw system calls, then execs `/bin/sh`.
 
 Not yet: the ESP32-C3 (no atomics, and the personality needs them),
 Cortex-M (unprivileged Thread mode with MPU regions, the ARM Linux
-FDPIC/flat ABI), threads, execute-in-place, and more than 8 regions per
-process.
+FDPIC/flat ABI), execute-in-place, and more than 8 regions per process.
+Threads (clone with CLONE_VM, futexes) are implemented by the shared
+personality and the kernel side is sound without an MMU, but the micro
+userland has no pthreads test yet.
 
 ## 6. Open questions
 

@@ -48,6 +48,7 @@ pub fn normalize(nr: usize, mut a: [usize; 6]) -> Option<(usize, [usize; 6])> {
         407 => 230, // clock_nanosleep_time64
         413 => 270, // pselect6_time64
         414 => 271, // ppoll_time64
+        422 => 202, // futex_time64
         // Numbers that exist only with a 32-bit time_t are not RV32 calls.
         79 | 80 | 101 | 113 | 114 | 115 | 169 | 260 => return None,
         _ => return super::generic::normalize(nr, a),
@@ -92,7 +93,7 @@ const RA: usize = 1;
 const A0: usize = 10;
 
 pub fn setup_frame(t: &mut Thread, sig: u32, act: &SigAction, handler: usize, saved_mask: u64) -> Result<(), Errno> {
-    let restorer = t.mm.sigtramp;
+    let restorer = t.mm.lock().sigtramp;
     let base = (t.ctx.sp() - FRAME) & !15;
     let mut o = Out::new(FRAME);
     o.u32(INFO, sig).u64(MASK, saved_mask);

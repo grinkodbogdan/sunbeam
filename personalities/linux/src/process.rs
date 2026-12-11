@@ -5,7 +5,7 @@ use crate::fd::FdTable;
 use crate::mm::page_down;
 use crate::mm::Mm;
 use crate::signal::{self, SigAction, SIGCHLD};
-use crate::{abi, elf, syscall, tty};
+use crate::{abi, elf, futex, syscall, tty};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -14,7 +14,7 @@ use sbf::kprintln;
 use sbf::sync::SpinLock;
 use sbf::task::{self, WaitQueue};
 use sbf::user::{self, ExceptionKind, Exit, UserContext};
-use sbf::vm::{VmSpace, PAGE_SIZE};
+use sbf::vm::{SharedSpace, PAGE_SIZE};
 use sunbeam_kernel::vfs::errno::*;
 
 pub use crate::signal::NSIG;
@@ -53,16 +53,16 @@ pub struct ProcInfo {
     /// False while this process is a vfork child that has not yet exec'd
     /// or exited: its parent sleeps until then.
     pub vfork_done: SpinLock<bool>,
-    /// Without an MMU a vfork child runs on its parent's memory itself
-    /// (address space and mappings, so its mmaps are the parent's too, as
-    /// with CLONE_VM); they come back here when it execs or exits.
-    pub vfork_mem: SpinLock<Option<(VmSpace, Mm)>>,
+    /// Live threads; the last one out ends the process.
+    pub threads: SpinLock<u32>,
+    /// exit_group() or a fatal signal: every thread leaves with this status.
+    pub group_exit: SpinLock<Option<i32>>,
 }
 
 impl ProcInfo {
     /// A signal is waiting to be delivered: blocking calls return EINTR.
     pub fn killed(&self) -> bool {
-        signal::deliverable(self) != 0
+        signal::deliverable(self) != 0 || self.group_exit.lock().is_some()
     }
 }
 
@@ -74,6 +74,21 @@ pub fn current_pid() -> Option<u32> {
     TASK_PID.lock().get(&task::current().as_u32()).copied()
 }
 static NEXT_PID: SpinLock<u32> = SpinLock::new(1);
+/// Thread id -> process id, for every thread but the first (tid == pid).
+static TIDS: SpinLock<BTreeMap<u32, u32>> = SpinLock::new(BTreeMap::new());
+
+fn alloc_id() -> u32 {
+    let mut n = NEXT_PID.lock();
+    let p = *n;
+    *n += 1;
+    p
+}
+
+/// The process a thread id belongs to (tkill, tgkill).
+pub fn lookup_tid(tid: u32) -> Option<Arc<ProcInfo>> {
+    let pid = TIDS.lock().get(&tid).copied().unwrap_or(tid);
+    lookup(pid)
+}
 /// Woken whenever a process exits or a signal arrives.
 pub static EVENTS: WaitQueue = WaitQueue::new();
 
@@ -86,12 +101,7 @@ pub fn all() -> Vec<Arc<ProcInfo>> {
 }
 
 fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAction; NSIG], blocked: u64) -> Arc<ProcInfo> {
-    let pid = {
-        let mut n = NEXT_PID.lock();
-        let p = *n;
-        *n += 1;
-        p
-    };
+    let pid = alloc_id();
     let info = Arc::new(ProcInfo {
         pid,
         ppid: SpinLock::new(ppid),
@@ -106,7 +116,8 @@ fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAct
         blocked: SpinLock::new(blocked),
         actions: SpinLock::new(actions),
         vfork_done: SpinLock::new(true),
-        vfork_mem: SpinLock::new(None),
+        threads: SpinLock::new(1),
+        group_exit: SpinLock::new(None),
     });
     PROCS.lock().insert(pid, info.clone());
     info
@@ -125,15 +136,25 @@ pub fn signal_group(pgid: u32, sig: u32) -> usize {
 }
 
 /// The private half of a process: owned by its task.
+///
+/// Threads of one process share `info`, `space`, `mm` and (with
+/// CLONE_FILES) `fds`. Signal state is per process: a signal is handled
+/// by whichever thread notices it first, and the mask is shared.
 pub struct Thread {
     pub info: Arc<ProcInfo>,
-    pub space: VmSpace,
+    /// Thread id (the pid for a process's first thread).
+    pub tid: u32,
+    pub space: SharedSpace,
     pub ctx: UserContext,
-    pub mm: Mm,
+    pub mm: Arc<SpinLock<Mm>>,
     pub fds: FdTable,
     pub cwd: String,
     pub umask: u32,
+    /// CLONE_CHILD_CLEARTID / set_tid_address: zeroed and futex-woken
+    /// when the thread exits (pthread_join waits on it).
     pub clear_child_tid: usize,
+    /// CLONE_CHILD_SETTID: the thread writes its tid here when it starts.
+    pub set_child_tid: usize,
     /// Mask to restore after a handler interrupted rt_sigsuspend.
     pub restore_mask: Option<u64>,
 }
@@ -142,7 +163,10 @@ pub enum Action {
     Return(isize),
     /// execve replaced the image; do not touch the new registers.
     Replaced,
+    /// exit_group(): the whole process.
     Exit(i32),
+    /// exit(): this thread only.
+    ExitThread(i32),
 }
 
 impl Thread {
@@ -161,11 +185,12 @@ impl Thread {
         let end = addr.checked_add(len).ok_or(EFAULT)?;
         let mut p = page_down(addr);
         while p < end {
-            match self.space.perm_at(p) {
+            let perm = self.space.lock().perm_at(p);
+            match perm {
                 Some(perm) if write && !perm.write => return Err(EFAULT),
                 Some(_) => {}
                 None => {
-                    if !self.mm.fault(&mut self.space, p, write) {
+                    if !self.mm.lock().fault(&mut self.space.lock(), p, write) {
                         return Err(EFAULT);
                     }
                 }
@@ -183,13 +208,13 @@ impl Thread {
         let mut v = Vec::new();
         v.try_reserve_exact(len).map_err(|_| ENOMEM)?;
         v.resize(len, 0);
-        self.space.read(addr, &mut v).map_err(|_| EFAULT)?;
+        self.space.lock().read(addr, &mut v).map_err(|_| EFAULT)?;
         Ok(v)
     }
 
     pub fn write_mem(&mut self, addr: usize, data: &[u8]) -> Result<(), Errno> {
         self.ensure(addr, data.len(), true)?;
-        self.space.write(addr, data).map_err(|_| EFAULT)
+        self.space.lock().write(addr, data).map_err(|_| EFAULT)
     }
 
     pub fn read_u64(&mut self, addr: usize) -> Result<u64, Errno> {
@@ -222,8 +247,11 @@ impl Thread {
     fn readable_run(&self, a: usize) -> usize {
         let page = PAGE_SIZE - a % PAGE_SIZE;
         #[cfg(target_pointer_width = "32")]
-        if let Some((_, end, _)) = self.space.region(a) {
-            return page.min(end - a);
+        {
+            let region = self.space.lock().region(a);
+            if let Some((_, end, _)) = region {
+                return page.min(end - a);
+            }
         }
         page
     }
@@ -268,21 +296,16 @@ impl Thread {
     }
 
     pub fn refresh_stats(&self) {
-        let (own, shared) = self.space.resident();
-        let vsz: usize = self.mm.vmas.iter().map(|v| v.end - v.start).sum();
+        let (own, shared) = self.space.lock().resident();
+        let vsz: usize = self.mm.lock().vmas.iter().map(|v| v.end - v.start).sum();
         *self.info.mem_kb.lock() = (vsz / 1024, (own + shared) * PAGE_SIZE / 1024);
     }
 
     /// The process main loop: run user code, handle what comes back.
     fn run(mut self) {
         TASK_PID.lock().insert(task::current().as_u32(), self.info.pid);
-        if !*self.info.vfork_done.lock() {
-            if let Some((space, mm)) = self.info.vfork_mem.lock().take() {
-                (self.space, self.mm) = (space, mm);
-            }
-        }
-        if self.clear_child_tid != 0 {
-            let _ = self.write_u32(self.clear_child_tid, self.info.pid);
+        if self.set_child_tid != 0 {
+            let _ = self.write_u32(self.set_child_tid, self.tid);
         }
         self.refresh_stats();
         if self.info.pid == 1 {
@@ -296,8 +319,12 @@ impl Thread {
             if calls % 32 == 0 {
                 self.refresh_stats();
             }
+            let group_exit = *self.info.group_exit.lock();
+            if let Some(status) = group_exit {
+                return self.exit(status, true);
+            }
             if let Some(status) = signal::deliver(&mut self) {
-                return self.exit(status & 0x7F);
+                return self.exit(status & 0x7F, true);
             }
             match user::run(&self.space, &mut self.ctx) {
                 Exit::Syscall => {
@@ -314,13 +341,15 @@ impl Thread {
                         }
                     }
                     Action::Replaced => {}
-                    Action::Exit(status) => return self.exit(status),
+                    Action::Exit(status) => return self.exit(status, true),
+                    Action::ExitThread(status) => return self.exit(status, false),
                     }
                 }
                 Exit::PageFault { addr, write, .. } => {
-                    if !self.mm.fault(&mut self.space, addr, write) {
+                    let ok = self.mm.lock().fault(&mut self.space.lock(), addr, write);
+                    if !ok {
                         self.report("segmentation fault", addr);
-                        return self.exit(SIGSEGV as i32);
+                        return self.exit(SIGSEGV as i32, true);
                     }
                 }
                 Exit::Exception { kind, pc } => {
@@ -332,23 +361,16 @@ impl Thread {
                         ExceptionKind::Other(_) => ("general protection fault", SIGSEGV),
                     };
                     self.report(what, pc);
-                    return self.exit(sig as i32);
+                    return self.exit(sig as i32, true);
                 }
             }
         }
     }
 
-    /// A vfork child that execs or exits gives its parent's memory back
-    /// (see `fork`) and lets the parent run again.
+    /// A vfork child that execs or exits lets its parent run again.
     fn release_vfork_parent(&mut self) {
         if *self.info.vfork_done.lock() {
             return;
-        }
-        #[cfg(target_pointer_width = "32")]
-        if let Ok(empty) = VmSpace::new() {
-            let space = core::mem::replace(&mut self.space, empty);
-            let mm = core::mem::replace(&mut self.mm, Mm::new(0));
-            *self.info.vfork_mem.lock() = Some((space, mm));
         }
         *self.info.vfork_done.lock() = true;
         EVENTS.wake_all();
@@ -361,21 +383,48 @@ impl Thread {
         #[cfg(target_pointer_width = "32")]
         {
             let pc = self.ctx.pc();
-            if let Some((start, _, _)) = self.space.region(pc) {
+            let vm = self.space.lock();
+            if let Some((start, _, _)) = vm.region(pc) {
                 kprintln!("[linux]   pc = region {:#x} + {:#x}", start, pc - start);
             }
-            for (start, end, ..) in self.space.runs() {
+            for (start, end, ..) in vm.runs() {
                 kprintln!("[linux]   region {:#x}..{:#x}", start, end);
             }
         }
     }
 
-    /// Ends the process with a wait status.
-    pub fn exit(self, status: i32) {
-        let pid = self.info.pid;
-        if self.clear_child_tid != 0 {
-            // (glibc's CLONE_CHILD_CLEARTID: irrelevant without threads)
+    /// Ends this thread: `group` (exit_group, fatal signals and faults)
+    /// takes every thread of the process with it. The last thread out ends
+    /// the process with the wait status.
+    pub fn exit(mut self, status: i32, group: bool) {
+        if group {
+            let mut g = self.info.group_exit.lock();
+            if g.is_none() {
+                *g = Some(status);
+            }
         }
+        if group || *self.info.threads.lock() > 1 {
+            EVENTS.wake_all();
+            futex::interrupt();
+        }
+        if self.clear_child_tid != 0 {
+            let at = self.clear_child_tid;
+            if self.write_u32(at, 0).is_ok() {
+                futex::wake(&self.space, at, 1, u32::MAX);
+            }
+        }
+        let last = {
+            let mut n = self.info.threads.lock();
+            *n -= 1;
+            *n == 0
+        };
+        TIDS.lock().remove(&self.tid);
+        if !last {
+            TASK_PID.lock().remove(&task::current().as_u32());
+            return; // dropping self releases this thread's references
+        }
+        let status = self.info.group_exit.lock().unwrap_or(status);
+        let pid = self.info.pid;
         for p in all() {
             if *p.ppid.lock() == pid {
                 *p.ppid.lock() = 1;
@@ -416,21 +465,24 @@ pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u3
     *info.cmdline.lock() = argv.join("\0");
     *info.exe.lock() = sunbeam_kernel::vfs::realpath(&image.exe).unwrap_or(image.exe);
     tty::set_foreground(info.pid);
-    let mut fds = FdTable::default();
+    let fds = FdTable::default();
     let console = sunbeam_kernel::vfs::lookup("/dev/console", true)?;
     let f = crate::fd::OpenFile::node(console, crate::fd::O_RDWR, String::from("/dev/console"));
     for fd in 0..3 {
         fds.set(fd, f.clone(), false);
     }
+    let tid = info.pid;
     start_thread(Thread {
         info,
-        space: image.space,
+        tid,
+        space: sbf::vm::share(image.space),
         ctx: image.ctx,
-        mm: image.mm,
+        mm: Arc::new(SpinLock::new(image.mm)),
         fds,
         cwd: String::from("/"),
         umask: 0o022,
         clear_child_tid: 0,
+        set_child_tid: 0,
         restore_mask: None,
     })
 }
@@ -439,81 +491,49 @@ pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u3
 /// copies the address space (a vfork parent need not wait).
 #[cfg(not(target_pointer_width = "32"))]
 pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>, _vfork: bool) -> Result<u32, Errno> {
-    let space = t.space.fork().map_err(|_| ENOMEM)?;
-    let mm = t.mm.clone();
-    spawn_child(t, space, mm, child_tid_ptr, None)
+    let space = t.space.lock().fork().map_err(|_| ENOMEM)?;
+    let mm = t.mm.lock().clone();
+    let child = new_child(t, sbf::vm::share(space), Arc::new(SpinLock::new(mm)), true);
+    start_child(child, child_tid_ptr)
 }
 
 /// Without an MMU only vfork exists, as on uClinux (fork fails with
-/// ENOSYS). The child runs on the parent's memory itself: the parent's
-/// address space and mappings move to the child, and come back when the
-/// child execs or exits. The parent sleeps until then, so they are never
-/// used by both at once, and whatever the child maps or frees meanwhile is
-/// the parent's, as with CLONE_VM on Linux.
+/// ENOSYS). The child runs on the parent's memory itself (address space
+/// and mappings, so whatever it maps or frees is the parent's, as with
+/// CLONE_VM on Linux); the parent sleeps until the child execs or exits.
 #[cfg(target_pointer_width = "32")]
 pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>, vfork: bool) -> Result<u32, Errno> {
     if !vfork {
         return Err(ENOSYS);
     }
-    let empty = VmSpace::new().map_err(|_| ENOMEM)?;
-    let space = core::mem::replace(&mut t.space, empty);
-    let sigtramp = t.mm.sigtramp;
-    let mm = core::mem::replace(&mut t.mm, Mm::new(sigtramp));
-    let (r, child) = match spawn_child(t, VmSpace::new().map_err(|_| ENOMEM)?, Mm::new(0), child_tid_ptr, Some((space, mm))) {
-        Ok(pid) => (Ok(pid), lookup(pid)),
-        Err((e, info)) => (Err(e), Some(info)),
-    };
-    let child = child.expect("vfork child info");
-    // On success the child takes the memory, then hands it back.
-    EVENTS.wait_until(|| *child.vfork_done.lock() || r.is_err());
-    (t.space, t.mm) = child.vfork_mem.lock().take().expect("vfork memory returned");
+    let child = new_child(t, t.space.clone(), t.mm.clone(), false);
+    let info = child.info.clone();
+    let r = start_child(child, child_tid_ptr);
+    EVENTS.wait_until(|| *info.vfork_done.lock() || r.is_err());
     r
 }
 
-/// Starts the child of fork/vfork. A vfork child gets the parent's memory
-/// through `vfork_mem` and takes it when it first runs; if it never runs,
-/// the error comes with its ProcInfo so the parent can take it back.
-#[cfg(target_pointer_width = "32")]
-fn spawn_child(t: &mut Thread, space: VmSpace, mm: Mm, child_tid_ptr: Option<usize>, vfork_mem: Option<(VmSpace, Mm)>)
-    -> Result<u32, (Errno, Arc<ProcInfo>)> {
-    let child = new_child(t, space, mm, vfork_mem);
-    let info = child.info.clone();
-    start_child(child, child_tid_ptr).map_err(|e| {
-        PROCS.lock().remove(&info.pid);
-        (e, info)
-    })
-}
-
-#[cfg(not(target_pointer_width = "32"))]
-fn spawn_child(t: &mut Thread, space: VmSpace, mm: Mm, child_tid_ptr: Option<usize>, _vfork_mem: Option<(VmSpace, Mm)>)
-    -> Result<u32, Errno> {
-    let child = new_child(t, space, mm, None);
-    let pid = child.info.pid;
-    start_child(child, child_tid_ptr).inspect_err(|_| {
-        PROCS.lock().remove(&pid);
-    })
-}
-
-fn new_child(t: &Thread, space: VmSpace, mm: Mm, vfork_mem: Option<(VmSpace, Mm)>) -> Thread {
+fn new_child(t: &Thread, space: SharedSpace, mm: Arc<SpinLock<Mm>>, vfork_done: bool) -> Thread {
     let actions = *t.info.actions.lock();
     let blocked = *t.info.blocked.lock();
     let name = t.info.name.lock().clone();
     let info = new_info(t.info.pid, Some(*t.info.pgid.lock()), *t.info.sid.lock(), &name, actions, blocked);
     *info.cmdline.lock() = t.info.cmdline.lock().clone();
     *info.exe.lock() = t.info.exe.lock().clone();
-    *info.vfork_done.lock() = vfork_mem.is_none();
-    *info.vfork_mem.lock() = vfork_mem;
+    *info.vfork_done.lock() = vfork_done;
     let mut ctx = t.ctx.clone();
     ctx.set_return(0);
     Thread {
+        tid: info.pid,
         info,
         space,
         ctx,
         mm,
-        fds: t.fds.clone(),
+        fds: t.fds.fork(),
         cwd: t.cwd.clone(),
         umask: t.umask,
         clear_child_tid: 0,
+        set_child_tid: 0,
         restore_mask: None,
     }
 }
@@ -521,8 +541,55 @@ fn new_child(t: &Thread, space: VmSpace, mm: Mm, vfork_mem: Option<(VmSpace, Mm)
 fn start_child(mut child: Thread, child_tid_ptr: Option<usize>) -> Result<u32, Errno> {
     // CLONE_CHILD_SETTID: the child writes it when it first runs (`run`),
     // into the memory it then has.
-    child.clear_child_tid = child_tid_ptr.unwrap_or(0);
-    start_thread(child)
+    child.set_child_tid = child_tid_ptr.unwrap_or(0);
+    let pid = child.info.pid;
+    start_thread(child).inspect_err(|_| {
+        PROCS.lock().remove(&pid);
+    })
+}
+
+/// clone() with CLONE_VM (and without CLONE_VFORK): a new thread in this
+/// process.
+pub struct ThreadSpec {
+    pub stack: usize,
+    pub tls: Option<usize>,
+    pub share_files: bool,
+    pub set_child_tid: usize,
+    pub clear_child_tid: usize,
+}
+
+pub fn spawn_thread(t: &mut Thread, spec: ThreadSpec) -> Result<u32, Errno> {
+    let tid = alloc_id();
+    let mut ctx = t.ctx.clone();
+    ctx.set_return(0);
+    if spec.stack != 0 {
+        ctx.set_sp(spec.stack);
+    }
+    if let Some(tls) = spec.tls {
+        ctx.set_tls(tls);
+    }
+    let th = Thread {
+        info: t.info.clone(),
+        tid,
+        space: t.space.clone(),
+        ctx,
+        mm: t.mm.clone(),
+        fds: if spec.share_files { t.fds.clone() } else { t.fds.fork() },
+        cwd: t.cwd.clone(),
+        umask: t.umask,
+        clear_child_tid: spec.clear_child_tid,
+        set_child_tid: spec.set_child_tid,
+        restore_mask: None,
+    };
+    *t.info.threads.lock() += 1;
+    TIDS.lock().insert(tid, t.info.pid);
+    let info = t.info.clone();
+    task::spawn("linux", move || th.run()).map_err(|_| {
+        *info.threads.lock() -= 1;
+        TIDS.lock().remove(&tid);
+        ENOMEM
+    })?;
+    Ok(tid)
 }
 
 /// wait4(): returns (pid, status) of a matching zombie child.
@@ -564,9 +631,9 @@ pub fn wait(t: &Thread, pid: i64, nohang: bool) -> Result<Option<(u32, i32)>, Er
 pub fn exec(t: &mut Thread, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<(), Errno> {
     let image = elf::load(path, &argv, &envp, 0)?;
     t.release_vfork_parent();
-    t.space = image.space;
+    t.space = sbf::vm::share(image.space);
     t.ctx = image.ctx;
-    t.mm = image.mm;
+    t.mm = Arc::new(SpinLock::new(image.mm));
     t.fds.close_on_exec();
     *t.info.name.lock() = image.name;
     *t.info.cmdline.lock() = argv.join("\0");

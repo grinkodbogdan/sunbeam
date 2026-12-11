@@ -9,7 +9,7 @@
 
 use crate::arch::user as au;
 use crate::sync::IrqGuard;
-use crate::vm::VmSpace;
+use crate::vm::SharedSpace;
 use alloc::boxed::Box;
 
 /// Saved user registers, FPU/SIMD state and TLS base of one thread.
@@ -98,7 +98,17 @@ impl UserContext {
 }
 
 /// Runs `ctx` in `space` until a system call or exception.
-pub fn run(space: &VmSpace, ctx: &mut UserContext) -> Exit {
+///
+/// Other threads may change `space` while this one is suspended (it is
+/// locked only to read the root or regions). That stays sound because:
+/// * with an MMU, the root lives as long as the space and is fixed;
+///   unmapping invalidates the TLB of the CPU that runs the space
+///   (`paging::unmap` when the root is active, `activate` on switching to
+///   it), and there is one CPU (SMP will need TLB shootdown);
+/// * without one, the protection image is rebuilt from the regions
+///   whenever this context resumes after preemption (`refresh_regions`),
+///   so a region another thread freed is never reachable again.
+pub fn run(space: &SharedSpace, ctx: &mut UserContext) -> Exit {
     assert!(!crate::trap::in_interrupt(), "user::run from interrupt context");
     let r = &mut *ctx.regs;
     #[cfg(not(target_arch = "riscv32"))]
@@ -106,22 +116,45 @@ pub fn run(space: &VmSpace, ctx: &mut UserContext) -> Exit {
         if r.pc() >= crate::vm::USER_TOP || r.sp() >= crate::vm::USER_TOP {
             return Exit::Exception { kind: ExceptionKind::Other(u32::MAX), pc: r.pc() };
         }
-        r.root = space.root_phys() as u64;
+        r.root = space.lock().root_phys() as u64;
     }
     // No MMU: pc and sp are plain addresses; the protection image lets
     // U-mode reach only the regions of `space`, so a bad pc or sp faults
     // in U-mode like any other stray access.
     #[cfg(target_arch = "riscv32")]
     {
-        r.pmp = au::Pmp::from_runs(space.runs());
+        r.pmp = au::Pmp::from_runs(space.lock().runs());
+        r.space = alloc::sync::Arc::as_ptr(space) as usize;
     }
     let _irq = IrqGuard::new();
-    // SAFETY: `space` is borrowed for the whole call, so its root (or its
-    // regions) and every frame it maps stay alive while user code runs;
-    // pc/sp are user addresses (checked above) or confined by protection.
+    // SAFETY: the caller's reference keeps `space` (its root or regions,
+    // and every frame it maps) alive for the whole call; see above for
+    // changes made meanwhile. pc/sp are user addresses (checked above) or
+    // confined by protection.
     let reason = unsafe { au::enter(r) };
+    #[cfg(target_arch = "riscv32")]
+    {
+        r.space = 0;
+    }
     if reason == au::REASON_SYSCALL {
         return Exit::Syscall;
     }
     au::decode_exception(r)
+}
+
+/// RV32 without an MMU: the protection image of a context resuming after
+/// preemption, rebuilt from its space's current regions.
+///
+/// # Safety
+/// `space` must be 0 or the address of the `SpinLock<VmSpace>` that a
+/// `run` call still executing (suspended) holds a reference to.
+#[cfg(target_arch = "riscv32")]
+pub(crate) unsafe fn refresh_regions(space: usize) -> Option<au::Pmp> {
+    if space == 0 {
+        return None;
+    }
+    // SAFETY: forwarded to caller. No one holds the lock: lock holders run
+    // with interrupts off, so they are never preempted (one CPU).
+    let sp = unsafe { &*(space as *const crate::sync::SpinLock<crate::vm::VmSpace>) };
+    Some(au::Pmp::from_runs(sp.lock().runs()))
 }

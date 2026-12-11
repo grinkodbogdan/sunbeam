@@ -26,6 +26,9 @@ pub(crate) struct UserRegs {
     pub(crate) root: u64,
     #[cfg(target_arch = "riscv32")]
     pub(crate) pmp: Pmp,
+    /// The shared space being run (`user::run`), for `refresh_regions`.
+    #[cfg(target_arch = "riscv32")]
+    pub(crate) space: usize,
     pub(crate) fpu: [u8; FPU_BYTES],
 }
 
@@ -67,6 +70,8 @@ impl UserRegs {
             root: 0,
             #[cfg(target_arch = "riscv32")]
             pmp: Pmp::default(),
+            #[cfg(target_arch = "riscv32")]
+            space: 0,
             fpu: [0; FPU_BYTES],
         }
     }
@@ -284,6 +289,11 @@ fn preempt_from_user() {
         crate::trap::preempt_point(); // may run other tasks
         sbf_user_resume_sp = resume;
         sbf_user_ctx = ctx;
+        // Another thread of this space may have freed regions meanwhile.
+        #[cfg(target_arch = "riscv32")]
+        if let Some(pmp) = crate::user::refresh_regions((*ctx).space) {
+            (*ctx).pmp = pmp;
+        }
         load_state(&*ctx);
     }
 }

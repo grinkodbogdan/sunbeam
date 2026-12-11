@@ -325,7 +325,18 @@ impl Initrd {
 }
 
 /// Takes the initial RAM disk, once.
+/// A range the boot data puts outside usable RAM (a loader that placed
+/// it past the end of memory, say) is refused rather than read.
 pub fn take_initrd() -> Option<Initrd> {
-    let (start, end) = PLATFORM.lock().initrd.take()?;
+    let mut p = PLATFORM.lock();
+    let (start, end) = p.initrd.take()?;
+    let inside = p.regions[..p.nregions]
+        .iter()
+        .any(|r| r.kind == MemKind::Usable && start >= r.base && end <= r.base.saturating_add(r.len));
+    if !inside || end > crate::arch::MAX_PHYS {
+        drop(p);
+        crate::kprintln!("[sbf] initrd {:#x}..{:#x} is not in usable RAM: ignored", start, end);
+        return None;
+    }
     Some(Initrd { phys: start as usize, len: (end - start) as usize })
 }

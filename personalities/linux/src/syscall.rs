@@ -42,7 +42,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
         9 => sys_mmap(t, a[0], a[1], a[2], a[3], a[4], a[5]),
         10 => sys_mprotect(t, a[0], a[1], a[2]),
         11 => sys_munmap(t, a[0], a[1]),
-        12 => Ok(t.mm.brk(&mut t.space, a[0]) as isize),
+        12 => Ok(t.mm.lock().brk(&mut t.space.lock(), a[0]) as isize),
         13 => sys_sigaction(t, a[0], a[1], a[2]),
         14 => sys_sigprocmask(t, a[0], a[1], a[2]),
         15 => {
@@ -74,15 +74,18 @@ pub fn dispatch(t: &mut Thread) -> Action {
         34 => sys_pause(t),
         35 => sys_nanosleep(t, a[0], a[1]),
         37 => Ok(0), // alarm
-        39 | 186 => Ok(t.info.pid as isize),
+        39 => Ok(t.info.pid as isize),
+        186 => Ok(t.tid as isize),
         40 => sys_sendfile(t, a[0], a[1], a[2], a[3]),
         56 => sys_clone(t, a[0], a[1], a[2], a[3], a[4]),
         57 | 58 => process::fork(t, None, nr == 58).map(|p| p as isize),
         59 => return sys_execve(t, a[0], a[1], a[2]),
-        60 | 231 => return Action::Exit((a[0] as i32 & 0xFF) << 8),
+        60 => return Action::ExitThread((a[0] as i32 & 0xFF) << 8),
+        231 => return Action::Exit((a[0] as i32 & 0xFF) << 8),
         61 => sys_wait4(t, a[0] as i32 as i64, a[1], a[2]),
-        62 | 200 => sys_kill(t, a[0] as i32 as i64, a[1] as u32),
-        234 => sys_kill(t, a[1] as i32 as i64, a[2] as u32),
+        62 => sys_kill(t, a[0] as i32 as i64, a[1] as u32),
+        200 => sys_tkill(a[0] as i32 as i64, a[1] as u32),
+        234 => sys_tkill(a[1] as i32 as i64, a[2] as u32),
         63 => sys_uname(t, a[0]),
         72 => sys_fcntl(t, a[0], a[1], a[2]),
         76 => sys_truncate(t, a[0], a[1] as u64),
@@ -133,14 +136,14 @@ pub fn dispatch(t: &mut Thread) -> Action {
         158 => abi::arch_prctl(t, a[0], a[1]),
         160 => Ok(0), // setrlimit
         201 => sys_time(t, a[0]),
-        202 => Err(ENOSYS), // futex: single-threaded processes only
+        202 => crate::futex::sys_futex(t, a[0], a[1], a[2], a[3], a[4], a[5]),
         204 => {
             t.write_mem(a[2], &1u64.to_le_bytes()).map(|_| 8)
         }
         217 => sys_getdents64(t, a[0], a[1], a[2]),
         218 => {
             t.clear_child_tid = a[0];
-            Ok(t.info.pid as isize)
+            Ok(t.tid as isize)
         }
         228 => sys_clock_gettime(t, a[1]),
         229 => {
@@ -818,12 +821,19 @@ fn sys_mmap(t: &mut Thread, _addr: usize, len: usize, prot: usize, flags: usize,
         }
         Some(node.clone())
     };
-    let at = t.mm.map(&mut t.space, len, perm, fixed)?;
-    if let Some(node) = node {
-        let mut buf = vec![0u8; len.min(node.size().saturating_sub(off as u64) as usize)];
-        let n = node.read_at(off as u64, &mut buf)?;
-        t.space.write(at, &buf[..n]).map_err(|_| EFAULT)?;
-    }
+    let data = match node {
+        Some(node) => {
+            let mut buf = vec![0u8; len.min(node.size().saturating_sub(off as u64) as usize)];
+            let n = node.read_at(off as u64, &mut buf)?;
+            buf.truncate(n);
+            buf
+        }
+        None => Vec::new(),
+    };
+    let mut mm = t.mm.lock();
+    let mut vm = t.space.lock();
+    let at = mm.map(&mut vm, len, perm, fixed)?;
+    vm.write(at, &data).map_err(|_| EFAULT)?;
     Ok(at as isize)
 }
 
@@ -832,7 +842,7 @@ fn sys_munmap(t: &mut Thread, addr: usize, len: usize) -> R {
     if len == 0 {
         return Err(EINVAL);
     }
-    t.mm.unmap(&mut t.space, addr).map(|_| 0)
+    t.mm.lock().unmap(&mut t.space.lock(), addr).map(|_| 0)
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -843,35 +853,50 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
     let len = page_up(len);
     let perm = Perm { write: prot & 2 != 0, exec: prot & 4 != 0 };
     let fixed = flags & (0x10 | 0x10_0000) != 0;
-    let at = t.mm.place(addr, len, fixed)?;
+    let node = if flags & 0x20 != 0 {
+        None
+    } else {
+        let f = t.fds.get(fd as i32 as usize)?;
+        let Kind::Node(node) = &f.kind else { return Err(ENODEV) };
+        if node.dev().is_some() || node.is_dir() {
+            return Err(ENODEV);
+        }
+        Some(node.clone())
+    };
+    // File contents are read before taking the locks (which mask interrupts).
+    let backing = match &node {
+        None => None,
+        Some(node) => match node.frames().filter(|_| !perm.write) {
+            Some(frames) => Some(Ok(frames)),
+            None => {
+                let mut buf = vec![0u8; len.min(node.size().saturating_sub(off as u64) as usize)];
+                let n = node.read_at(off as u64, &mut buf)?;
+                buf.truncate(n);
+                Some(Err(buf))
+            }
+        },
+    };
+    let mut mm = t.mm.lock();
+    let mut vm = t.space.lock();
+    let at = mm.place(addr, len, fixed)?;
     if fixed {
-        t.space.unmap(at, len);
-        t.mm.remove(at, at + len);
+        vm.unmap(at, len);
+        mm.remove(at, at + len);
     }
-    if flags & 0x20 != 0 {
-        t.mm.add(at, at + len, perm);
-        return Ok(at as isize);
-    }
-    let f = t.fds.get(fd as i32 as usize)?;
-    let Kind::Node(node) = &f.kind else { return Err(ENODEV) };
-    if node.dev().is_some() || node.is_dir() {
-        return Err(ENODEV);
-    }
-    match node.frames().filter(|_| !perm.write) {
-        Some(frames) => {
+    match backing {
+        None => {}
+        Some(Ok(frames)) => {
             let first = off / PAGE_SIZE;
             let pages = (len / PAGE_SIZE).min(frames.pages().saturating_sub(first));
-            t.space.map_shared(at, &frames, first, pages, perm).map_err(|_| ENOMEM)?;
+            vm.map_shared(at, &frames, first, pages, perm).map_err(|_| ENOMEM)?;
         }
-        None => {
-            t.space.map_zeroed(at, len, Perm::RW).map_err(|_| ENOMEM)?;
-            let mut buf = vec![0u8; len.min(node.size().saturating_sub(off as u64) as usize)];
-            let n = node.read_at(off as u64, &mut buf)?;
-            t.space.write(at, &buf[..n]).map_err(|_| EFAULT)?;
-            t.space.protect(at, len, perm).map_err(|_| ENOMEM)?;
+        Some(Err(buf)) => {
+            vm.map_zeroed(at, len, Perm::RW).map_err(|_| ENOMEM)?;
+            vm.write(at, &buf).map_err(|_| EFAULT)?;
+            vm.protect(at, len, perm).map_err(|_| ENOMEM)?;
         }
     }
-    t.mm.add(at, at + len, perm);
+    mm.add(at, at + len, perm);
     Ok(at as isize)
 }
 
@@ -881,8 +906,9 @@ fn sys_munmap(t: &mut Thread, addr: usize, len: usize) -> R {
         return Err(EINVAL);
     }
     let len = page_up(len);
-    t.space.unmap(addr, len);
-    t.mm.remove(addr, addr + len);
+    let mut mm = t.mm.lock();
+    t.space.lock().unmap(addr, len);
+    mm.remove(addr, addr + len);
     Ok(0)
 }
 
@@ -892,19 +918,38 @@ fn sys_mprotect(t: &mut Thread, addr: usize, len: usize, prot: usize) -> R {
         return Err(EINVAL);
     }
     let perm = Perm { write: prot & 2 != 0, exec: prot & 4 != 0 };
-    t.mm.protect(&mut t.space, addr, addr + page_up(len), perm).map(|_| 0)
+    t.mm.lock().protect(&mut t.space.lock(), addr, addr + page_up(len), perm).map(|_| 0)
 }
 
 // ---------------------------------------------------------------- processes
 
 fn sys_clone(t: &mut Thread, flags: usize, newsp: usize, ptid: usize, ctid: usize, tls: usize) -> R {
     const CLONE_VM: usize = 0x100;
+    const CLONE_FILES: usize = 0x400;
     const CLONE_VFORK: usize = 0x4000;
+    const CLONE_THREAD: usize = 0x1_0000;
     const CLONE_SETTLS: usize = 0x8_0000;
     const CLONE_PARENT_SETTID: usize = 0x10_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x20_0000;
     const CLONE_CHILD_SETTID: usize = 0x100_0000;
     if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 {
-        return Err(ENOSYS); // threads: not yet
+        // A thread. Without CLONE_THREAD it would be a separate process
+        // sharing memory, which nothing here uses.
+        if flags & CLONE_THREAD == 0 {
+            return Err(EINVAL);
+        }
+        let spec = process::ThreadSpec {
+            stack: newsp,
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
+            share_files: flags & CLONE_FILES != 0,
+            set_child_tid: if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
+            clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        };
+        let tid = process::spawn_thread(t, spec)?;
+        if flags & CLONE_PARENT_SETTID != 0 {
+            t.write_u32(ptid, tid)?;
+        }
+        return Ok(tid as isize);
     }
     let saved = (t.ctx.sp(), t.ctx.tls());
     if newsp != 0 {
@@ -978,6 +1023,17 @@ fn sys_waitid(t: &mut Thread, idtype: usize, id: usize, infop: usize, options: u
         }
         t.write_mem(infop, &b)?;
     }
+    Ok(0)
+}
+
+/// tkill/tgkill: signals are per process here, so this signals the
+/// thread's process.
+fn sys_tkill(tid: i64, sig: u32) -> R {
+    if sig as usize >= process::NSIG || tid <= 0 {
+        return Err(EINVAL);
+    }
+    let target = process::lookup_tid(tid as u32).ok_or(ESRCH)?;
+    process::signal(&target, sig);
     Ok(0)
 }
 

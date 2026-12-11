@@ -26,7 +26,7 @@ if ARCH == "x86_64":
 elif ARCH == "aarch64":
     # QEMU does not hand an initrd to ELF kernels, so the generic loader
     # places it in RAM and the command line says where (initrd=ADDR,SIZE).
-    ADDR = 0x40500000
+    ADDR = 0x40300000  # after the kernel; the device tree is at 0x40000000
     ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
             "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
@@ -124,6 +124,10 @@ out = sh("hello")
 check("malloc+memset 1 MiB: ok" in out and "exited with 7" in out, "static C program: malloc, fork, waitpid", out)
 out = sh("hello | head -1")
 check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
+out = sh("threads; echo status=$?", 30)
+check("counter 80000 (expect 80000)" in out and "tls and tids ok" in out, "pthreads: 4 threads, mutex, TLS, join (futex)", out)
+check("sum 20100 (expect 20100)" in out and "detached thread ran" in out, "pthreads: condition variable queue, detached thread", out)
+check("status=7" in out, "exit_group ends a process whose thread is still blocked", out)
 out = sh("ps")
 check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
 out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")

@@ -30,11 +30,12 @@ Mem:           7672        3044        4628
 
 | Goal | Result |
 |---|---|
-| Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl programs |
+| Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl and glibc programs, including POSIX threads |
 | Fast boot on QEMU | **20–22 ms** from kernel entry to the first user instruction on all three, initramfs unpack included |
 
-`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 18
-checks on each, including no memory growth over 50 fork+exec cycles.
+`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 21
+checks on each, including a pthreads program (musl on x86-64, glibc on
+AArch64 and RV64) and no memory growth over 50 fork+exec cycles.
 With BusyBox loaded and `sh` running, 3.0 MB (x86-64), 3.2 MB (AArch64)
 and 3.3 MB (RV64) of the 8 MB are in use. No unimplemented syscall is
 hit in the test session.
@@ -42,8 +43,16 @@ hit in the test session.
 What the personality provides (`personalities/linux`, ~3,200 lines, no
 `unsafe`):
 
-* **Processes:** fork/vfork/clone (no threads yet), execve (static ELF,
-  static-PIE, `#!` scripts), wait4, process groups and sessions.
+* **Processes:** fork/vfork/clone, execve (static ELF, static-PIE, `#!`
+  scripts), wait4, process groups and sessions.
+* **Threads:** clone with CLONE_VM/CLONE_THREAD shares the address space,
+  mappings and (with CLONE_FILES) the descriptor table; TLS, set/clear
+  child tid, gettid, tkill/tgkill. Futexes (wait, wake, bitsets,
+  requeue, timeouts) carry pthread mutexes, condition variables, joins
+  and barriers. exit() ends one thread, exit_group() and fatal signals
+  end them all, even ones blocked in a futex. Signal state is per
+  process for now (one mask; whichever thread looks first handles a
+  signal).
 * **Memory:** program text is shared read-only from the RAM file system's
   frames, so every BusyBox process shares one copy of its 2 MB. Data is
   private. Stack, heap (brk) and mmap are demand-paged.
@@ -68,7 +77,8 @@ SBF additions for user mode (trusted):
   gigapage direct map set up by a static boot table), user pages in the
   lower 256 GiB, ASID-free switching; traps from U-mode enter through
   their own `stvec` with the context pointer in `sscratch`.
-* `VmSpace` with shared frames and fork.
+* `VmSpace` with shared frames and fork; `SharedSpace` lets the threads
+  of a process run in one space while any of them may change it.
 * `user::run`, which returns on a syscall or fault with an
   architecture-neutral `Exit`. FPU/SIMD state, TLS (FS base, TPIDR_EL0
   or `tp`) and the address space are saved across preemption from user
@@ -230,7 +240,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | Trusted core, safe services, boot to shell on x86-64 | done |
 | RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
-| Linux programs (user mode, syscalls, file system) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
+| Linux programs (user mode, syscalls, file system, threads) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
@@ -251,7 +261,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 ## Next steps
 
-1. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
+1. Dynamic linking (ld.so), per-thread signal masks and delivery, and
    more of /proc and /dev.
 2. Machine-checked proofs: the frame allocator and page tables first.
 3. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;

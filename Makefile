@@ -129,7 +129,7 @@ endif
 	sh tools/mkinitramfs.sh $(ARCH)
 
 INITRD := build/$(ARCH)/initramfs.cpio
-INITRD_ADDR_aarch64 := 0x40500000
+INITRD_ADDR_aarch64 := 0x40300000
 INITRD_ADDR_riscv64 := 0x80300000
 INITRD_ADDR_riscv32 := 0x80100000
 INITRD_ADDR := $(INITRD_ADDR_$(ARCH))

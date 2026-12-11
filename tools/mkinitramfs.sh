@@ -61,7 +61,7 @@ fi
 case "$ARCH" in
 x86_64)
     BB=${BUSYBOX:-/bin/busybox}
-    CC="musl-gcc -static -O2"
+    CC="musl-gcc -static -O2 -s"
     ;;
 aarch64|riscv64)
     BB=${BUSYBOX:-$ROOT/build/$ARCH/busybox}
@@ -80,7 +80,7 @@ aarch64|riscv64)
         cp "$DL/x/usr/bin/busybox" "$BB"
         rm -rf "$DL"
     fi
-    CC="$ARCH-linux-gnu-gcc -static -O2"
+    CC="$ARCH-linux-gnu-gcc -static -O2 -s"
     ;;
 *)
     echo "mkinitramfs: unsupported arch $ARCH" >&2
@@ -97,6 +97,7 @@ for app in sh ash ls cat echo mkdir rmdir rm cp mv ln pwd uname env sleep wc hea
     ln -s busybox "$STAGE/bin/$app"
 done
 $CC -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
+$CC -pthread -o "$STAGE/bin/threads" "$ROOT/userspace/threads.c"
 cat > "$STAGE/etc/motd" <<'MOTD'
 Welcome to Sunbeam: a framekernel running unmodified Linux programs.
 MOTD

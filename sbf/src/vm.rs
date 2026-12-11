@@ -121,6 +121,16 @@ impl Page {
     }
 }
 
+/// An address space shared by the threads of a process. Every thread holds
+/// a reference, so the space and its frames live while any thread can run
+/// in it; changes are made under the lock.
+pub type SharedSpace = Arc<crate::sync::SpinLock<VmSpace>>;
+
+/// Wraps a new space for sharing.
+pub fn share(space: VmSpace) -> SharedSpace {
+    Arc::new(crate::sync::SpinLock::new(space))
+}
+
 pub struct VmSpace {
     root: Segment,
     tables: Vec<Segment>,
