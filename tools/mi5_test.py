@@ -37,12 +37,13 @@ def check(cond, what, out=""):
 
 # The test tree: virt's own (GIC, PL011, timer) with the phone's layout.
 subprocess.run(["qemu-system-aarch64", "-machine", f"virt,gic-version=3,dumpdtb={OUT}/virt.dtb", "-cpu", "cortex-a53",
-                "-m", "3G", "-display", "none"], check=True, capture_output=True)
+                "-m", "5G", "-display", "none"], check=True, capture_output=True)
 dts = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", f"{OUT}/virt.dtb"], check=True, capture_output=True, text=True).stdout
 initrd = os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
 isz = os.path.getsize(initrd)
 dts = dts.replace('compatible = "linux,dummy-virt";', 'compatible = "xiaomi,gemini", "qcom,msm8996";', 1)
-dts = re.sub(r"memory@40000000 \{[^}]*\}", "memory@80000000 {\n\t\treg = <0x00 0x80000000 0x00 0x80000000>;\n\t\tdevice_type = \"memory\";\n\t}", dts, count=1)
+# The 3 GB Mi 5's banks as LK reports them: the one above 4 GiB first.
+dts = re.sub(r"memory@40000000 \{[^}]*\}", "memory@80000000 {\n\t\treg = <0x01 0x00000000 0x00 0x5eb50000>, <0x00 0x80000000 0x00 0x60000000>;\n\t\tdevice_type = \"memory\";\n\t}", dts, count=1)
 i = dts.index("\tchosen {")
 dts = dts[:i] + dts[i:].replace("\tchosen {", f"""\tchosen {{
 		#address-cells = <2>;
@@ -58,24 +59,29 @@ dts = dts[:j] + f"""\t\tframebuffer@83401000 {{
 			width = <{W}>; height = <{H}>; stride = <{W * 3}>; format = "r8g8b8";
 		}};
 """ + dts[j:]
+# Every carve-out of the phone's own tree (firmware, modem, DSPs: no-map),
+# plus Sunbeam's (splash, ramoops).
+phone = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", f"{OUT}/gemini.dtb"], check=True, capture_output=True, text=True).stdout
+i = phone.index("reserved-memory {")
+depth, j = 0, i
+while True:
+    c = phone[j]
+    depth += c == "{"
+    depth -= c == "}"
+    j += 1
+    if depth == 0 and c == "}":
+        break
+rsv = re.sub(r"\s*phandle = <[^>]*>;", "", phone[i:j])
+rsv = re.sub(r"\n\s*[\w,-]+ = [^;]*;", lambda m: m.group(0) if m.group(0).strip().startswith(("reg ", "#", "ranges")) else "", rsv)
 k = dts.rindex("};")
-dts = dts[:k] + """
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		splash@83401000 { reg = <0x0 0x83401000 0x0 0x5eec00>; no-map; };
-		modem@88800000 { reg = <0x0 0x88800000 0x0 0x1400000>; no-map; };
-		adsp@8ea00000 { reg = <0x0 0x8ea00000 0x0 0x1a00000>; no-map; };
-	};
-""" + dts[k:]
+dts = dts[:k] + "\t" + rsv + ";\n" + dts[k:]
 open(f"{OUT}/test.dts", "w").write(dts)
 subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", f"{OUT}/test.dtb", f"{OUT}/test.dts"], check=True)
 
 sock = f"{OUT}/mon.sock"
 if os.path.exists(sock):
     os.remove(sock)
-argv = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-m", "3G", "-display", "none",
+argv = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-m", "5G", "-display", "none",
         "-serial", "stdio", "-no-reboot", "-monitor", f"unix:{sock},server,nowait",
         "-device", f"loader,file={OUT}/Image,addr=0x80008000,cpu-num=0",
         "-device", f"loader,file={OUT}/test.dtb,addr=0x82000000,force-raw=on",

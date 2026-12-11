@@ -204,8 +204,9 @@ fn refine_direct_map(b: &mut BootData) {
         if i < b.nregions && r.kind == crate::platform::MemKind::Usable { (r.base, r.len) } else { (0, 0) }
     });
     let fb = b.fb.map(|f| (f.base, f.stride as u64 * f.height as u64));
-    let mut skipped: [(u64, u64); 64] = [(0, 0); 64];
+    let mut skipped: [(u64, u64); 32] = [(0, 0); 32];
     let mut nskipped = 0;
+    let mut lost = false;
     let l1 = crate::mem::phys_to_virt(phys_symbol(4)) as *mut u64;
     let boot = crate::mem::phys_to_virt(phys_symbol(3)) as *const u64;
     for i in 0..512 {
@@ -221,17 +222,30 @@ fn refine_direct_map(b: &mut BootData) {
             let s = gib * GIB + i * BLK;
             let e = s + BLK;
             let is_fb = fb.is_some_and(|(a, l)| a < e && s < a + l);
+            let (ka, kl) = b.keep_mapped;
+            let keep = kl != 0 && ka < e && s < ka + kl;
             let entry = if is_fb {
                 s | NONCACHED
+            } else if keep {
+                s | NORMAL
             } else if overlaps(s, e, &usable) && !overlaps(s, e, &b.nomap[..b.nnomap]) {
                 s | NORMAL
             } else {
                 0
             };
+            // Usable memory this block leaves unmapped (or maps uncached)
+            // must never reach the frame allocator: collect it, merging
+            // neighbouring blocks into one range (carve-outs span many).
             let partial = entry == 0 && overlaps(s, e, &usable);
-            if (partial || is_fb) && nskipped < skipped.len() {
-                skipped[nskipped] = (s, BLK);
-                nskipped += 1;
+            if partial || is_fb || keep {
+                if nskipped > 0 && skipped[nskipped - 1].0 + skipped[nskipped - 1].1 == s {
+                    skipped[nskipped - 1].1 += BLK;
+                } else if nskipped < skipped.len() {
+                    skipped[nskipped] = (s, BLK);
+                    nskipped += 1;
+                } else {
+                    lost = true;
+                }
             }
             // SAFETY: the level-2 table belongs to this function (boot
             // data, 512 entries, i < 512).
@@ -243,6 +257,9 @@ fn refine_direct_map(b: &mut BootData) {
     for &(s, l) in &skipped[..nskipped] {
         b.add_reserved(s, l);
     }
+    // Cannot happen with sane firmware; refuse rather than run with RAM
+    // the allocator could hand out unmapped.
+    assert!(!lost && b.nreserved < b.reserved.len(), "too many memory holes for the boot data");
     // SAFETY: the new table maps the kernel image, stack and boot data
     // exactly as before (all are usable RAM); switching TTBR1 and then
     // invalidating the TLB leaves no stale 1 GiB entries behind.

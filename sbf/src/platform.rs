@@ -137,6 +137,9 @@ pub struct BootData {
     pub(crate) gic_no_waker: bool,
     /// Watchdog the boot loader leaves running (qcom,msm-watchdog).
     pub(crate) wdt_base: u64,
+    /// A "no-map" RAM range the kernel itself uses (the RAM log in
+    /// Android's ramoops zone): mapped anyway, kept from the allocator.
+    pub(crate) keep_mapped: (u64, u64),
 }
 
 /// Interrupt-map entries kept (none on microcontrollers: no PCI, and the
@@ -186,6 +189,7 @@ impl BootData {
             msm8996: false,
             gic_no_waker: false,
             wdt_base: 0,
+            keep_mapped: (0, 0),
         }
     }
 

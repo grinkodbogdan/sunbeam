@@ -32,6 +32,15 @@ handled in `sbf/src/arch/aarch64/msm8996.rs`:
 That image lacked all of the above: it touched `GICR_WAKER` and never
 refreshed the command-mode panel, so even text it drew could not appear.
 
+**Second try:** the boot log appeared and stopped at `KERNEL PANIC:`. The
+phone's own tree marks Android's ramoops zone no-map, so Sunbeam's new
+fine-grained map left it unmapped, and the first write to the RAM log
+faulted (and again inside the panic handler, which cut the message). The
+QEMU test now uses the phone's real memory banks (the one above 4 GiB
+listed first) and every carve-out of its tree; it reproduced the panic,
+and passes with the zone mapped. The panic handler now collects its text
+first and shows it in one piece, and a nested panic shows on the screen.
+
 ## Trying it (nothing is written to the phone)
 
 With the bootloader unlocked, hold Volume Down + Power to reach fastboot,

@@ -47,6 +47,7 @@ const PRZ_DATA_MAX: usize = 0x8_0000 - 12;
 const PRZ_SIG: u32 = 0x4347_4244; // "DBGC"
 
 static CMD_MODE: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static RAMLOG: AtomicUsize = AtomicUsize::new(0);
 
 fn rd(pa: u64) -> u32 {
@@ -74,6 +75,9 @@ pub(crate) fn early(b: &mut BootData) {
         dsb();
     }
     b.add_reserved(RAMOOPS_ZONE.0, RAMOOPS_ZONE.1);
+    // The phone's tree marks the ramoops zone no-map; the RAM log needs it
+    // mapped (it is ordinary RAM that Android itself writes).
+    b.keep_mapped = RAMOOPS_ZONE;
     b.add_reserved(SPLASH.0, SPLASH.1);
     probe_display(b);
     ramlog_init(b);
@@ -135,11 +139,19 @@ pub(crate) fn refresh() {
     if !CMD_MODE.load(Ordering::Relaxed) {
         return;
     }
+    let f = super::cpu::counter_hz();
+    // A frame still in flight (the last wait timed out): let it finish
+    // first; a second start mid-frame desynchronizes this panel.
+    if IN_FLIGHT.load(Ordering::Relaxed) {
+        let t0 = super::cpu::cycles();
+        while rd(MDP_INTR_STATUS) & PP0_DONE == 0 && super::cpu::cycles() - t0 < f / 10 {}
+    }
     wr(MDP_INTR_CLEAR, PP0_DONE);
     dsb();
     wr(CTL0_START, 1);
-    let (f, t0) = (super::cpu::counter_hz(), super::cpu::cycles());
+    let t0 = super::cpu::cycles();
     while rd(MDP_INTR_STATUS) & PP0_DONE == 0 && super::cpu::cycles() - t0 < f / 10 {}
+    IN_FLIGHT.store(rd(MDP_INTR_STATUS) & PP0_DONE == 0, Ordering::Relaxed);
 }
 
 fn ramlog_init(b: &BootData) {
