@@ -17,6 +17,7 @@ _start:
     addi t0, t0, REGBYTES
     j .Lzero
 .Lzeroed:
+    MMU_ON
     mv a0, a1
     mv a1, t2
     call sbf_rv_entry
@@ -26,6 +27,7 @@ _start:
     .option pop
 
 .section .bss.boot, "aw", @nobits
+BOOT_ROOT
 .balign 16
 sbf_boot_stack:
     .skip BOOT_STACK

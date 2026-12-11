@@ -8,11 +8,16 @@
 //!   the ESP-IDF bootloader (Sunbeam-M). Static board file, interrupt
 //!   matrix, SYSTIMER, ESP UART + USB Serial/JTAG.
 //!
-//! Translation is off (satp = 0 / M-mode): physical addresses are kernel
-//! pointers. Sv39/Sv48 paging arrives with VmSpace.
+//! RV64 runs in the Sv39 direct map (KERNEL_VMA + physical) and has user
+//! mode (U) for VmSpace. RV32 M-mode has no translation: physical
+//! addresses are kernel pointers.
 
 pub(crate) mod console;
 pub(crate) mod cpu;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod paging;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod user;
 
 #[cfg(not(feature = "esp32c3"))]
 #[path = "chip_virt.rs"]
@@ -28,7 +33,8 @@ use crate::trap;
 // One assembly unit: the mode header defines macros used by all three.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(concat!(
-    include_str!("rv64s.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s")
+    include_str!("rv64s.inc"), include_str!("boot.s"), include_str!("trap.s"), include_str!("switch.s"),
+    include_str!("user.s")
 ));
 #[cfg(all(target_arch = "riscv32", not(feature = "esp32c3")))]
 core::arch::global_asm!(concat!(
@@ -58,7 +64,9 @@ pub(crate) use xcsr;
 #[cfg(target_arch = "riscv64")]
 mod mode {
     pub(crate) const NAME: &str = "riscv64";
-    pub(crate) const MAX_PHYS: u64 = 1 << 56;
+    /// The direct map covers 0-4 GiB.
+    pub(crate) const MAX_PHYS: u64 = 1 << 32;
+    pub(crate) const PHYS_OFFSET: usize = 0xFFFF_FFC0_0000_0000;
     pub(crate) const STATUS_IE: usize = 1 << 1; // SIE
 }
 #[cfg(target_arch = "riscv32")]
@@ -66,10 +74,10 @@ mod mode {
     pub(crate) const NAME: &str = "riscv32";
     pub(crate) const MAX_PHYS: u64 = 1 << 32;
     pub(crate) const STATUS_IE: usize = 1 << 3; // MIE
+    /// Physical addresses are kernel pointers here (no direct-map offset).
+    pub(crate) const PHYS_OFFSET: usize = 0;
 }
-pub(crate) use mode::{MAX_PHYS, NAME};
-/// Physical addresses are kernel pointers here (no direct-map offset).
-pub(crate) const PHYS_OFFSET: usize = 0;
+pub(crate) use mode::{MAX_PHYS, NAME, PHYS_OFFSET};
 
 unsafe extern "C" {
     fn sbf_switch(save_sp: *mut usize, load_sp: usize);
@@ -101,6 +109,18 @@ extern "C" fn sbf_rv_trap(f: &mut Frame) {
     let interrupt = cause >> (usize::BITS - 1) == 1;
     let code = cause & !(1 << (usize::BITS - 1));
     trap::enter();
+    #[cfg(target_arch = "riscv64")]
+    if f.status & 0x100 == 0 {
+        // from U-mode (sstatus.SPP = 0)
+        if interrupt {
+            chip::interrupt(code);
+            trap::exit();
+            user::preempt_from_user();
+            return;
+        }
+        trap::exit();
+        user::exit_to_kernel(&f.x, f.epc, code);
+    }
     if interrupt {
         chip::interrupt(code);
         trap::exit();
@@ -122,7 +142,25 @@ extern "C" fn sbf_rv_trap(f: &mut Frame) {
 }
 
 pub(crate) fn init_cpu() {
+    #[cfg(target_arch = "riscv64")]
+    {
+        paging::drop_identity(kernel_image().0);
+        // SAFETY: FS on (the kernel never uses FP; user state is switched
+        // explicitly) and U-mode may read cycle/time/instret.
+        unsafe { core::arch::asm!("csrs sstatus, {}", "csrw scounteren, {}", in(reg) 3usize << 13, in(reg) 7usize) };
+    }
     chip::init_cpu();
+}
+
+#[cfg(target_arch = "riscv64")]
+unsafe extern "C" {
+    static sbf_rv_root: u8;
+}
+
+/// Physical address of the kernel's Sv39 root.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn kernel_root() -> usize {
+    core::ptr::addr_of!(sbf_rv_root) as usize - PHYS_OFFSET
 }
 
 /// # Safety
@@ -161,5 +199,5 @@ unsafe extern "C" {
 /// Physical range of the kernel image (linker-script symbols; only their
 /// addresses are taken).
 pub(crate) fn kernel_image() -> (usize, usize) {
-    (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+    (core::ptr::addr_of!(__kernel_start) as usize - PHYS_OFFSET, core::ptr::addr_of!(__kernel_end) as usize - PHYS_OFFSET)
 }

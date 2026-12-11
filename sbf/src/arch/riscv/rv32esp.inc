@@ -34,3 +34,16 @@
     csrr t0, mhartid
     bnez t0, .Lpark
 .endm
+
+# No MMU, no user mode: the trap stack is always the interrupted stack.
+.macro MMU_ON
+.endm
+.macro TRAP_SP_IN
+.endm
+.macro TRAP_SAVED_SP rd
+    addi \rd, sp, FRAME_SLOTS*REGBYTES
+.endm
+.macro TRAP_SP_OUT rs
+.endm
+.macro BOOT_ROOT
+.endm

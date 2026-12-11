@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use sbf::user::UserContext;
 use sunbeam_kernel::vfs::{errno::*, Stat};
 
+pub const HAS_SA_RESTORER: bool = true;
 pub const ELF_MACHINE: u16 = 62;
 pub const PLATFORM: &str = "x86_64";
 pub const UNAME_MACHINE: &str = "x86_64";

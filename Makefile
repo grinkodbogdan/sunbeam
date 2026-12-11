@@ -37,7 +37,7 @@ KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
-LINUX_ARCHES := x86_64 aarch64
+LINUX_ARCHES := x86_64 aarch64 riscv64
 
 .PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash
 
@@ -80,17 +80,19 @@ initramfs:
 	sh tools/mkinitramfs.sh $(ARCH)
 
 INITRD := build/$(ARCH)/initramfs.cpio
-INITRD_ADDR := 0x40500000
+LOADER = -device loader,file=$(INITRD),addr=$(1),force-raw=on \
+	    -append "qemu_exit initrd=$(1),$$(stat -c %s $(INITRD))"
 linux: all initramfs
 ifeq ($(ARCH),x86_64)
 	qemu-system-x86_64 -m 8M -display none -serial stdio -no-reboot \
 	    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel build/x86_64/sunbeam.bin \
 	    -initrd $(INITRD) -append qemu_exit
-else
+else ifeq ($(ARCH),aarch64)
 	qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -m 8M -display none \
-	    -serial stdio -no-reboot -kernel build/aarch64/sunbeam \
-	    -device loader,file=$(INITRD),addr=$(INITRD_ADDR),force-raw=on \
-	    -append "qemu_exit initrd=$(INITRD_ADDR),$$(stat -c %s $(INITRD))"
+	    -serial stdio -no-reboot -kernel build/aarch64/sunbeam $(call LOADER,0x40500000)
+else
+	qemu-system-riscv64 -machine virt -bios default -m 8M -display none \
+	    -serial stdio -no-reboot -kernel build/riscv64/sunbeam $(call LOADER,0x80300000)
 endif
 
 flash: all

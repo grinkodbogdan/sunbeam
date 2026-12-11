@@ -912,19 +912,25 @@ fn sys_sigaction(t: &mut Thread, sig: usize, act: usize, oact: usize) -> R {
     if sig == 0 || sig >= process::NSIG || ((sig == 9 || sig == 19) && act != 0) {
         return Err(EINVAL);
     }
+    // struct sigaction: handler, flags, [restorer,] mask. RISC-V has no
+    // sa_restorer (signal handlers return through the signal page).
+    let (size, mask_at) = if abi::HAS_SA_RESTORER { (32, 24) } else { (24, 16) };
     let old = t.info.actions.lock()[sig];
     if oact != 0 {
         let mut b = [0u8; 32];
         b[..8].copy_from_slice(&(old.handler as u64).to_le_bytes());
         b[8..16].copy_from_slice(&old.flags.to_le_bytes());
-        b[16..24].copy_from_slice(&(old.restorer as u64).to_le_bytes());
-        b[24..].copy_from_slice(&old.mask.to_le_bytes());
-        t.write_mem(oact, &b)?;
+        if abi::HAS_SA_RESTORER {
+            b[16..24].copy_from_slice(&(old.restorer as u64).to_le_bytes());
+        }
+        b[mask_at..mask_at + 8].copy_from_slice(&old.mask.to_le_bytes());
+        t.write_mem(oact, &b[..size])?;
     }
     if act != 0 {
-        let b = t.read_mem(act, 32)?;
+        let b = t.read_mem(act, size)?;
         let g = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
-        let new = SigAction { handler: g(0) as usize, flags: g(8), restorer: g(16) as usize, mask: g(24) };
+        let restorer = if abi::HAS_SA_RESTORER { g(16) as usize } else { 0 };
+        let new = SigAction { handler: g(0) as usize, flags: g(8), restorer, mask: g(mask_at) };
         t.info.actions.lock()[sig] = new;
         if new.handler == 1 || (new.handler == 0 && crate::signal::default_ignored(sig as u32)) {
             *t.info.pending.lock() &= !(1u64 << (sig - 1)); // discard what is now ignored

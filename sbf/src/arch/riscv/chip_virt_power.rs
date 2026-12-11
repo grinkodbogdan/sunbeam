@@ -20,7 +20,7 @@ fn finisher(code: u32) {
     if let PowerOff::SifiveTest(base) = platform::with(|b| b.poweroff) {
         // SAFETY: the test finisher MMIO register from the device tree;
         // writing it ends the machine.
-        unsafe { (base as usize as *mut u32).write_volatile(code) };
+        unsafe { (crate::mem::phys_to_virt(base as usize) as *mut u32).write_volatile(code) };
     }
 }
 

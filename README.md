@@ -5,15 +5,17 @@ safe-Rust services. It boots on PCs, phones and microcontrollers.
 
 ## Linux programs run on Sunbeam
 
-On x86-64 (PCs) and AArch64 (phones), the **Linux personality** runs
-unmodified static Linux binaries: Ubuntu's own `busybox` (glibc) for each
-architecture, plus C programs built with musl or glibc. They run in 8 MB
+On x86-64 (PCs), AArch64 (phones) and RISC-V 64, the **Linux
+personality** runs unmodified static Linux binaries: Ubuntu's own
+`busybox` (glibc) for each architecture, plus C programs built with musl
+or glibc. They run in 8 MB
 of RAM, on SBF's `VmSpace` and `user::run`, with the personality written
-in safe Rust only. One personality serves both architectures.
+in safe Rust only. One personality serves all three architectures.
 
 ```
 make ARCH=x86_64 linux                # boots to a BusyBox shell on a PC
 make ARCH=aarch64 linux               # the same on an ARM64 phone-class machine
+make ARCH=riscv64 linux               # and on RISC-V
 ```
 
 ```
@@ -29,12 +31,12 @@ Mem:           7672        3044        4628
 | Goal | Result |
 |---|---|
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl programs |
-| Fast boot on QEMU | **22 ms** (x86-64) and **22–32 ms** (AArch64) from kernel entry to the first user instruction, initramfs unpack included |
+| Fast boot on QEMU | **19–32 ms** from kernel entry to the first user instruction on all three, initramfs unpack included |
 
-`tools/linux_test.py --arch x86_64|aarch64` runs the same 18 checks on
-both, including no memory growth over 50 fork+exec cycles. With BusyBox
-loaded and `sh` running, 3.0 MB (x86-64) and 3.2 MB (AArch64) of the
-8 MB are in use. No unimplemented syscall is hit in the test session.
+`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 18
+checks on each, including no memory growth over 50 fork+exec cycles. With
+BusyBox loaded and `sh` running, 3.0 MB (x86-64), 3.2 MB (AArch64) and
+3.3 MB (RISC-V) of the 8 MB are in use. No unimplemented syscall is hit in the test session.
 
 What the personality provides (`personalities/linux`, ~3,100 lines, no
 `unsafe`):
@@ -49,22 +51,24 @@ What the personality provides (`personalities/linux`, ~3,100 lines, no
 * **Files:** about 110 syscalls in total, covering files and directories,
   pipes, a tty with termios (canonical and raw), poll, and `/proc` (`ps`,
   `free`, `/proc/self`).
-* **Per-architecture ABI** (`src/abi/`): AArch64 syscall numbers are
-  translated to one internal table; each architecture supplies its
-  `struct stat`, signal frame (AArch64 adds an FP/SIMD record and a shared
-  sigreturn trampoline page, the role of the vDSO), syscall restart rule,
-  ELF machine and auxv `HWCAP`.
+* **Per-architecture ABI** (`src/abi/`): AArch64 and RISC-V share the
+  asm-generic syscall numbering, translated to one internal table, plus
+  `struct stat`, the restart rule and a shared sigreturn trampoline page
+  (the role of the vDSO). Each architecture supplies its signal frame
+  (with its FP/SIMD state), `struct sigaction` layout, ELF machine and
+  auxv `HWCAP`.
 
 SBF additions for user mode (trusted):
 
 * Higher-half kernel with a direct map on both architectures.
 * x86-64: 4-level page tables, with NX, SMEP and SMAP when the CPU has
-  them. AArch64: 39-bit TTBR0/TTBR1 split, user pages with UXN/PXN and
-  ASID-free switching.
+  them. AArch64: 39-bit TTBR0/TTBR1 split, user pages with UXN/PXN.
+  RISC-V: Sv39, with the kernel half shared into every user root and
+  `sscratch` switching to the kernel stack on traps from U-mode.
 * `VmSpace` with shared frames and fork.
 * `user::run`, which returns on a syscall or fault with an
-  architecture-neutral `Exit`. FPU/SIMD state, TLS (FS base or
-  TPIDR_EL0) and the address space are saved across preemption from user
+  architecture-neutral `Exit`. FPU/SIMD state, TLS (FS base, TPIDR_EL0
+  or tp) and the address space are saved across preemption from user
   mode.
 * The initrd comes from Multiboot, the device tree's `/chosen`
   (`linux,initrd-start/end`), or `initrd=ADDR,SIZE` on the command line.
@@ -126,7 +130,7 @@ sbf/src/                 TRUSTED - the only code allowed `unsafe`
   arch/mod.rs            the arch contract every backend implements
   arch/x86_64/           Multiboot -> long mode, GDT/IDT, PIC/PIT
   arch/aarch64/          EL1 higher half, EL0 user mode, GICv3, generic timer, PSCI
-  arch/riscv/            RV64 S-mode (SBI) and RV32 M-mode (CLINT), PLIC
+  arch/riscv/            RV64 S-mode (SBI, Sv39, U-mode) and RV32 M-mode (CLINT), PLIC
   arch/cortex_m/         vectors, NVIC, SysTick, PendSV, MPS2 board file
   fdt.rs                 device-tree parser (bounds-checked)
   platform.rs, io.rs     platform description, device claims, Regs
@@ -142,7 +146,7 @@ docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
 
-Trusted code: about 7,200 lines including 15 assembly files, with 275
+Trusted code: about 7,700 lines including 16 assembly files, with 303
 `unsafe` sites, each with a justification (budget: 25,000 lines).
 Services: about 500 lines with no `unsafe`.
 
@@ -156,7 +160,7 @@ make ARCH=aarch64           # gate + build build/aarch64/sunbeam
 make ARCH=cortex-m test     # boot in QEMU and run the checks
 make ARCH=riscv64 run       # interactive shell
 make ARCH=aarch64 linux     # BusyBox shell on AArch64 in 8 MB
-make test-all               # every target plus BusyBox on x86-64 and AArch64
+make test-all               # every target plus BusyBox on x86-64, AArch64 and RISC-V
 ```
 
 ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
@@ -170,8 +174,8 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 | Trusted core, safe services, boot to shell on x86-64 | done |
 | RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
-| Linux programs (user mode, syscalls, file system) | done on x86-64 and AArch64: BusyBox in 8 MB, ~22 ms to the first user instruction |
-| Linux programs on RISC-V | next: needs Sv39 page tables and a `user::run` backend |
+| Linux programs (user mode, syscalls, file system) | done on x86-64, AArch64 and RISC-V: BusyBox in 8 MB, ~20–30 ms to the first user instruction |
+| Threads, futex, dynamic linking | next |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
 | Weak-memory litmus tests | not yet |
@@ -181,7 +185,7 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 
 * One CPU per system. SMP needs per-CPU run queues; `reschedule` relies
   on a single CPU.
-* User mode exists on x86-64 and AArch64, not yet RISC-V. The kernel's own memory has
+* The kernel's own memory has
   no W^X or guard pages yet; task stack overflow is detected by a canary
   check on each switch.
 * x86-64 still uses the legacy PIC/PIT and a fixed COM1 entry, instead
@@ -191,14 +195,12 @@ ARCH is one of `x86_64`, `aarch64`, `riscv64`, `cortex-m`, `riscv32`,
 
 ## Next steps
 
-1. Linux personality on RISC-V: Sv39 page tables and `user::run`, plus
-   an `abi/riscv64.rs` (it shares AArch64's asm-generic syscall table).
-2. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
+1. Threads (clone with CLONE_VM, futex), dynamic linking (ld.so), and
    more of /proc and /dev.
-3. Machine-checked proofs: the frame allocator and page tables first.
-4. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
+2. Machine-checked proofs: the frame allocator and page tables first.
+3. Sunbeam-M: ESP32-S3 (Xtensa) backend, MPU/PMP stack guards, tickless
    idle.
-5. SMP bring-up.
+4. SMP bring-up.
 
 ## License
 
@@ -208,5 +210,5 @@ user-mode components, as planned, will need its own legal review.
 
 The CI workflow (`.github/workflows/ci.yml`) runs `make test-all` on every
 push: the build gate, all six targets in QEMU or the C3 model, and the
-BusyBox test on x86-64 and AArch64.
+BusyBox test on x86-64, AArch64 and RISC-V.
 

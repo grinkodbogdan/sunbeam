@@ -2,7 +2,7 @@
 """Linux personality test: boots Sunbeam with an initramfs in 8 MB and
 drives an unmodified, statically linked BusyBox shell.
 
-    linux_test.py [--arch x86_64|aarch64]
+    linux_test.py [--arch x86_64|aarch64|riscv64]
 """
 import argparse
 import os
@@ -15,7 +15,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
 ap = argparse.ArgumentParser()
-ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64", "riscv64"])
 ARCH = ap.parse_args().arch
 INITRD = os.path.join(ROOT, "build", ARCH, "initramfs.cpio")
 COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot"]
@@ -24,11 +24,16 @@ if ARCH == "x86_64":
             "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
     EXIT_OK = 33
 else:
-    # QEMU does not hand an initrd to ELF kernels, so the generic loader
-    # places it in RAM and the command line says where (initrd=ADDR,SIZE).
-    ADDR = 0x40500000
-    ARGV = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", *COMMON,
-            "-kernel", os.path.join(ROOT, "build/aarch64/sunbeam"),
+    # In 8 MB, QEMU's own initrd placement would run past the end of RAM,
+    # so the generic loader places it after the kernel and the command
+    # line says where (initrd=ADDR,SIZE).
+    if ARCH == "aarch64":
+        ADDR = 0x40500000
+        MACHINE = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53"]
+    else:
+        ADDR = 0x80300000  # OpenSBI below 0x80200000, device tree at 0x80600000
+        MACHINE = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default"]
+    ARGV = [*MACHINE, *COMMON, "-kernel", os.path.join(ROOT, "build", ARCH, "sunbeam"),
             "-device", f"loader,file={INITRD},addr={ADDR:#x},force-raw=on",
             "-append", f"qemu_exit initrd={ADDR:#x},{os.path.getsize(INITRD)}"]
     EXIT_OK = 0

@@ -2,11 +2,12 @@
 # Builds the initramfs for one architecture: BusyBox (static), its applet
 # links, a C test program and /init.
 #
-#   tools/mkinitramfs.sh [x86_64|aarch64]      -> build/<arch>/initramfs.cpio
+#   tools/mkinitramfs.sh [x86_64|aarch64|riscv64]  -> build/<arch>/initramfs.cpio
 #
 # BusyBox comes from $BUSYBOX if set. Otherwise x86_64 uses the host's
-# /bin/busybox (busybox-static) and aarch64 downloads busybox-static:arm64
-# with apt (needs `dpkg --add-architecture arm64` and an arm64 apt source).
+# /bin/busybox (busybox-static); aarch64 and riscv64 download Ubuntu's
+# busybox-static for that architecture with apt (needs
+# `dpkg --add-architecture arm64 riscv64` and a ports apt source).
 set -e
 ARCH=${1:-x86_64}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,16 +20,17 @@ x86_64)
     BB=${BUSYBOX:-/bin/busybox}
     CC="musl-gcc -static -O2"
     ;;
-aarch64)
-    BB=${BUSYBOX:-$ROOT/build/aarch64/busybox}
+aarch64|riscv64)
+    if [ "$ARCH" = aarch64 ]; then DEB_ARCH=arm64; else DEB_ARCH=riscv64; fi
+    BB=${BUSYBOX:-$ROOT/build/$ARCH/busybox}
     if [ ! -x "$BB" ]; then
         DL=$(mktemp -d)
-        (cd "$DL" && apt-get download busybox-static:arm64 >/dev/null && dpkg-deb -x busybox-static_*.deb x)
+        (cd "$DL" && apt-get download "busybox-static:$DEB_ARCH" >/dev/null && dpkg-deb -x busybox-static_*.deb x)
         mkdir -p "$(dirname "$BB")"
         cp "$DL/x/usr/bin/busybox" "$BB"
         rm -rf "$DL"
     fi
-    CC="aarch64-linux-gnu-gcc -static -O2"
+    CC="$ARCH-linux-gnu-gcc -static -O2"
     ;;
 *)
     echo "mkinitramfs: unsupported arch $ARCH" >&2
