@@ -148,6 +148,14 @@ if [ -n "${ANDROID:-}" ]; then
     cp "$ROOT"/build/android/apks/*.apk "$STAGE/data/app/"
     OUT="$ROOT/build/$ARCH/initramfs-android.cpio"
 fi
+# Windows: Sunbeam's ntdll/kernel32 in C:\Windows\System32 and the test
+# program (WINDOWS=1, x86_64, after tools/build-windows.sh).
+if [ -n "${WINDOWS:-}" ]; then
+    mkdir -p "$STAGE/windows/system32" "$STAGE/tmp"
+    cp "$ROOT"/build/windows/*.dll "$STAGE/windows/system32/"
+    cp "$ROOT"/build/windows/*.exe "$STAGE/bin/"
+    OUT="$ROOT/build/$ARCH/initramfs-windows.cpio"
+fi
 # The driver host (Linux's drivers in a process; large, so only in the
 # drivers image): LINUXDRV=path/to/linuxdrv tools/mkinitramfs.sh x86_64
 if [ -n "${LINUXDRV:-}" ]; then

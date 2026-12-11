@@ -19,6 +19,8 @@ pub(crate) struct UserRegs {
     pub(crate) fault_vector: u64,
     pub(crate) fault_error: u64,
     pub(crate) fault_addr: u64,
+    /// GS base: Windows keeps its thread block (TEB) there.
+    pub(crate) gs_base: u64,
 }
 
 const RAX: usize = 0;
@@ -33,6 +35,10 @@ const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 const MSR_FS_BASE: u32 = 0xC000_0100;
+/// The kernel never uses GS (no swapgs, no per-CPU GS data), so the user
+/// value can sit in GS_BASE itself; ring 3 cannot change it (FSGSBASE is
+/// off), so it needs no saving.
+const MSR_GS_BASE: u32 = 0xC000_0101;
 
 pub(crate) const REASON_SYSCALL: u64 = 1;
 pub(crate) const REASON_EXCEPTION: u64 = 2;
@@ -58,6 +64,7 @@ impl UserRegs {
             fault_vector: 0,
             fault_error: 0,
             fault_addr: 0,
+            gs_base: 0,
         };
         // Default x87/SSE state: FCW 0x037F, MXCSR 0x1F80 (all exceptions masked).
         r.fpu[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
@@ -89,6 +96,9 @@ impl UserRegs {
     }
     pub(crate) fn tls(&self) -> usize {
         self.fs_base as usize
+    }
+    pub(crate) fn set_gs_base(&mut self, v: usize) {
+        self.gs_base = v as u64;
     }
     pub(crate) fn set_tls(&mut self, v: usize) {
         self.fs_base = v as u64;
@@ -168,6 +178,7 @@ unsafe fn load_state(r: &UserRegs) {
     unsafe {
         super::paging::activate(r.root as usize);
         cpu::wrmsr(MSR_FS_BASE, r.fs_base);
+        cpu::wrmsr(MSR_GS_BASE, r.gs_base);
         core::arch::asm!("fxrstor64 [{}]", in(reg) r.fpu.as_ptr(), options(nostack, readonly));
     }
 }

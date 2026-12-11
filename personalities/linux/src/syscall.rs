@@ -215,6 +215,13 @@ fn resolve_at(t: &Thread, dirfd: isize, p: &str) -> Result<String, Errno> {
 fn sys_openat(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, mode: usize) -> R {
     let flags = flags as u32;
     let path = path_at(t, dirfd, pathp)?;
+    let f = open_path(t, path, flags, mode as u32)?;
+    t.fds.alloc(f, 0, flags & O_CLOEXEC != 0).map(|fd| fd as isize)
+}
+
+/// open(2) on an absolute path: the open file, not yet in the fd table
+/// (the NT personality's NtCreateFile uses it too).
+pub fn open_path(t: &Thread, path: String, flags: u32, mode: u32) -> Result<alloc::sync::Arc<OpenFile>, Errno> {
     let node = match vfs::lookup(&path, flags & O_NOFOLLOW == 0) {
         Ok(n) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -224,7 +231,7 @@ fn sys_openat(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, mode: us
         }
         Err(ENOENT) if flags & O_CREAT != 0 => {
             let (dir, name) = vfs::lookup_parent(&path)?;
-            let n = Inode::new_file(mode as u32 & !t.umask, FileData::Ram(Vec::new()));
+            let n = Inode::new_file(mode & !t.umask, FileData::Ram(Vec::new()));
             dir.link(&name, n.clone())?;
             n
         }
@@ -240,15 +247,14 @@ fn sys_openat(t: &mut Thread, dirfd: isize, pathp: usize, flags: usize, mode: us
         node.truncate(0)?;
     }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY);
-    let f = match node.dev() {
+    Ok(match node.dev() {
         Some(Dev::Char(major, minor)) => OpenFile::special(crate::devices::open(t, major, minor)?, keep, path),
         _ => OpenFile::node(node, keep, path),
-    };
-    t.fds.alloc(f, 0, flags & O_CLOEXEC != 0).map(|fd| fd as isize)
+    })
 }
 
 /// Reads up to `len` bytes from `f` (at `pos`, or its offset if None).
-fn file_read(t: &Thread, f: &OpenFile, len: usize, pos: Option<u64>) -> Result<Vec<u8>, Errno> {
+pub fn file_read(t: &Thread, f: &OpenFile, len: usize, pos: Option<u64>) -> Result<Vec<u8>, Errno> {
     if !f.readable() {
         return Err(EBADF);
     }
@@ -284,7 +290,7 @@ fn file_read(t: &Thread, f: &OpenFile, len: usize, pos: Option<u64>) -> Result<V
     Ok(buf)
 }
 
-fn file_write(t: &Thread, f: &OpenFile, data: &[u8], pos: Option<u64>) -> Result<usize, Errno> {
+pub fn file_write(t: &Thread, f: &OpenFile, data: &[u8], pos: Option<u64>) -> Result<usize, Errno> {
     if !f.writable() {
         return Err(EBADF);
     }
@@ -1058,6 +1064,9 @@ fn sys_clone(t: &mut Thread, flags: usize, newsp: usize, ptid: usize, ctid: usiz
             share_files: flags & CLONE_FILES != 0,
             set_child_tid: if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
             clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+            setup: None,
+            #[cfg(target_arch = "x86_64")]
+            nt_thread: None,
         };
         let tid = process::spawn_thread(t, spec)?;
         if flags & CLONE_PARENT_SETTID != 0 {

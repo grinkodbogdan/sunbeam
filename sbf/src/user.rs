@@ -63,6 +63,13 @@ impl UserContext {
         self.regs.set_tls(v)
     }
     /// System call number in the architecture's Linux convention.
+    /// x86-64: the GS base (where Windows code finds its TEB). It must be
+    /// a user address: anything else faults the first time user code
+    /// uses GS, in ring 3.
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_gs_base(&mut self, v: usize) {
+        self.regs.set_gs_base(if v < crate::vm::USER_TOP { v } else { 0 })
+    }
     pub fn syscall_number(&self) -> usize {
         self.regs.syscall_number()
     }

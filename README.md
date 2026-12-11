@@ -227,6 +227,10 @@ docs/drivers.md          native and foreign drivers, VFIO, porting
 docs/android.md          Binder and droid
 compat/android/          droid (runs APKs) and the test apps, from flare
 tools/build-android.sh   droid + APKs; android_test.py
+personalities/nt/        NT personality: PE parser, service numbers; dlls/: Sunbeam's
+                         ntdll and kernel32 (MinGW); tests/: Win32 test programs
+personalities/linux/src/nt.rs  PE loader, NT objects and services (in the process layer)
+docs/windows.md          Windows programs; tools/build-windows.sh, windows_test.py
 docs/sunbeam-m.md        the Sunbeam-M microcontroller profile
 TCB.md                   trusted computing base register
 ```
@@ -253,6 +257,7 @@ make ARCH=riscv64 run       # interactive shell
 make ARCH=aarch64 linux     # BusyBox shell on AArch64 in 8 MB
 make ARCH=riscv32 linux     # micro Linux personality on RV32, no MMU, 4 MB
 make ARCH=riscv32 LINUX=1   # just build build/riscv32/sunbeam-linux
+make test-windows           # Win32 programs on x86-64 (needs MinGW-w64)
 make test-all               # every target, BusyBox on x86-64, AArch64 and RV64,
                             # and the micro personality on RV32
 ```
@@ -273,6 +278,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | Linux programs (user mode, syscalls, file system, threads, dynamic linking) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
 | Device enumeration | PCI (ECAM or ports, ACPI MCFG, device-tree routing) on PCs, ARM64 and RISC-V boards; shown in `/sys` and `/proc` |
 | Android | Binder (native service) and Android apps from their APKs with droid (both from flare), in 8 MB on all three architectures ([docs/android.md](docs/android.md)) |
+| Windows programs | 64-bit Win32 console programs run unmodified on x86-64: kernel PE loader, Sunbeam's ntdll and kernel32, threads, events, mutexes, files, heap ([docs/windows.md](docs/windows.md)). No SEH, CRT DLLs or GUI yet |
 | Foreign drivers | Linux's own drivers in a user-mode driver host (LKL) over VFIO; kill and restart without reboot; porting tool for mainline and Android kernels ([docs/drivers.md](docs/drivers.md)). No DMA until IOMMU domains |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
@@ -296,7 +302,8 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 1. IOMMU domains (VT-d first) so foreign drivers can use DMA (NICs,
    storage, USB, Wi-Fi); device-tree devices for the driver host.
-2. The NT personality; Android's memfd/dma-buf heaps, then ART.
+2. NT: SEH, the CRT DLLs, then Wine's PE DLLs over Sunbeam's ntdll.
+   Android's memfd/dma-buf heaps, then ART.
 3. Per-thread signal masks and delivery, execve from a multithreaded
    process, and more of /proc and /dev.
 4. Machine-checked proofs: the frame allocator and page tables first.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["sbf", "services/kernel", "personalities/linux", "boot"]
+members = ["sbf", "services/kernel", "personalities/linux", "personalities/nt", "boot"]
 exclude = ["compat/android/droid"]
 
 [workspace.package]

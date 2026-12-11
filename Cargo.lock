@@ -28,4 +28,9 @@ version = "0.1.0"
 dependencies = [
  "sbf",
  "sunbeam-kernel",
+ "sunbeam-nt",
 ]
+
+[[package]]
+name = "sunbeam-nt"
+version = "0.1.0"

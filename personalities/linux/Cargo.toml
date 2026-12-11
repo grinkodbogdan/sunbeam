@@ -9,6 +9,9 @@ license.workspace = true
 sbf = { path = "../../sbf" }
 sunbeam-kernel = { path = "../../services/kernel" }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+sunbeam-nt = { path = "../nt" }
+
 [features]
 # The micro personality for Sunbeam-M (RV32, no MMU). Opt-in: it adds about
 # 100 KiB of code (and the VFS) to an MCU image.

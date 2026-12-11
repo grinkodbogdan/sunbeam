@@ -157,6 +157,12 @@ pub struct Thread {
     pub set_child_tid: usize,
     /// Mask to restore after a handler interrupted rt_sigsuspend.
     pub restore_mask: Option<u64>,
+    /// An NT process (a PE program): its services and objects.
+    #[cfg(target_arch = "x86_64")]
+    pub nt: Option<Arc<crate::nt::NtProcess>>,
+    /// This thread as an NT object (signaled at exit).
+    #[cfg(target_arch = "x86_64")]
+    pub nt_thread: Option<Arc<crate::nt::ThreadObj>>,
 }
 
 pub enum Action {
@@ -330,7 +336,11 @@ impl Thread {
                 Exit::Syscall => {
                     let native = self.ctx.syscall_number();
                     let arg0 = self.ctx.arg(0);
-                    match syscall::dispatch(&mut self) {
+                    #[cfg(target_arch = "x86_64")]
+                    let action = if self.nt.is_some() { crate::nt::dispatch(&mut self) } else { syscall::dispatch(&mut self) };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let action = syscall::dispatch(&mut self);
+                    match action {
                     Action::Return(v) => {
                         let nr = abi::normalize(native, [0; 6]).map_or(usize::MAX, |n| n.0);
                         if v == -(EINTR as isize) && syscall::restartable(nr) && signal::restartable(&self.info) {
@@ -349,6 +359,11 @@ impl Thread {
                     let ok = self.mm.lock().fault(&mut self.space.lock(), addr, write);
                     if !ok {
                         self.report("segmentation fault", addr);
+                        #[cfg(target_arch = "x86_64")]
+                        if self.nt.is_some() {
+                            // No SEH yet: STATUS_ACCESS_VIOLATION ends the process.
+                            return self.exit(0x05 << 8, true);
+                        }
                         return self.exit(SIGSEGV as i32, true);
                     }
                 }
@@ -403,9 +418,15 @@ impl Thread {
                 *g = Some(status);
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(th) = self.nt_thread.take() {
+            th.finished((status >> 8) as u32 & 0xFF);
+        }
         if group || *self.info.threads.lock() > 1 {
             EVENTS.wake_all();
             futex::interrupt();
+            #[cfg(target_arch = "x86_64")]
+            crate::nt::wake_all();
         }
         if self.clear_child_tid != 0 {
             let at = self.clear_child_tid;
@@ -484,6 +505,10 @@ pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u3
         clear_child_tid: 0,
         set_child_tid: 0,
         restore_mask: None,
+        #[cfg(target_arch = "x86_64")]
+        nt: None,
+        #[cfg(target_arch = "x86_64")]
+        nt_thread: None,
     })
 }
 
@@ -535,6 +560,10 @@ fn new_child(t: &Thread, space: SharedSpace, mm: Arc<SpinLock<Mm>>, vfork_done: 
         clear_child_tid: 0,
         set_child_tid: 0,
         restore_mask: None,
+        #[cfg(target_arch = "x86_64")]
+        nt: None,
+        #[cfg(target_arch = "x86_64")]
+        nt_thread: None,
     }
 }
 
@@ -556,6 +585,10 @@ pub struct ThreadSpec {
     pub share_files: bool,
     pub set_child_tid: usize,
     pub clear_child_tid: usize,
+    /// Sets the new thread's registers (NT threads start in ntdll).
+    pub setup: Option<alloc::boxed::Box<dyn FnOnce(&mut UserContext) + Send>>,
+    #[cfg(target_arch = "x86_64")]
+    pub nt_thread: Option<Arc<crate::nt::ThreadObj>>,
 }
 
 pub fn spawn_thread(t: &mut Thread, spec: ThreadSpec) -> Result<u32, Errno> {
@@ -567,6 +600,9 @@ pub fn spawn_thread(t: &mut Thread, spec: ThreadSpec) -> Result<u32, Errno> {
     }
     if let Some(tls) = spec.tls {
         ctx.set_tls(tls);
+    }
+    if let Some(setup) = spec.setup {
+        setup(&mut ctx);
     }
     let th = Thread {
         info: t.info.clone(),
@@ -580,6 +616,10 @@ pub fn spawn_thread(t: &mut Thread, spec: ThreadSpec) -> Result<u32, Errno> {
         clear_child_tid: spec.clear_child_tid,
         set_child_tid: spec.set_child_tid,
         restore_mask: None,
+        #[cfg(target_arch = "x86_64")]
+        nt: t.nt.clone(),
+        #[cfg(target_arch = "x86_64")]
+        nt_thread: spec.nt_thread,
     };
     *t.info.threads.lock() += 1;
     TIDS.lock().insert(tid, t.info.pid);
@@ -629,6 +669,10 @@ pub fn wait(t: &Thread, pid: i64, nohang: bool) -> Result<Option<(u32, i32)>, Er
 
 /// execve(): replaces the image of the calling process.
 pub fn exec(t: &mut Thread, path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<(), Errno> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::nt::is_pe_file(path) {
+        return exec_nt(t, path, argv);
+    }
     let image = elf::load(path, &argv, &envp, 0)?;
     t.release_vfork_parent();
     t.space = sbf::vm::share(image.space);
@@ -640,6 +684,32 @@ pub fn exec(t: &mut Thread, path: &str, argv: Vec<String>, envp: Vec<String>) ->
     *t.info.exe.lock() = sunbeam_kernel::vfs::realpath(&image.exe).unwrap_or(image.exe);
     t.refresh_stats();
     // Caught signals revert to default on exec; ignored stay ignored.
+    for a in t.info.actions.lock().iter_mut() {
+        if a.handler != 1 {
+            *a = SigAction::default();
+        }
+    }
+    Ok(())
+}
+
+/// execve() of a PE program: the process becomes an NT process.
+#[cfg(target_arch = "x86_64")]
+fn exec_nt(t: &mut Thread, path: &str, argv: Vec<String>) -> Result<(), Errno> {
+    let image = crate::nt::load(t, path, &argv).map_err(|s| {
+        kprintln!("[nt] {}: cannot start: NTSTATUS {:#x}", path, s);
+        ENOEXEC
+    })?;
+    t.release_vfork_parent();
+    t.space = sbf::vm::share(image.space);
+    t.ctx = image.ctx;
+    t.mm = Arc::new(SpinLock::new(image.mm));
+    t.fds.close_on_exec();
+    t.nt = Some(image.nt);
+    t.nt_thread = Some(crate::nt::ThreadObj::new());
+    *t.info.name.lock() = image.name;
+    *t.info.cmdline.lock() = argv.join("\0");
+    *t.info.exe.lock() = path.into();
+    t.refresh_stats();
     for a in t.info.actions.lock().iter_mut() {
         if a.handler != 1 {
             *a = SigAction::default();

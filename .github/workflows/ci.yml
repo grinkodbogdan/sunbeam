@@ -26,7 +26,7 @@ jobs:
             lld binutils busybox-static musl-tools cpio python3-pip \
             libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
-            gcc-riscv64-unknown-elf curl bzip2 zip unzip openjdk-17-jdk-headless device-tree-compiler flex bison bc libelf-dev
+            gcc-riscv64-unknown-elf curl bzip2 zip unzip openjdk-17-jdk-headless device-tree-compiler flex bison bc libelf-dev mingw-w64
 
       - name: Cache Espressif's Xtensa binutils and QEMU (pinned, checksummed)
         uses: actions/cache@v4
