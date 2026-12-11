@@ -30,6 +30,12 @@ pub fn main(init: fn() -> bool) -> ! {
         Err(e) => kprintln!("[svc] console driver failed: {:?}; staying on early console", e),
     }
     bootchart::mark("boot-path drivers");
+    // Device enumeration: configuration space only, no driver binding yet.
+    let n = sbf::pci::init();
+    if n > 0 {
+        kprintln!("[svc] pci: {} functions", n);
+        bootchart::mark("pci enumeration");
+    }
 
     if !init() {
         start_shell();

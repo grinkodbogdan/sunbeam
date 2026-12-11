@@ -223,3 +223,8 @@ pub(crate) fn kernel_image() -> (usize, usize) {
 pub(crate) fn kernel_root() -> usize {
     phys_symbol(2)
 }
+
+/// Device memory outside the direct map cannot be reached here.
+pub(crate) fn map_device_window(pa: u64, len: u64) -> bool {
+    pa.checked_add(len).is_some_and(|e| e <= MAX_PHYS)
+}

@@ -96,7 +96,16 @@ fn root_entries() -> Vec<(String, Arc<Inode>)> {
         ("version".to_string(), file(|| "Linux version 6.8.0-sunbeam (Sunbeam framekernel, Linux personality) #1\n".to_string())),
         ("loadavg".to_string(), file(|| format!("0.00 0.00 0.00 1/{} 0\n", process::all().len()))),
         ("cpuinfo".to_string(), file(|| format!("processor\t: 0\nmodel name\t: {}\ncpu MHz\t\t: {}\n\n", sbf::platform::cpu_name(), sbf::time::cycle_hz() / 1_000_000))),
-        ("mounts".to_string(), file(|| "rootfs / ramfs rw 0 0\nproc /proc proc rw 0 0\n".to_string())),
+        ("mounts".to_string(), file(|| "rootfs / ramfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n".to_string())),
+        (
+            "bus".to_string(),
+            Inode::new_generated_dir(Arc::new(|| {
+                alloc::vec![(
+                    "pci".to_string(),
+                    Inode::new_generated_dir(Arc::new(|| alloc::vec![("devices".to_string(), file(crate::sysfs::proc_pci_devices))])),
+                )]
+            })),
+        ),
         ("self".to_string(), Inode::new_generated_link(Arc::new(|| process::current_pid().unwrap_or(0).to_string().into_bytes()))),
     ];
     for p in process::all() {

@@ -120,6 +120,28 @@ pub struct BootData {
     pub(crate) poweroff: PowerOff,
     /// Initial RAM disk (boot module), physical range.
     pub(crate) initrd: Option<(u64, u64)>,
+    /// PCI host bridge, if any (device tree or ACPI MCFG; PCs without
+    /// MCFG use the legacy configuration ports).
+    pub(crate) pci: Option<PciHost>,
+}
+
+/// Interrupt-map entries kept (none on microcontrollers: no PCI, and the
+/// boot data lives on a small boot stack there).
+pub(crate) const MAX_PCI_IMAP: usize = if crate::profile::MICRO { 0 } else { 32 };
+
+/// How to reach PCI configuration space and where devices may live.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PciHost {
+    /// ECAM window (base, length, first bus, last bus); None: x86 ports.
+    pub ecam: Option<(u64, u64, u8, u8)>,
+    /// 32-bit memory window for BARs: (PCI address, CPU address, size).
+    pub mem32: Option<(u64, u64, u64)>,
+    /// Interrupt routing (device tree interrupt-map): (masked device
+    /// address high cell, pin, platform interrupt number).
+    pub imap: [(u32, u32, u32); MAX_PCI_IMAP],
+    pub nimap: usize,
+    /// interrupt-map-mask: (address high cell, pin).
+    pub imask: (u32, u32),
 }
 
 #[allow(dead_code)]
@@ -143,6 +165,7 @@ impl BootData {
             timebase_hz: 0,
             poweroff: PowerOff::None,
             initrd: None,
+            pci: None,
         }
     }
 
@@ -361,4 +384,9 @@ pub fn take_initrd() -> Option<Initrd> {
         return None;
     }
     Some(Initrd { phys: start as usize, len: (end - start) as usize, kept_from: start as usize })
+}
+
+/// The PCI host bridge description (for `pci`).
+pub(crate) fn pci_host() -> Option<PciHost> {
+    PLATFORM.lock().pci
 }

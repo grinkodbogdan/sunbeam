@@ -39,6 +39,17 @@ extern "C" fn sbf_entry(magic: u32, info: usize, entry_tsc: u64) -> ! {
     console::early_init();
     let mut boot = multiboot::parse(magic, info);
     boot.board = "PC (Multiboot)";
+    crate::acpi::parse(&mut boot);
+    if boot.pci.is_none() {
+        // No MCFG (QEMU's i440FX PC): the legacy configuration ports.
+        boot.pci = Some(crate::platform::PciHost {
+            ecam: None,
+            mem32: None,
+            imap: [(0, 0, 0); crate::platform::MAX_PCI_IMAP],
+            nimap: 0,
+            imask: (0, 0),
+        });
+    }
     // Legacy COM1. ACPI/SPCR discovery replaces this fixed entry later.
     boot.early_console = boot.add_device(DeviceDesc {
         kind: DeviceKind::Uart16550,
@@ -143,4 +154,9 @@ unsafe extern "C" {
 /// addresses are taken).
 pub(crate) fn kernel_image() -> (usize, usize) {
     (core::ptr::addr_of!(__kernel_start) as usize, core::ptr::addr_of!(__kernel_end) as usize)
+}
+
+/// Device memory outside the direct map cannot be reached here.
+pub(crate) fn map_device_window(pa: u64, len: u64) -> bool {
+    pa.checked_add(len).is_some_and(|e| e <= MAX_PHYS)
 }

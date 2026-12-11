@@ -5,7 +5,7 @@
 //! walk rather than reading out of range. Planned: replace with a
 //! verified Low* parser (spec section 4).
 
-use crate::platform::{BootData, DeviceDesc, DeviceKind, MemKind, PowerOff, RegSpace};
+use crate::platform::{BootData, DeviceDesc, DeviceKind, MemKind, PciHost, PowerOff, RegSpace, MAX_PCI_IMAP};
 
 const MAGIC: u32 = 0xD00D_FEED;
 const BEGIN_NODE: u32 = 1;
@@ -52,6 +52,10 @@ struct Node<'a> {
     bootargs: &'a [u8],
     initrd_start: &'a [u8],
     initrd_end: &'a [u8],
+    ranges: &'a [u8],
+    interrupt_map: &'a [u8],
+    interrupt_map_mask: &'a [u8],
+    bus_range: &'a [u8],
     timebase: u32,
     reg_shift: u32,
     addr_cells: u32,
@@ -144,6 +148,10 @@ impl<'a> Fdt<'a> {
                         b"bootargs" => n.bootargs = cstr(val),
                         b"linux,initrd-start" => n.initrd_start = val,
                         b"linux,initrd-end" => n.initrd_end = val,
+                        b"ranges" => n.ranges = val,
+                        b"interrupt-map" => n.interrupt_map = val,
+                        b"interrupt-map-mask" => n.interrupt_map_mask = val,
+                        b"bus-range" => n.bus_range = val,
                         b"timebase-frequency" => n.timebase = be32(val, 0).unwrap_or(0),
                         b"reg-shift" => n.reg_shift = be32(val, 0).unwrap_or(0),
                         b"#address-cells" => n.addr_cells = be32(val, 0).unwrap_or(2),
@@ -178,6 +186,55 @@ impl<'a> Fdt<'a> {
                 Some(if ty == 1 { 16 + num } else { 32 + num })
             }
         }
+    }
+
+    /// A generic ECAM host bridge: its 32-bit memory window (`ranges`)
+    /// and INTx routing (`interrupt-map`). The map's entry size depends
+    /// on the interrupt controller: 3 child address cells + pin +
+    /// phandle, then the parent's unit address and specifier (PLIC: 0 +
+    /// 1 cells; GICv3 on QEMU virt: 2 + 3).
+    fn pci_host(n: &Node, base: u64, len: u64) -> PciHost {
+        let bus = |i: usize| n.bus_range.get(4 * i..4 * i + 4).and_then(|_| be32(n.bus_range, 4 * i));
+        let (b0, b1) = (bus(0).unwrap_or(0) as u8, bus(1).unwrap_or(255).min(255) as u8);
+        let mut host = PciHost { ecam: Some((base, len, b0, b1)), mem32: None, imap: [(0, 0, 0); MAX_PCI_IMAP], nimap: 0, imask: (0xFFFF_FFFF, 7) };
+        // ranges: <flags pci.hi pci.lo  cpu(2)  size(2)>, 7 cells each
+        for e in n.ranges.chunks_exact(28) {
+            let flags = be32(e, 0).unwrap_or(0);
+            let pci = cells(e, 4, 2).unwrap_or(0);
+            let cpu = cells(e, 12, 2).unwrap_or(0);
+            let size = cells(e, 20, 2).unwrap_or(0);
+            if (flags >> 24) & 3 == 2 && host.mem32.is_none() {
+                host.mem32 = Some((pci, cpu, size));
+            }
+        }
+        if let (Some(mh), Some(mp)) = (be32(n.interrupt_map_mask, 0), be32(n.interrupt_map_mask, 12)) {
+            host.imask = (mh, mp);
+        }
+        let m = n.interrupt_map;
+        for (pac, pic) in [(0usize, 1usize), (2, 3), (0, 3), (1, 1)] {
+            let stride = 4 * (5 + pac + pic);
+            if m.is_empty() || m.len() % stride != 0 {
+                continue;
+            }
+            // (no heap yet: the boot data is parsed before memory is set up)
+            let ph = be32(m, 16);
+            if m.chunks_exact(stride).any(|e| be32(e, 16) != ph) {
+                continue;
+            }
+            for e in m.chunks_exact(stride).take(MAX_PCI_IMAP) {
+                let spec = 4 * (5 + pac);
+                let irq = if pic == 3 {
+                    let (ty, num) = (be32(e, spec).unwrap_or(0), be32(e, spec + 4).unwrap_or(0));
+                    if ty == 1 { 16 + num } else { 32 + num }
+                } else {
+                    be32(e, spec).unwrap_or(0)
+                };
+                host.imap[host.nimap] = (be32(e, 0).unwrap_or(0), be32(e, 12).unwrap_or(0), irq);
+                host.nimap += 1;
+            }
+            break;
+        }
+        host
     }
 
     fn process(&self, b: &mut BootData, n: &Node, parent: &Node, depth: usize) {
@@ -228,6 +285,10 @@ impl<'a> Fdt<'a> {
         if compat_has(c, b"ns16550a") || compat_has(c, b"ns16550") {
             if let Some(d) = mmio(DeviceKind::Uart16550) {
                 b.add_device(d);
+            }
+        } else if compat_has(c, b"pci-host-ecam-generic") {
+            if let Some((base, len)) = first_reg {
+                b.pci = Some(Self::pci_host(n, base, len));
             }
         } else if compat_has(c, b"arm,pl011") {
             if let Some(d) = mmio(DeviceKind::Pl011) {

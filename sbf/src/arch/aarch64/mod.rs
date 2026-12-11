@@ -163,6 +163,37 @@ pub(crate) fn kernel_image() -> (usize, usize) {
     (phys_symbol(0), phys_symbol(1))
 }
 
+/// Maps device memory beyond the boot direct map (0–4 GiB) into it, in
+/// 1 GiB device blocks (PCIe ECAM above 4 GiB on QEMU virt, say).
+/// Returns false if the range cannot be mapped (beyond 512 GiB).
+pub(crate) fn map_device_window(pa: u64, len: u64) -> bool {
+    const BLOCK: u64 = 1 << 30;
+    let Some(end) = pa.checked_add(len) else { return false };
+    if end > 1 << 39 {
+        return false;
+    }
+    let l1 = crate::mem::phys_to_virt(phys_symbol(3)) as *mut u64;
+    let mut changed = false;
+    for idx in (pa / BLOCK)..end.div_ceil(BLOCK) {
+        // SAFETY: the boot L1 table has 512 entries (idx < 512 checked
+        // above) and is only edited here, with the direct map's own
+        // entries (0–3) never touched since they are already present.
+        unsafe {
+            let e = l1.add(idx as usize);
+            if e.read_volatile() == 0 {
+                // block, attr0 (device nGnRnE), AF, never executable
+                e.write_volatile((idx * BLOCK) | 0b01 | (1 << 10) | (1 << 53) | (1 << 54));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        // SAFETY: only new (previously invalid) entries were written.
+        unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) };
+    }
+    true
+}
+
 /// Physical address of the empty level-1 table used as TTBR0 when no
 /// user address space is active.
 pub(crate) fn empty_user_root() -> usize {

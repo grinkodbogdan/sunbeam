@@ -18,7 +18,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64", "riscv64"])
 ARCH = ap.parse_args().arch
 INITRD = os.path.join(ROOT, "build", ARCH, "initramfs.cpio")
-COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot"]
+# The edu device (QEMU's teaching PCI device) gives every machine a PCI
+# function with a memory BAR and an interrupt to enumerate.
+COMMON = ["-m", "8M", "-display", "none", "-serial", "stdio", "-no-reboot", "-device", "edu"]
 if ARCH == "x86_64":
     ARGV = ["qemu-system-x86_64", *COMMON, "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", os.path.join(ROOT, "build/x86_64/sunbeam.bin"), "-initrd", INITRD, "-append", "qemu_exit"]
@@ -132,6 +134,12 @@ out = sh("dyn sunbeam; echo status=$?", 30)
 check("hello, sunbeam, from a shared library" in out and "greet_calls 1" in out and "status=0" in out,
       "dynamically linked program: kernel loads ld.so, ld.so maps libc and a library", out)
 check("hello, dlopen, from a shared library" in out and "dlopen ok" in out, "dlopen and dlsym at run time", out)
+out = sh("for d in /sys/bus/pci/devices/*; do echo $d $(cat $d/vendor $d/device $d/irq); head -1 $d/resource; done; ls /sys/bus/pci/devices | wc -l; cat /proc/bus/pci/devices | wc -l")
+edu = re.search(r"/sys/bus/pci/devices/(\S+) 0x1234 0x11e8 (\d+)\n0x([0-9a-f]{16}) 0x([0-9a-f]{16})", out)
+check(edu is not None and int(edu.group(2)) > 0 and int(edu.group(3), 16) != 0 and int(edu.group(4), 16) - int(edu.group(3), 16) == 0xFFFFF,
+      "PCI enumeration: edu device found, 1 MiB BAR assigned, interrupt routed", out)
+counts = re.findall(r"^(\d+)$", out, re.M)
+check(len(counts) == 2 and counts[0] == counts[1] and int(counts[0]) >= 2, "/sys/bus/pci and /proc/bus/pci agree", out)
 out = sh("ps")
 check(re.search(r"^\s+1 .*sh", out, re.M) is not None, "ps reads /proc", out)
 out = sh("cat /proc/self/status | head -1; cat /proc/meminfo | head -1; ls -l /proc/self/exe")

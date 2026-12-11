@@ -28,12 +28,15 @@ mod fdt;
 mod panic;
 pub(crate) mod trap;
 
+#[cfg(target_arch = "x86_64")]
+pub mod acpi;
 pub mod bootchart;
 pub mod console;
 pub mod debug;
 pub mod io;
 pub mod irq;
 pub mod mem;
+pub mod pci;
 pub mod platform;
 pub mod power;
 pub mod profile;

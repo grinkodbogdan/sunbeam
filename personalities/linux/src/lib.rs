@@ -43,6 +43,8 @@ mod signal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod syscall;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
+mod sysfs;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod tty;
 
 /// Unpacks the initramfs and starts /init (or /bin/sh) on the console.
@@ -87,6 +89,7 @@ pub fn start() -> bool {
         return false;
     }
     procfs::mount();
+    sysfs::mount();
     bootchart::mark("initramfs");
     tty::start();
 

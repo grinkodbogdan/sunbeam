@@ -33,11 +33,12 @@ Mem:           7672        3044        4628
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl and glibc programs, including POSIX threads |
 | Fast boot on QEMU | **20–22 ms** from kernel entry to the first user instruction on all three, initramfs unpack included |
 
-`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 23
+`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 25
 checks on each, including a pthreads program (musl on x86-64, glibc on
 AArch64 and RV64), a dynamically linked program with its own shared
 library and `dlopen` (musl's ld.so), and no memory growth over 50
-fork+exec cycles. With `sh` running, under 1.2 MB of the 8 MB is in use
+fork+exec cycles, and PCI enumeration (QEMU's `edu` device found, its
+BAR assigned and interrupt routed). With `sh` running, under 1.2 MB of the 8 MB is in use
 besides the files of the RAM file system (2.8–3.4 MB: BusyBox, libc.so
 and the test programs). No unimplemented syscall is hit in the test
 session.
@@ -93,6 +94,17 @@ SBF additions for user mode (trusted):
   architecture-neutral `Exit`. FPU/SIMD state, TLS (FS base, TPIDR_EL0
   or `tp`) and the address space are saved across preemption from user
   mode.
+* **Device enumeration** (`sbf/src/pci.rs`, `sbf/src/acpi.rs`): PCI
+  configuration space through ECAM (device tree `pci-host-ecam-generic`,
+  or ACPI MCFG on PCs) or the legacy 0xCF8 ports; bridges are followed,
+  BARs sized, and on boards without PCI firmware (QEMU virt) assigned
+  from the host bridge's window; INTx is routed through the device
+  tree's `interrupt-map` or the PC firmware's interrupt line. Bus
+  mastering stays off until IOMMU domains exist. ACPI tables are found
+  and checked (RSDP, RSDT/XSDT, MCFG, FADT/DSDT) but AML is not run.
+  The Linux personality shows the result in `/sys/bus/pci/devices`
+  (vendor, device, class, irq, resource, config, uevent with MODALIAS),
+  `/proc/bus/pci/devices` and `/sys/firmware/acpi/tables`.
 * The initrd comes from Multiboot, the device tree's `/chosen`
   (`linux,initrd-start/end`), or `initrd=ADDR,SIZE` on the command line.
 
@@ -252,6 +264,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 | RISC-V and AArch64 backends, one platform description for all | done: every architecture boots to the same shell in tests |
 | Build gate: no `unsafe` outside SBF, every `unsafe` justified, size budget | done, enforced on every build |
 | Linux programs (user mode, syscalls, file system, threads, dynamic linking) | done on x86-64, AArch64 and RISC-V RV64: BusyBox in 8 MB, ~20–22 ms to the first user instruction |
+| Device enumeration | PCI (ECAM or ports, ACPI MCFG, device-tree routing) on PCs, ARM64 and RISC-V boards; shown in `/sys` and `/proc` |
 | Linux programs without an MMU (Sunbeam-M) | done on RV32 with PMP isolation: unmodified BusyBox (NOMMU, musl) in 4 MB; Cortex-M not yet |
 | Machine-checked proofs of the trusted core | not yet: every `unsafe` site has a reviewed justification |
 | Formally specified page tables | not yet |
