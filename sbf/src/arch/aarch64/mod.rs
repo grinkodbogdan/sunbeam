@@ -24,14 +24,23 @@ core::arch::global_asm!(include_str!("user.s"));
 
 pub(crate) const NAME: &str = "aarch64";
 /// boot.s direct-maps the first 4 GiB.
+#[cfg(not(feature = "board-mi5"))]
 pub(crate) const MAX_PHYS: u64 = 1 << 32;
+/// The direct map reaches 8 GiB: 3 GB of RAM from 2 GiB.
+#[cfg(feature = "board-mi5")]
+pub(crate) const MAX_PHYS: u64 = 1 << 33;
 /// Kernel virtual address of physical address 0 (TTBR1 direct map).
 pub(crate) const PHYS_OFFSET: usize = 0xFFFF_FF80_0000_0000;
 
 /// Virtual timer PPI.
 const TIMER_INTID: u32 = 27;
 /// QEMU virt puts the DTB at the base of RAM for non-Linux images.
-const DTB_FALLBACK: usize = 0x4000_0000;
+/// Where to look if x0 holds no device tree: QEMU virt puts it at the base
+/// of RAM; the Mi 5 image's QEMU test loads it at Qualcomm's tags address.
+#[cfg(not(feature = "board-mi5"))]
+const DTB_FALLBACK: [usize; 1] = [0x4000_0000];
+#[cfg(feature = "board-mi5")]
+const DTB_FALLBACK: [usize; 1] = [0x8200_0000];
 
 unsafe extern "C" {
     fn sbf_switch(save_sp: *mut usize, load_sp: usize);
@@ -46,10 +55,13 @@ extern "C" fn sbf_a64_entry(dtb: usize, entry_cycles: u64) -> ! {
     b.board = "QEMU virt";
     // SAFETY: firmware passes a DTB in x0 or places it at the base of RAM;
     // from_addr validates the header before reading further.
-    let fdt = unsafe { Fdt::from_addr(dtb).or_else(|| Fdt::from_addr(DTB_FALLBACK)) };
+    let fdt = unsafe { Fdt::from_addr(dtb).or_else(|| DTB_FALLBACK.iter().find_map(|&a| Fdt::from_addr(a))) };
     let found = fdt.is_some();
     if let Some(f) = fdt {
         f.fill(&mut b);
+    }
+    if found {
+        refine_direct_map(&mut b);
     }
     if let Some((i, d)) = b.first_device(|d| d.kind == DeviceKind::Pl011) {
         console::early_init(&d);
@@ -147,11 +159,102 @@ core::arch::global_asm!(
     ".balign 8",
     ".global sbf_phys_symbols",
     "sbf_phys_symbols:",
-    ".quad __kernel_start, __kernel_end, sbf_empty_l1, sbf_boot_l1",
+    ".quad __kernel_start, __kernel_end, sbf_empty_l1, sbf_boot_l1, sbf_kernel_l1, sbf_ram_l2, __ram_gib_start, __ram_gib_end",
 );
 
 unsafe extern "C" {
-    static sbf_phys_symbols: [u64; 4];
+    static sbf_phys_symbols: [u64; 8];
+}
+
+/// The kernel's level-1 table (TTBR1): the boot one until
+/// `refine_direct_map` installs its own.
+static KERNEL_L1: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn kernel_l1() -> usize {
+    match KERNEL_L1.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => phys_symbol(3),
+        pa => pa,
+    }
+}
+
+/// Replaces the boot direct map over RAM (1 GiB blocks) with 2 MiB blocks
+/// that cover usable RAM only: "no-map" carve-outs (firmware, modem, DSPs)
+/// and memory that is not RAM stay unmapped, so not even a speculative
+/// access can reach them. The framebuffer is mapped non-cacheable (the
+/// display controller does not snoop). Any 2 MiB block left out or used
+/// for the framebuffer is reserved, so the frame allocator never hands out
+/// memory without a mapping. Runs once, on the boot CPU, before memory init.
+fn refine_direct_map(b: &mut BootData) {
+    const GIB: u64 = 1 << 30;
+    const BLK: u64 = 2 << 20;
+    const NORMAL: u64 = 0x0040_0000_0000_0705; // block, attr1 WB, inner sh., AF, UXN
+    const NONCACHED: u64 = 0x0040_0000_0000_0709; // block, attr2 NC, inner sh., AF, UXN
+    let (first, last) = (phys_symbol(6) as u64, phys_symbol(7) as u64);
+    let tables = (last - first) as usize;
+    if tables > 8 {
+        return;
+    }
+    let overlaps = |s: u64, e: u64, list: &[(u64, u64)]| list.iter().any(|&(a, l)| a < e && s < a.saturating_add(l));
+    let usable: [(u64, u64); crate::platform::MAX_REGIONS] = core::array::from_fn(|i| {
+        let r = b.regions[i];
+        if i < b.nregions && r.kind == crate::platform::MemKind::Usable { (r.base, r.len) } else { (0, 0) }
+    });
+    let fb = b.fb.map(|f| (f.base, f.stride as u64 * f.height as u64));
+    let mut skipped: [(u64, u64); 64] = [(0, 0); 64];
+    let mut nskipped = 0;
+    let l1 = crate::mem::phys_to_virt(phys_symbol(4)) as *mut u64;
+    let boot = crate::mem::phys_to_virt(phys_symbol(3)) as *const u64;
+    for i in 0..512 {
+        // SAFETY: both are 4 KiB level-1 tables in the image's boot data
+        // (512 entries); the kernel one is not live yet.
+        unsafe { l1.add(i).write(boot.add(i).read()) };
+    }
+    for t in 0..tables {
+        let gib = first + t as u64;
+        let l2 = (phys_symbol(5) + t * 4096) as u64;
+        let l2v = crate::mem::phys_to_virt(l2 as usize) as *mut u64;
+        for i in 0..512u64 {
+            let s = gib * GIB + i * BLK;
+            let e = s + BLK;
+            let is_fb = fb.is_some_and(|(a, l)| a < e && s < a + l);
+            let entry = if is_fb {
+                s | NONCACHED
+            } else if overlaps(s, e, &usable) && !overlaps(s, e, &b.nomap[..b.nnomap]) {
+                s | NORMAL
+            } else {
+                0
+            };
+            let partial = entry == 0 && overlaps(s, e, &usable);
+            if (partial || is_fb) && nskipped < skipped.len() {
+                skipped[nskipped] = (s, BLK);
+                nskipped += 1;
+            }
+            // SAFETY: the level-2 table belongs to this function (boot
+            // data, 512 entries, i < 512).
+            unsafe { l2v.add(i as usize).write(entry) };
+        }
+        // SAFETY: as above; gib < 512 (tables <= 8 from a small first index).
+        unsafe { l1.add(gib as usize).write(l2 | 0b11) };
+    }
+    for &(s, l) in &skipped[..nskipped] {
+        b.add_reserved(s, l);
+    }
+    // SAFETY: the new table maps the kernel image, stack and boot data
+    // exactly as before (all are usable RAM); switching TTBR1 and then
+    // invalidating the TLB leaves no stale 1 GiB entries behind.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "msr ttbr1_el1, {}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            in(reg) phys_symbol(4),
+            options(nostack)
+        )
+    };
+    KERNEL_L1.store(phys_symbol(4), core::sync::atomic::Ordering::Relaxed);
 }
 
 fn phys_symbol(i: usize) -> usize {
@@ -172,7 +275,7 @@ pub(crate) fn map_device_window(pa: u64, len: u64) -> bool {
     if end > 1 << 39 {
         return false;
     }
-    let l1 = crate::mem::phys_to_virt(phys_symbol(3)) as *mut u64;
+    let l1 = crate::mem::phys_to_virt(kernel_l1()) as *mut u64;
     let mut changed = false;
     for idx in (pa / BLOCK)..end.div_ceil(BLOCK) {
         // SAFETY: the boot L1 table has 512 entries (idx < 512 checked

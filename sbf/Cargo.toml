@@ -8,5 +8,7 @@ license.workspace = true
 [features]
 # Chip selection for boards without a device tree.
 esp32c3 = []
+# Xiaomi Mi 5 (Snapdragon 820): RAM from 2 GiB to past 4 GiB.
+board-mi5 = []
 
 [dependencies]

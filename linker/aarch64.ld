@@ -1,5 +1,6 @@
 /* Sunbeam kernel image layout (AArch64, QEMU virt). RAM starts at 1 GiB;
  * the firmware's device tree sits at its base, so the kernel starts 2 MiB in.
+ * (aarch64-mi5.ld: the same with Snapdragon 820 addresses.)
  * Boot code and boot tables run at their physical addresses; the kernel
  * proper runs in the TTBR1 direct map (KERNEL_VMA + physical). */
 ENTRY(_start)
@@ -9,6 +10,9 @@ SECTIONS
 {
     . = 0x40200000;
     __kernel_start = .;                         /* physical */
+    /* boot direct map: 1 GiB blocks, device below RAM, normal RAM up to 4 GiB */
+    __ram_gib_start = 1;
+    __ram_gib_end = 4;
 
     .boot : { KEEP(*(.text.boot)) }
     .boot.bss (NOLOAD) : ALIGN(4K) {
@@ -34,6 +38,7 @@ SECTIONS
 
     . = ALIGN(4K);
     __kernel_end = . - KERNEL_VMA;              /* physical */
+    __image_size = __kernel_end - __kernel_start;
 
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) }
 }

@@ -25,6 +25,8 @@ mod cell;
 mod entry;
 #[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "aarch64"), not(feature = "esp32c3")))]
 mod fdt;
+mod fbcon;
+mod font;
 mod panic;
 pub(crate) mod trap;
 

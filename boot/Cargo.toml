@@ -19,3 +19,4 @@ sunbeam-linux = { path = "../personalities/linux" }
 [features]
 # Sunbeam-M image with the micro Linux personality (make ARCH=riscv32 LINUX=1).
 micro-linux = ["sunbeam-linux/micro"]
+board-mi5 = ["sbf/board-mi5"]

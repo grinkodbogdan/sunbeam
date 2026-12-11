@@ -18,6 +18,7 @@ pub fn set_sink(sink: &'static dyn ConsoleSink) {
 }
 
 fn emit(bytes: &[u8]) {
+    crate::fbcon::write(bytes);
     let sink = *SINK.lock();
     match sink {
         Some(s) => s.write_bytes(bytes),

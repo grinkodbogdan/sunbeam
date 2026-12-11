@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""The Xiaomi Mi 5 image in QEMU: QEMU's virt machine given the phone's
+memory layout (RAM from 0x80000000, the boot loader's splash framebuffer at
+0x83401000, firmware carve-outs marked no-map) and the image loaded the way
+Qualcomm's LK loads it (kernel at 0x80008000, so Sunbeam must move itself
+to 0x80080000; ramdisk at 0x81000000; device tree at the tags address).
+
+Checks: Sunbeam boots as "Xiaomi Mi 5", reaches the BusyBox shell, runs
+programs, and its console is on the framebuffer (read back and decoded
+against the font).
+
+    mi5_test.py   (make test-mi5)
+"""
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "build", "mi5")
+FB, W, H = 0x83401000, 1080, 1920
+PROMPT = re.compile(r"sunbeam:[^#\n]*# ")
+passed = 0
+
+
+def check(cond, what, out=""):
+    global passed
+    if not cond:
+        print(f"FAIL: {what}\n--- output ---\n{out}")
+        sys.exit(1)
+    passed += 1
+    print(f"  ok  {what}")
+
+
+# The test tree: virt's own (GIC, PL011, timer) with the phone's layout.
+subprocess.run(["qemu-system-aarch64", "-machine", f"virt,gic-version=3,dumpdtb={OUT}/virt.dtb", "-cpu", "cortex-a53",
+                "-m", "3G", "-display", "none"], check=True, capture_output=True)
+dts = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", f"{OUT}/virt.dtb"], check=True, capture_output=True, text=True).stdout
+initrd = os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
+isz = os.path.getsize(initrd)
+dts = dts.replace('compatible = "linux,dummy-virt";', 'compatible = "xiaomi,gemini", "qcom,msm8996";', 1)
+dts = re.sub(r"memory@40000000 \{[^}]*\}", "memory@80000000 {\n\t\treg = <0x00 0x80000000 0x00 0x80000000>;\n\t\tdevice_type = \"memory\";\n\t}", dts, count=1)
+i = dts.index("\tchosen {")
+dts = dts[:i] + dts[i:].replace("\tchosen {", f"""\tchosen {{
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		linux,initrd-start = <0x0 0x81000000>;
+		linux,initrd-end = <0x0 {0x81000000 + isz:#x}>;""", 1)
+i = dts.index("\tchosen {")
+j = dts.index("\t};", i)
+dts = dts[:j] + f"""\t\tframebuffer@83401000 {{
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x83401000 0x0 {W * H * 3:#x}>;
+			width = <{W}>; height = <{H}>; stride = <{W * 3}>; format = "r8g8b8";
+		}};
+""" + dts[j:]
+k = dts.rindex("};")
+dts = dts[:k] + """
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		splash@83401000 { reg = <0x0 0x83401000 0x0 0x5eec00>; no-map; };
+		modem@88800000 { reg = <0x0 0x88800000 0x0 0x1400000>; no-map; };
+		adsp@8ea00000 { reg = <0x0 0x8ea00000 0x0 0x1a00000>; no-map; };
+	};
+""" + dts[k:]
+open(f"{OUT}/test.dts", "w").write(dts)
+subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", f"{OUT}/test.dtb", f"{OUT}/test.dts"], check=True)
+
+sock = f"{OUT}/mon.sock"
+if os.path.exists(sock):
+    os.remove(sock)
+argv = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-m", "3G", "-display", "none",
+        "-serial", "stdio", "-no-reboot", "-monitor", f"unix:{sock},server,nowait",
+        "-device", f"loader,file={OUT}/Image,addr=0x80008000,cpu-num=0",
+        "-device", f"loader,file={OUT}/test.dtb,addr=0x82000000,force-raw=on",
+        "-device", f"loader,file={initrd},addr=0x81000000,force-raw=on"]
+print("[mi5] " + " ".join(argv))
+p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+log = ""
+
+
+def wait_for(rx, timeout):
+    global log
+    end = time.time() + timeout
+    while time.time() < end:
+        m = rx.search(log)
+        if m:
+            out, log = log[:m.start()], log[m.end():]
+            return out
+        r, _, _ = select.select([p.stdout], [], [], 0.2)
+        if r:
+            log += os.read(p.stdout.fileno(), 65536).decode(errors="replace").replace("\r", "")
+    p.kill()
+    raise SystemExit(f"FAIL: waiting for {rx.pattern}; tail:\n{log[-3000:]}")
+
+
+boot = wait_for(PROMPT, 60)
+check("on Xiaomi Mi 5" in boot, "boots from 0x80008000 (moved to its link address) as \"Xiaomi Mi 5\"", boot)
+check("framebuffer console: 1080x1920 at 0x83401000" in boot, "framebuffer console on the splash buffer", boot)
+for ch in "uname -m; echo $((6*7))\r":
+    p.stdin.write(ch.encode())
+    p.stdin.flush()
+    time.sleep(0.003)
+out = wait_for(PROMPT, 30)
+check("aarch64" in out and "42" in out, "BusyBox shell runs programs from the ramdisk", out)
+
+# Read the framebuffer back and decode the text with the console font.
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock)
+time.sleep(0.3)
+s.recv(65536)
+raw = f"{OUT}/fb.raw"
+s.send(f'pmemsave {FB:#x} {W * H * 3:#x} "{raw}"\n'.encode())
+time.sleep(2)
+p.stdin.write(b"poweroff -f\r")
+p.stdin.flush()
+try:
+    p.wait(20)
+except subprocess.TimeoutExpired:
+    p.kill()
+fb = open(raw, "rb").read()
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+glyphs = []
+src = open(os.path.join(ROOT, "sbf", "src", "font.rs")).read()
+for row in re.findall(r"\[(0x[0-9a-f]{4}(?:, 0x[0-9a-f]{4}){23})\]", src):
+    glyphs.append(tuple(int(v, 16) for v in row.split(", ")))
+lookup = {g: chr(0x20 + i) for i, g in enumerate(glyphs)}
+lines = []
+for r in range(H // 24):
+    text = ""
+    for c in range(W // 12):
+        g = []
+        for y in range(24):
+            bits = 0
+            o = (r * 24 + y) * W * 3 + c * 12 * 3
+            for x in range(12):
+                if fb[o + 3 * x + 1] > 0x80:
+                    bits |= 0x8000 >> x
+            g.append(bits)
+        text += lookup.get(tuple(g), "?")
+    lines.append(text.rstrip())
+screen = "\n".join(l for l in lines if l)
+open(f"{OUT}/screen.txt", "w").write(screen + "\n")
+check("Sunbeam" in screen and "Xiaomi Mi 5" in screen, "the boot log is on the screen (decoded from the framebuffer)", screen)
+check("42" in screen, "the shell session is on the screen too", screen)
+check("KERNEL PANIC" not in log, "no kernel panic", log[-2000:])
+print(f"[mi5] all {passed} checks passed")

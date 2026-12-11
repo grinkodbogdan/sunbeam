@@ -58,6 +58,12 @@ struct Node<'a> {
     bus_range: &'a [u8],
     timebase: u32,
     reg_shift: u32,
+    fb_width: u32,
+    fb_height: u32,
+    fb_stride: u32,
+    fb_format: &'a [u8],
+    no_map: bool,
+    model: &'a [u8],
     addr_cells: u32,
     size_cells: u32,
 }
@@ -154,6 +160,12 @@ impl<'a> Fdt<'a> {
                         b"bus-range" => n.bus_range = val,
                         b"timebase-frequency" => n.timebase = be32(val, 0).unwrap_or(0),
                         b"reg-shift" => n.reg_shift = be32(val, 0).unwrap_or(0),
+                        b"width" => n.fb_width = be32(val, 0).unwrap_or(0),
+                        b"height" => n.fb_height = be32(val, 0).unwrap_or(0),
+                        b"stride" => n.fb_stride = be32(val, 0).unwrap_or(0),
+                        b"format" => n.fb_format = cstr(val),
+                        b"no-map" => n.no_map = true,
+                        b"model" => n.model = cstr(val),
                         b"#address-cells" => n.addr_cells = be32(val, 0).unwrap_or(2),
                         b"#size-cells" => n.size_cells = be32(val, 0).unwrap_or(1),
                         _ => {}
@@ -241,6 +253,13 @@ impl<'a> Fdt<'a> {
         if n.status == b"disabled" {
             return;
         }
+        if depth == 0 {
+            // boards Sunbeam knows by name (the rest keep the arch default)
+            if compat_has(n.compatible, b"xiaomi,gemini") {
+                b.board = "Xiaomi Mi 5";
+            }
+            return;
+        }
         if n.device_type == b"memory" {
             for (base, len) in Self::reg_entries(n, parent) {
                 b.add_region(base, len, MemKind::Usable);
@@ -250,6 +269,10 @@ impl<'a> Fdt<'a> {
         if parent.name == b"reserved-memory" {
             for (base, len) in Self::reg_entries(n, parent) {
                 b.add_reserved(base, len);
+                if n.no_map && b.nnomap < b.nomap.len() {
+                    b.nomap[b.nnomap] = (base, len);
+                    b.nnomap += 1;
+                }
             }
             return;
         }
@@ -282,6 +305,25 @@ impl<'a> Fdt<'a> {
                 reg_shift: n.reg_shift as u8,
             })
         };
+        if compat_has(c, b"simple-framebuffer") {
+            let bpp = match n.fb_format {
+                b"r5g6b5" => 2,
+                b"r8g8b8" => 3,
+                b"a8r8g8b8" | b"x8r8g8b8" | b"a8b8g8r8" | b"x8b8g8r8" => 4,
+                _ => 0,
+            };
+            if let (Some((base, size)), true) = (first_reg, bpp != 0 && b.fb.is_none()) {
+                b.fb = Some(crate::fbcon::FbDesc {
+                    base,
+                    size,
+                    width: n.fb_width,
+                    height: n.fb_height,
+                    stride: if n.fb_stride != 0 { n.fb_stride } else { n.fb_width * bpp },
+                    bpp,
+                });
+            }
+            return;
+        }
         if compat_has(c, b"ns16550a") || compat_has(c, b"ns16550") {
             if let Some(d) = mmio(DeviceKind::Uart16550) {
                 b.add_device(d);

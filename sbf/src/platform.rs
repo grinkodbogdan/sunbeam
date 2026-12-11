@@ -11,7 +11,8 @@ use crate::{arch, profile};
 use alloc::vec::Vec;
 
 pub const MAX_REGIONS: usize = 32;
-pub const MAX_RESERVED: usize = 16;
+/// Phones list many firmware carve-outs (about 25 on a Snapdragon 820).
+pub const MAX_RESERVED: usize = if crate::profile::MICRO { 16 } else { 48 };
 pub const MAX_DEVICES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,11 @@ pub struct BootData {
     pub(crate) nregions: usize,
     pub(crate) reserved: [(u64, u64); MAX_RESERVED],
     pub(crate) nreserved: usize,
+    /// Reserved memory that must not be mapped at all ("no-map": firmware,
+    /// modem and DSP carve-outs; touching them, even speculatively through
+    /// a cacheable mapping, can reset a Qualcomm SoC).
+    pub(crate) nomap: [(u64, u64); MAX_RESERVED],
+    pub(crate) nnomap: usize,
     pub(crate) devices: [Option<DeviceDesc>; MAX_DEVICES],
     pub(crate) claimed: [bool; MAX_DEVICES],
     pub(crate) ndevices: usize,
@@ -123,6 +129,8 @@ pub struct BootData {
     /// PCI host bridge, if any (device tree or ACPI MCFG; PCs without
     /// MCFG use the legacy configuration ports).
     pub(crate) pci: Option<PciHost>,
+    /// Framebuffer left running by the boot loader (simple-framebuffer).
+    pub(crate) fb: Option<crate::fbcon::FbDesc>,
 }
 
 /// Interrupt-map entries kept (none on microcontrollers: no PCI, and the
@@ -152,6 +160,8 @@ impl BootData {
             nregions: 0,
             reserved: [(0, 0); MAX_RESERVED],
             nreserved: 0,
+            nomap: [(0, 0); MAX_RESERVED],
+            nnomap: 0,
             devices: [None; MAX_DEVICES],
             claimed: [false; MAX_DEVICES],
             ndevices: 0,
@@ -166,6 +176,7 @@ impl BootData {
             poweroff: PowerOff::None,
             initrd: None,
             pci: None,
+            fb: None,
         }
     }
 

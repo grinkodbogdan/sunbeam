@@ -11,6 +11,10 @@ unsafe extern "Rust" {
 /// Called by every arch backend once it has a platform description.
 pub(crate) fn start(boot: BootData, entry_cycles: u64) -> ! {
     bootchart::set_entry(entry_cycles);
+    let fb = boot.fb;
+    if let Some(fb) = fb {
+        crate::fbcon::init(fb);
+    }
     platform::init(boot);
     arch::init_cpu();
     mem::init();
@@ -19,6 +23,10 @@ pub(crate) fn start(boot: BootData, entry_cycles: u64) -> ! {
     // unmasked interrupt has a handler.
     unsafe { arch::cpu::enable_irqs() };
     bootchart::mark("framework init");
+    if let Some(fb) = fb {
+        crate::kprintln!("[sbf] framebuffer console: {}x{} at {:#x}, {} bytes/pixel{}", fb.width, fb.height, fb.base, fb.bpp,
+            if crate::fbcon::present() { "" } else { " (unusable)" });
+    }
     crate::kprintln!(
         "[sbf] {} {} on {} ({}): {} KiB RAM, counter {} MHz",
         profile::NAME,

@@ -16,6 +16,11 @@
 # stable toolchain) because the bare-metal targets ship no prebuilt std.
 
 ARCH ?= x86_64
+# BOARD=mi5: the Xiaomi Mi 5 (ARCH=aarch64 implied); `make BOARD=mi5 mi5`
+# builds build/mi5/boot.img.
+ifeq ($(BOARD),mi5)
+ARCH := aarch64
+endif
 
 TARGET_x86_64   := x86_64-unknown-none
 TARGET_riscv64  := riscv64imac-unknown-none-elf
@@ -45,6 +50,14 @@ else
 KDIR    := target/$(ARCH)
 KNAME   := sunbeam
 endif
+ifeq ($(BOARD),mi5)
+KDIR    := target/mi5
+OUT     := build/mi5
+LDSCRIPT := aarch64-mi5
+FEATURES_BOARD := --features sunbeam-boot/board-mi5
+else
+LDSCRIPT := $(ARCH)
+endif
 KERNEL  := $(KDIR)/$(TARGET)/release/sunbeam
 
 # Xtensa: rustc's LLVM compiles (CALL0 ABI), Espressif's GNU ld links
@@ -60,13 +73,13 @@ KFLAGS_esp32s3 := -C target-feature=+s32c1i,+density,+mul32,+mul32high,+div32,+n
 
 KFLAGS := -C panic=abort -C relocation-model=static -C force-frame-pointers=no \
           -C linker=$(if $(LINKER_$(ARCH)),$(LINKER_$(ARCH)),$(LINKER)) \
-          -C link-arg=-T$(CURDIR)/linker/$(ARCH).ld -C link-arg=--gc-sections \
+          -C link-arg=-T$(CURDIR)/linker/$(LDSCRIPT).ld -C link-arg=--gc-sections \
           -C link-arg=-zmax-page-size=4096 -C link-arg=-nostdlib -C link-arg=-static
 KFLAGS_x86_64 := -C code-model=kernel
 BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 
 
-.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port halium
+.PHONY: all check kernel run test all-arches test-all size clean initramfs linux flash xtensa-tools linuxdrv test-drivers android test-android windows test-windows port test-port halium mi5 test-mi5
 
 all: check $(if $(filter esp32s3,$(ARCH)),xtensa-tools) kernel
 
@@ -78,7 +91,7 @@ check:
 	python3 tools/check_tcb.py
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) $(FEATURES_LINUX) --target-dir $(KDIR)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) $(FEATURES_LINUX) $(FEATURES_BOARD) --target-dir $(KDIR)
 	mkdir -p $(OUT)
 	cp $(KERNEL) $(OUT)/$(KNAME)
 ifeq ($(ARCH),x86_64)
@@ -222,6 +235,18 @@ test-port: port
 # library; boots it in a process and runs LKL's syscall tests.
 halium:
 	sh drivers/halium/build.sh $(CURDIR)/build/deps/halium-mi5
+
+# Xiaomi Mi 5: build/mi5/boot.img (fastboot boot build/mi5/boot.img).
+mi5:
+	$(MAKE) --no-print-directory BOARD=mi5 kernel
+	$(MAKE) --no-print-directory ARCH=aarch64 kernel
+	sh tools/mkinitramfs.sh aarch64
+	sh tools/build-mi5.sh
+
+# The Mi 5 image in QEMU (virt with the phone's memory layout): boot,
+# relocation, firmware carve-outs, framebuffer console.
+test-mi5: mi5
+	python3 tools/mi5_test.py
 
 # Keeps build/deps (downloaded musl and BusyBox sources).
 clean:

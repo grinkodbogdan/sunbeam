@@ -14,11 +14,54 @@
 .section .text.boot, "ax"
 .global _start
 _start:
+    // Linux arm64 Image header: boot loaders (Qualcomm's LK, U-Boot, QEMU
+    // -kernel) recognise the image by it and enter at offset 0 at EL1.
+    b       .Lcode                        // code0
+    .word   0                             // code1
+    .quad   0                             // text_offset
+    .quad   __image_size                  // image_size
+    .quad   0xa                           // flags: LE, 4K pages, 2 MiB-aligned base anywhere
+    .quad   0, 0, 0                       // res2-4
+    .ascii  "ARM\x64"                     // magic
+    .word   0                             // res5
+.Lcode:
     mrs     x20, cntvct_el0
     mov     x19, x0
     mrs     x1, mpidr_el1
     and     x1, x1, #0xff
     cbnz    x1, .Lpark
+
+    // Loaded somewhere else than linked (boot loaders differ)? Copy the
+    // image to its link address (MMU and caches are off) and go on there.
+    adr     x1, _start                    // where we run
+    ldr     x2, =__kernel_start           // where we are linked
+    cmp     x1, x2
+    b.eq    .Lplaced
+    ldr     x3, =__image_size
+    cmp     x2, x1
+    b.hi    .Lcopy_down
+.Lcopy_up:                                // destination below: forwards
+    mov     x4, #0
+1:  ldr     x5, [x1, x4]
+    str     x5, [x2, x4]
+    add     x4, x4, #8
+    cmp     x4, x3
+    b.lo    1b
+    b       .Lcopied
+.Lcopy_down:                              // destination above: backwards
+    mov     x4, x3
+1:  sub     x4, x4, #8
+    ldr     x5, [x1, x4]
+    str     x5, [x2, x4]
+    cbnz    x4, 1b
+.Lcopied:
+    dsb     sy
+    ic      iallu
+    dsb     sy
+    isb
+    ldr     x9, =.Lplaced
+    br      x9
+.Lplaced:
 
     adrp    x1, __boot_bss_start
     add     x1, x1, :lo12:__boot_bss_start
@@ -34,19 +77,28 @@ _start:
     add     x1, x1, :lo12:boot_stack_low_top
     mov     sp, x1
 
-    // one level-1 table serves both halves (same index bits)
+    // one level-1 table serves both halves (same index bits): 1 GiB
+    // device blocks below RAM, normal ones over it (the board's linker
+    // script says where RAM is). sbf_a64_entry replaces the RAM part with
+    // a finer map that leaves out firmware-owned memory.
     adrp    x1, sbf_boot_l1
     add     x1, x1, :lo12:sbf_boot_l1
-    ldr     x2, =0x0060000000000401       // 0 GiB: device nGnRnE, AF, PXN|UXN
-    str     x2, [x1, #0]
-    ldr     x2, =0x0040000040000705       // 1 GiB: normal WB, inner sh., AF, UXN
-    str     x2, [x1, #8]
-    ldr     x2, =0x0040000080000705
-    str     x2, [x1, #16]
-    ldr     x2, =0x00400000C0000705
-    str     x2, [x1, #24]
+    ldr     x3, =__ram_gib_start
+    ldr     x4, =__ram_gib_end
+    mov     x5, #0                        // GiB index
+2:  lsl     x6, x5, #30
+    cmp     x5, x3
+    b.hs    3f
+    ldr     x7, =0x0060000000000401       // device nGnRnE, AF, PXN|UXN
+    b       4f
+3:  ldr     x7, =0x0040000000000705       // normal WB, inner sh., AF, UXN
+4:  orr     x6, x6, x7
+    str     x6, [x1, x5, lsl #3]
+    add     x5, x5, #1
+    cmp     x5, x4
+    b.lo    2b
 
-    ldr     x2, =0xFF00                   // MAIR: attr0 device, attr1 normal WB
+    ldr     x2, =0x44FF00                 // MAIR: attr0 device, attr1 normal WB, attr2 normal NC
     msr     mair_el1, x2
     // TCR: T0SZ=T1SZ=25, WB/WB inner-shareable walks, TG0=4K, TG1=4K, IPS=40 bit
     ldr     x2, =((25) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (2 << 32))
@@ -109,6 +161,12 @@ sbf_boot_l1:
 .global sbf_empty_l1
 sbf_empty_l1:
     .skip 4096
+.global sbf_kernel_l1
+sbf_kernel_l1:
+    .skip 4096
+.global sbf_ram_l2
+sbf_ram_l2:                               // direct map over RAM, up to 8 GiB
+    .skip 4096 * 8
 boot_stack_low:
     .skip 1024
 boot_stack_low_top:

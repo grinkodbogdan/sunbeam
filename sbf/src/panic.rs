@@ -12,6 +12,7 @@ struct Raw;
 impl Write for Raw {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         arch::console::panic_write(s.as_bytes());
+        crate::fbcon::write(s.as_bytes());
         Ok(())
     }
 }

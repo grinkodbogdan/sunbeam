@@ -33,6 +33,20 @@ pub(crate) fn wait_for_interrupt() {
     unsafe { asm!("wfi", "msr daifclr, #2", "isb", "msr daifset, #2", options(nostack)) };
 }
 
+/// Writes back data-cache lines covering [va, va+len) to memory (for
+/// memory a device reads without snooping, like a scanned-out framebuffer).
+pub(crate) fn clean_dcache(va: usize, len: usize) {
+    let mut p = va & !63;
+    while p < va + len {
+        // SAFETY: cache maintenance by VA on mapped kernel memory has no
+        // effect on its contents.
+        unsafe { asm!("dc cvac, {}", in(reg) p, options(nostack)) };
+        p += 64;
+    }
+    // SAFETY: barrier only.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
 pub(crate) fn halt_forever() -> ! {
     disable_irqs();
     loop {
