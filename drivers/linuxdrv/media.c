@@ -222,6 +222,9 @@ static void parse_eir(const uint8_t *e, int len, struct btdev *d)
 }
 
 static void bt_settings(void);
+static void bt_set_address(void);
+static int scan_wanted;    /* a search asked for before the controller was ready */
+static uint64_t readdr_at;  /* when the address was last (re)sent */
 
 static void *mgmt_thread(void *u)
 {
@@ -257,10 +260,22 @@ static void *mgmt_thread(void *u)
 			bt_report();
 			break;
 		}
+		case 0x001d: /* unconfigured index added: its patch is loaded, give it an address */
+			printf("bt: controller needs an address\n");
+			bt_set_address();
+			break;
 		case 0x0004: /* index added: the controller, now configured */
 			printf("bt: controller configured\n");
 			bt_settings();
 			snprintf(bt_state, sizeof bt_state, "ready");
+			if (scan_wanted) {
+				uint8_t t = 1;
+				usleep(300000);
+				mgmt_send(0x0023, &t, 1);
+				snprintf(bt_state, sizeof bt_state, "searching");
+				search_started = now_us();
+				scan_wanted = 0;
+			}
 			bt_report();
 			break;
 		case 0x0001: /* command complete */
@@ -269,6 +284,17 @@ static void *mgmt_thread(void *u)
 			uint8_t st = p[2];
 			if (st)
 				printf("bt: management command %#x failed: status %#x\n", op, st);
+			if (st == 0x11 && (op == 0x0023 || op == 0x0005) && now_us() - readdr_at > 3000000) {
+				/* not configured yet (its patch was still loading when the
+				 * address went): send the address again and search once
+				 * it reports configured */
+				if (op == 0x0023)
+					scan_wanted = 1;
+				bt_set_address();
+				snprintf(bt_state, sizeof bt_state, "starting");
+				bt_report();
+				break;
+			}
 			if (st && (op == 0x0023 || op == 0x0005)) {
 				discovering = 0;
 				snprintf(bt_state, sizeof bt_state, "%s failed (status %#x)", op == 0x0023 ? "search" : "power on", st);
@@ -378,6 +404,7 @@ static void bt_set_address(void)
 	if (!ser[0])
 		h = 0x5aad01;
 	uint8_t a[6] = { (uint8_t)h, (uint8_t)(h >> 8), (uint8_t)(h >> 16), 0x7f, 0x03, 0x00 };
+	readdr_at = now_us();
 	mgmt_send(0x0039, a, 6); /* set public address (unconfigured controllers) */
 }
 
@@ -396,12 +423,15 @@ static int bt_init(void)
 		return -1;
 	}
 	mgmt = s;
-	bt_set_address();
-	usleep(1500000); /* the controller comes back configured (index added) */
-	bt_settings();
+	/* events first: "unconfigured index added" / "index added" drive the
+	 * rest whenever the controller gets there (its patch download takes a
+	 * varying while) */
 	pthread_t t;
 	pthread_create(&t, NULL, mgmt_thread, NULL);
 	pthread_detach(t);
+	bt_set_address();
+	usleep(1500000); /* the controller comes back configured (index added) */
+	bt_settings();
 	snprintf(bt_state, sizeof bt_state, "ready");
 	return 0;
 }
