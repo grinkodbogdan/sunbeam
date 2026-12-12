@@ -405,7 +405,7 @@ index 56a673267..b87c614c9 100644
  
  #endif
 diff --git a/arch/lkl/include/asm/irq.h b/arch/lkl/include/asm/irq.h
-index e2fbe1a5c..f7059115b 100644
+index e2fbe1a5c..d297b70fc 100644
 --- a/arch/lkl/include/asm/irq.h
 +++ b/arch/lkl/include/asm/irq.h
 @@ -3,6 +3,11 @@
@@ -495,7 +495,7 @@ index 232b6cee1..22d2495a9 100644
  #define _PAGE_PROTNONE	0x010	/* if the user mapped it with PROT_NONE; pte_present gives true */
  #define _PAGE_SWP_EXCLUSIVE	0x400
 diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
-index d3a79f412..8d6551695 100644
+index d3a79f412..d54466122 100644
 --- a/arch/lkl/include/asm/processor.h
 +++ b/arch/lkl/include/asm/processor.h
 @@ -41,10 +41,12 @@ struct thread_struct { };
@@ -1362,6 +1362,23 @@ index 88af4f490..7150ce102 100644
  struct msm_mmu *msm_iommu_gpu_new(struct device *dev, struct msm_gpu *gpu, unsigned long quirks);
  
  static inline void msm_mmu_set_fault_handler(struct msm_mmu *mmu, void *arg,
+diff --git a/drivers/i2c/busses/i2c-qup.c b/drivers/i2c/busses/i2c-qup.c
+index d480162a4..b85283935 100644
+--- a/drivers/i2c/busses/i2c-qup.c
++++ b/drivers/i2c/busses/i2c-qup.c
+@@ -1516,6 +1516,12 @@ qup_i2c_determine_mode_v2(struct qup_i2c_dev *qup,
+ 
+ 		if (is_vmalloc_addr(msgs[idx].buf))
+ 			no_dma = true;
++#ifdef CONFIG_LKL
++		/* a buffer outside Linux's RAM (an LKL thread's stack is the
++		 * host's) has no DMA address: move it by PIO */
++		if (!virt_addr_valid(msgs[idx].buf))
++			no_dma = true;
++#endif
+ 
+ 		total_len += msgs[idx].len;
+ 	}
 diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
 index 7e9b996b4..ccaa415bb 100644
 --- a/drivers/interconnect/core.c
@@ -1411,7 +1428,7 @@ index b3aa1f5d5..9a2755eb9 100644
  	select IOMMU_API
  	select IOMMU_IO_PGTABLE_LPAE
 diff --git a/drivers/iommu/io-pgtable-arm.c b/drivers/iommu/io-pgtable-arm.c
-index 0e67f1721..5c7ca3614 100644
+index 0e67f1721..e52dbdc2a 100644
 --- a/drivers/iommu/io-pgtable-arm.c
 +++ b/drivers/iommu/io-pgtable-arm.c
 @@ -178,10 +178,19 @@ static inline bool iopte_table(arm_lpae_iopte pte, int lvl)
@@ -1465,6 +1482,15 @@ index 0e67f1721..5c7ca3614 100644
  			goto out_unmap;
  	}
  
+@@ -512,7 +521,7 @@ static int arm_lpae_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
+ 
+ 	if (cfg->quirks & IO_PGTABLE_QUIRK_ARM_TTBR1)
+ 		iaext = ~iaext;
+-	if (WARN_ON(iaext || paddr >> cfg->oas))
++	if (WARN_ON(iaext || sb_real(paddr) >> cfg->oas))
+ 		return -ERANGE;
+ 
+ 	if (!(iommu_prot & (IOMMU_READ | IOMMU_WRITE)))
 @@ -1020,7 +1029,7 @@ arm_64_lpae_alloc_pgtable_s1(struct io_pgtable_cfg *cfg, void *cookie)
  	wmb();
  
@@ -1610,21 +1636,8 @@ index 117976681..d43a60b40 100644
  
  	if (rdev->ena_pin) {
  		if (rdev->ena_gpio_state) {
-diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
-index cf4b11be3..66e3ee598 100644
---- a/include/linux/pm_domain.h
-+++ b/include/linux/pm_domain.h
-@@ -153,6 +153,9 @@ struct genpd_lock_ops;
- struct opp_table;
- 
- struct generic_pm_domain {
-+#ifdef CONFIG_LKL
-+	bool sunbeam_keep;	/* on when found: Linux never turns it off */
-+#endif
- 	struct device dev;
- 	struct dev_pm_domain domain;	/* PM domain operations */
- 	struct list_head gpd_list_node;	/* Node in the global PM domains list */
 diff --git a/include/asm-generic/current.h b/include/asm-generic/current.h
+index 9c2aeecbd..2192e9924 100644
 --- a/include/asm-generic/current.h
 +++ b/include/asm-generic/current.h
 @@ -5,7 +5,10 @@
@@ -1639,3 +1652,17 @@ diff --git a/include/asm-generic/current.h b/include/asm-generic/current.h
  #define current get_current()
  #endif
  
+diff --git a/include/linux/pm_domain.h b/include/linux/pm_domain.h
+index cf4b11be3..66e3ee598 100644
+--- a/include/linux/pm_domain.h
++++ b/include/linux/pm_domain.h
+@@ -153,6 +153,9 @@ struct genpd_lock_ops;
+ struct opp_table;
+ 
+ struct generic_pm_domain {
++#ifdef CONFIG_LKL
++	bool sunbeam_keep;	/* on when found: Linux never turns it off */
++#endif
+ 	struct device dev;
+ 	struct dev_pm_domain domain;	/* PM domain operations */
+ 	struct list_head gpd_list_node;	/* Node in the global PM domains list */

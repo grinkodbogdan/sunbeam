@@ -530,6 +530,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		const char *sub = cmd + 5;
 		while (*sub == ' ') sub++;
 		if (strcmp(sub, "beep") == 0) audio_beep(out, outsz);
+		else if (strcmp(sub, "start") == 0) { audio_refresh(1); snprintf(out, outsz, "audio: %s\n", audio_status); }
 		else { audio_refresh(0); snprintf(out, outsz, "audio: %s\n", audio_status); }
 	} else if (strncmp(cmd, "power", 5) == 0) {
 		out[0] = 0;
@@ -568,7 +569,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		reboot(RB_AUTOBOOT);
 	} else {
 		snprintf(out, outsz,
-			 "sbctl commands: wifi | gpu | bt | audio [status|beep] | power | brightness [val] | vibrate [ms] | led [val] | devices | reboot [bootloader]\n");
+			 "sbctl commands: wifi | gpu | bt | audio [status|start|beep] | power | brightness [val] | vibrate [ms] | led [val] | devices | reboot [bootloader]\n");
 	}
 }
 
@@ -598,7 +599,10 @@ static void *periph_thread(void *unused)
 	(void)unused;
 	/* Let firmware partitions mount first (firmware_thread runs at boot) */
 	sleep(5);
-	audio_refresh(1);
+	/* The DSPs are not started unasked: starting the ADSP a second time
+	 * (after Linux's own attempt failed) froze the phone inside the
+	 * secure world.  `sbctl audio start` starts them. */
+	audio_refresh(0);
 	for (int tick = 0;; tick++) {
 		if (!bt_up && (tick < 12 || (tick % 6) == 0))
 			bt_probe();
