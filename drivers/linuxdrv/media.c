@@ -220,6 +220,8 @@ static void parse_eir(const uint8_t *e, int len, struct btdev *d)
 	}
 }
 
+static void bt_settings(void);
+
 static void *mgmt_thread(void *u)
 {
 	(void)u;
@@ -254,6 +256,12 @@ static void *mgmt_thread(void *u)
 			bt_report();
 			break;
 		}
+		case 0x0004: /* index added: the controller, now configured */
+			printf("bt: controller configured\n");
+			bt_settings();
+			snprintf(bt_state, sizeof bt_state, "ready");
+			bt_report();
+			break;
 		case 0x0001: /* command complete */
 		case 0x0002: { /* command status */
 			uint16_t op = (uint16_t)(p[0] | p[1] << 8);
@@ -353,6 +361,25 @@ static void bt_settings(void)
 	mgmt_send(0x0005, &on, 1); /* powered */
 }
 
+/* The Bluetooth chip's NVM carries a placeholder address (00:00:00:00:5A:AD):
+ * Linux then keeps the controller "unconfigured" (every command answered
+ * "invalid index", 0x11) until it is given a real one. The address made
+ * here is the same on every boot of this phone: Qualcomm's OUI and three
+ * bytes from the storage chip's serial number. */
+static void bt_set_address(void)
+{
+	char ser[256] = "";
+	uint32_t h = 2166136261u;
+	if (rd("/sysfs/block/sda/device/vpd_pg80", ser, sizeof ser) <= 0)
+		rd("/sysfs/block/sda/device/serial", ser, sizeof ser);
+	for (char *c = ser; *c; c++)
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	if (!ser[0])
+		h = 0x5aad01;
+	uint8_t a[6] = { (uint8_t)h, (uint8_t)(h >> 8), (uint8_t)(h >> 16), 0x7f, 0x03, 0x00 };
+	mgmt_send(0x0039, a, 6); /* set public address (unconfigured controllers) */
+}
+
 static int bt_init(void)
 {
 	if (mgmt >= 0) {
@@ -368,6 +395,8 @@ static int bt_init(void)
 		return -1;
 	}
 	mgmt = s;
+	bt_set_address();
+	usleep(1500000); /* the controller comes back configured (index added) */
 	bt_settings();
 	pthread_t t;
 	pthread_create(&t, NULL, mgmt_thread, NULL);
