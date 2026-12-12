@@ -946,6 +946,11 @@ static int cmp_track(const void *a, const void *b)
 static int data_mounted, usb_mounted, files_changed;
 static char data_state[160] = "phone storage: not mounted";
 
+int media_data_ready(void)
+{
+	return data_mounted;
+}
+
 void media_files_changed(void)
 {
 	files_changed = 1;
@@ -983,11 +988,11 @@ static int find_part(const char *want, char *dev, size_t n)
 	return found;
 }
 
-static void mount_data(void)
+static long mount_part_at(const char *part, const char *dir)
 {
 	char dev[32], node[64], mm[32], p[128];
-	if (data_mounted || find_part("userdata", dev, sizeof dev))
-		return;
+	if (find_part(part, dev, sizeof dev))
+		return -LKL_ENOENT;
 	snprintf(node, sizeof node, "/devtmpfs/%s", dev);
 	if (lkl_sys_access(node, 0)) {
 		unsigned ma, mi;
@@ -995,18 +1000,36 @@ static void mount_data(void)
 		if (rd(p, mm, sizeof mm) > 0 && sscanf(mm, "%u:%u", &ma, &mi) == 2)
 			lkl_sys_mknod(node, LKL_S_IFBLK | 0600, (ma << 8) | mi);
 	}
-	lkl_sys_mkdir("/data", 0755);
-	long r = lkl_sys_mount(node, "/data", "ext4", 0, "");
+	lkl_sys_mkdir(dir, 0755);
+	long r = lkl_sys_mount(node, (char *)dir, "ext4", 0, "");
 	if (r < 0)
-		r = lkl_sys_mount(node, "/data", "f2fs", 0, "");
+		r = lkl_sys_mount(node, (char *)dir, "f2fs", 0, "");
+	return r;
+}
+
+/* /data: userdata when Sunbeam can read it; an encrypted one (Android's
+ * full-disk encryption: only Android, with its key, can) leaves the cache
+ * partition, unencrypted and kept across reboots, for the music */
+static void mount_data(void)
+{
+	if (data_mounted)
+		return;
+	long r = mount_part_at("userdata", "/data");
+	const char *where = "userdata";
 	if (r < 0) {
-		snprintf(data_state, sizeof data_state, "phone storage: cannot mount userdata (%s; encrypted?)", lkl_strerror(r));
+		printf("media: userdata: %s (encrypted by Android?); using the cache partition\n", lkl_strerror(r));
+		r = mount_part_at("cache", "/data");
+		where = "cache";
+	}
+	if (r < 0) {
+		snprintf(data_state, sizeof data_state, "phone storage: none usable (%s)", lkl_strerror(r));
 		printf("media: %s\n", data_state);
 		return;
 	}
 	lkl_sys_mkdir("/data/music", 0777);
 	data_mounted = 1;
-	snprintf(data_state, sizeof data_state, "phone storage: /data/music");
+	snprintf(data_state, sizeof data_state, "phone storage (%s): /data/music", where);
+	printf("media: %s\n", data_state);
 }
 
 /* everything playable: the phone's /data/music, then the USB drive */
@@ -1345,6 +1368,16 @@ static int extcon_host(void)
 	return host;
 }
 
+/* the port is in use as a device (adb connected to a computer) */
+static int gadget_busy(void)
+{
+	char udc[64], p[160], st[32];
+	if (first_entry("/sysfs/class/udc", udc, sizeof udc))
+		return 0;
+	snprintf(p, sizeof p, "/sysfs/class/udc/%s/state", udc);
+	return rd(p, st, sizeof st) > 0 && strcmp(st, "not attached") != 0;
+}
+
 static void *usb_thread(void *u)
 {
 	(void)u;
@@ -1372,8 +1405,19 @@ static void *usb_thread(void *u)
 			bt_report();
 		}
 		int ext = extcon_host();
-		if (ext && !was_ext && !usb_host_on)
-			usb_mode(1); /* an OTG adapter: host */
+		/* An OTG adapter: host. Only when the port is not working as a
+		 * device for a computer (the charger's USB detection flickered
+		 * during an adb push and took adb down), and seen twice. */
+		static int ext_seen;
+		ext_seen = ext ? ext_seen + 1 : 0;
+		if (ext_seen == 2 && !usb_host_on) {
+			if (gadget_busy()) {
+				printf("usb: OTG detected while connected to a computer: staying a device\n");
+			} else {
+				printf("usb: OTG adapter: switching to host\n");
+				usb_mode(1);
+			}
+		}
 		if (!ext && was_ext && usb_host_on && !mounted)
 			usb_mode(0);
 		was_ext = ext;

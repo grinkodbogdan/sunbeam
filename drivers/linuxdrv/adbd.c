@@ -386,9 +386,11 @@ static int sync_fail(struct stream *s, const char *why)
 /* /data is the phone's own userdata partition, mounted inside Linux (the
  * media player keeps its music in /data/music): adb push/pull/ls there
  * go through Linux's file system calls instead of Sunbeam's. */
+int media_data_ready(void); /* media.c: /data is a mounted partition */
+
 static int in_lkl(const char *path)
 {
-	return !strncmp(path, "/data/", 6) || !strcmp(path, "/data");
+	return (!strncmp(path, "/data/", 6) || !strcmp(path, "/data")) && media_data_ready();
 }
 
 void media_files_changed(void); /* media.c */
