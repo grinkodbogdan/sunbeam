@@ -127,6 +127,7 @@ static struct btdev {
 static int ndevs;
 static pthread_mutex_t btlock = PTHREAD_MUTEX_INITIALIZER;
 static int mgmt = -1, discovering;
+static uint64_t search_started;
 static char bt_state[128] = "off";
 
 /* the A2DP stream */
@@ -232,6 +233,8 @@ static void *mgmt_thread(void *u)
 		}
 		uint16_t ev = (uint16_t)(b[0] | b[1] << 8);
 		uint8_t *p = b + 6;
+		if (ev != 0x0012)
+			printf("bt: event %#x (%ld bytes)\n", ev, n);
 		switch (ev) {
 		case 0x0012: { /* device found */
 			pthread_mutex_lock(&btlock);
@@ -251,8 +254,22 @@ static void *mgmt_thread(void *u)
 			bt_report();
 			break;
 		}
+		case 0x0001: /* command complete */
+		case 0x0002: { /* command status */
+			uint16_t op = (uint16_t)(p[0] | p[1] << 8);
+			uint8_t st = p[2];
+			if (st)
+				printf("bt: management command %#x failed: status %#x\n", op, st);
+			if (st && (op == 0x0023 || op == 0x0005)) {
+				discovering = 0;
+				snprintf(bt_state, sizeof bt_state, "%s failed (status %#x)", op == 0x0023 ? "search" : "power on", st);
+				bt_report();
+			}
+			break;
+		}
 		case 0x0013: /* discovering */
 			discovering = p[1];
+			search_started = discovering ? now_us() : 0;
 			snprintf(bt_state, sizeof bt_state, "%s", discovering ? "searching" : "ready");
 			bt_report();
 			break;
@@ -659,6 +676,10 @@ static int a2dp_write(const int16_t *pcm, int frames)
 #define PCM_WRITEI 0x40184150u
 
 static int jack_fd = -1, jack_rate;
+/* The headphone jack is not used by the player until playing to it has
+ * been shown not to take the phone down (the test tone did): music waits
+ * for a Bluetooth device instead. "media jack on" enables it. */
+static int jack_ok;
 
 static void interval(uint8_t *hp, int param, uint32_t min, uint32_t max)
 {
@@ -929,8 +950,8 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 			*t0 = now - *sent * 1000000u / (uint64_t)a2.rate;
 		return 0;
 	}
-	if (jack_open(rate) < 0) {
-		snprintf(out_name, sizeof out_name, "no output");
+	if (!jack_ok || jack_open(rate) < 0) {
+		snprintf(out_name, sizeof out_name, "connect a Bluetooth speaker or headphones");
 		usleep((useconds_t)((uint64_t)frames * 1000000u / (uint64_t)rate));
 		return 0;
 	}
@@ -1204,6 +1225,13 @@ static void *usb_thread(void *u)
 			bt_init();
 			bt_report();
 		}
+		if (discovering && search_started && now_us() - search_started > 25000000) {
+			uint8_t t = 1;
+			mgmt_send(0x0024, &t, 1); /* stop: what was found stays listed */
+			discovering = 0;
+			snprintf(bt_state, sizeof bt_state, "%d found", ndevs);
+			bt_report();
+		}
 		int ext = extcon_host();
 		if (ext && !was_ext && !usb_host_on)
 			usb_mode(1); /* an OTG adapter: host */
@@ -1292,6 +1320,8 @@ int media_cmd(const char *cmd, char *out, size_t n)
 		} else if (!strncmp(a, "vol", 3)) {
 			int v = atoi(a + 3);
 			vol = v < 0 ? 0 : v > 100 ? 100 : v;
+		} else if (!strcmp(a, "jack on") || !strcmp(a, "jack off")) {
+			jack_ok = a[6] == 'n';
 		} else if (!strcmp(a, "list")) {
 			lib_report();
 		}
@@ -1321,8 +1351,10 @@ int media_cmd(const char *cmd, char *out, size_t n)
 	}
 	if (!strcmp(a, "scan")) {
 		uint8_t t = 1; /* BR/EDR */
+		usleep(300000); /* (the settings just sent: powered first) */
 		mgmt_send(0x0023, &t, 1);
 		snprintf(bt_state, sizeof bt_state, "searching");
+		search_started = now_us();
 	} else if (!strncmp(a, "connect ", 8)) {
 		uint8_t *ad = malloc(6);
 		if (ad && addr_parse(a + 8, ad) == 0) {

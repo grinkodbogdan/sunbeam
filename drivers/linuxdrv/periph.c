@@ -340,8 +340,13 @@ static int audio_route(char *out, size_t outsz)
 		return -1;
 	}
 	int ok = 0, n = (int)(sizeof route_headphones / sizeof *route_headphones);
-	for (int i = 0; i < n; i++)
+	for (int i = 0; i < n; i++) {
+		/* each step to the RAM log first: a step that takes the phone
+		 * down shows in /proc/last_kmsg */
+		printf("audio: set '%s' = %s\n", route_headphones[i][0], route_headphones[i][1]);
+		fflush(stdout);
 		ok += ctl_set(cfd, route_headphones[i][0], route_headphones[i][1]) == 0;
+	}
 	lkl_sys_close(cfd);
 	snprintf(out, outsz, "audio: headphone route: %d of %d controls set\n", ok, n);
 	return ok ? 0 : -1;
@@ -392,8 +397,12 @@ static int audio_beep(char *out, size_t outsz)
 	pcm_interval(hp, 11, 48000, 48000);
 	*(uint32_t *)(hp + 512) = 0xffffffffu;
 	*(uint32_t *)(hp + 520) = 0xffffffffu;
+	printf("audio: %s\n", "opening the PCM (hw_params)");
+	fflush(stdout);
 	long r = lkl_sys_ioctl(fd, PCM_HW_PARAMS, (unsigned long)hp);
 	if (r < 0) { lkl_sys_close(fd); snprintf(out, outsz, "audio: hw_params failed (%ld)\n", r); return -1; }
+	printf("audio: %s\n", "preparing");
+	fflush(stdout);
 	lkl_sys_ioctl(fd, PCM_PREPARE, 0);
 
 	static int16_t tone[2 * 48000]; /* 1 s @ 48 kHz stereo */
@@ -408,6 +417,8 @@ static int audio_beep(char *out, size_t outsz)
 		tone[2*i+1] = s;
 	}
 	struct { long result; void *buf; unsigned long frames; } x = { 0, tone, 48000 };
+	printf("audio: %s\n", "writing the tone");
+	fflush(stdout);
 	lkl_sys_ioctl(fd, PCM_WRITEI, (unsigned long)&x);
 	usleep(1100000); /* let it play out before stopping */
 	lkl_sys_ioctl(fd, PCM_DROP, 0);
