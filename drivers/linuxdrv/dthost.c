@@ -94,9 +94,13 @@ static void *dt_ioremap(long addr, int size)
 			if (dthost_verbose)
 				printf("linuxdrv: mapped %#llx+%#llx\n", (unsigned long long)m.offset, (unsigned long long)len);
 		}
-	} else if (base_ioremap) {
-		pthread_mutex_unlock(&win_lock);
-		return base_ioremap(addr, size); /* not ours: PCI BARs through VFIO */
+	} else {
+		printf("linuxdrv: Sunbeam refused registers %#llx+%#x (%s)\n", (unsigned long long)pa, size,
+		       nwin < MAX_WIN ? strerror(errno) : "too many windows");
+		if (base_ioremap) {
+			pthread_mutex_unlock(&win_lock);
+			return base_ioremap(addr, size); /* not ours: PCI BARs through VFIO */
+		}
 	}
 	if (!va)
 		printf("linuxdrv: Sunbeam refused registers at %#llx+%#x (%s)\n", (unsigned long long)pa, size, strerror(errno));

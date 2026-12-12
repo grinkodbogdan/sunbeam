@@ -299,6 +299,16 @@ static void *shell_reader(void *p)
 		close(s->echo[0]);
 		close(s->echo[1]);
 	}
+	/* the host acknowledges the last data before it hears the close, as
+	 * with Android's adbd */
+	for (int i = 0; i < 300; i++) {
+		pthread_mutex_lock(&s->m);
+		int done = s->acked || s->closed || !online;
+		pthread_mutex_unlock(&s->m);
+		if (done)
+			break;
+		usleep(10000);
+	}
 	int st = -1;
 	if (s->pid > 0)
 		waitpid(s->pid, &st, 0);

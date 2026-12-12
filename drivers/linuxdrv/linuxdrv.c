@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#define _GNU_SOURCE
 /*
  * linuxdrv: Linux's own drivers in a Sunbeam process (the driver host).
  *
@@ -124,6 +125,7 @@ static void h_timer_free(void *p)
 /* ---- console: Linux's messages, prefixed, kept terse unless -v ---- */
 
 static int verbose;
+static int dt_mode; /* --dt: the board's devices */
 static char line[512];
 static size_t line_len;
 
@@ -135,10 +137,19 @@ static void h_print(const char *s, int len)
 			continue;
 		}
 		line[line_len] = 0;
+		/* Everything Linux says, for `adb pull /tmp/linux.log`. */
+		static FILE *all;
+		if (!all && dt_mode)
+			all = fopen("/tmp/linux.log", "a");
+		if (all) {
+			fprintf(all, "%s\n", line);
+			fflush(all);
+		}
 		/* Always show what drivers say; the rest of boot with -v. */
 		if (verbose || strstr(line, "pci ") || strstr(line, "i6300") || strstr(line, "watchdog") ||
 		    strstr(line, "probe") || strstr(line, "error") || strstr(line, "BUG") || strstr(line, "lkl_vfio") ||
-		    strstr(line, "hostirq") || strstr(line, "input:") || strstr(line, "rtc") || strstr(line, "failed") ||
+		    strstr(line, "hostirq") || strstr(line, "input:") || strstr(line, "rtc") || strcasestr(line, "fail") || strstr(line, "pcie") || strstr(line, "ath10k") ||
+		    strstr(line, "wlan") || strcasestr(line, "unable") || strcasestr(line, "missing") ||
 		    strstr(line, "0000:00:00.0:") /* what any driver says about its device */)
 			printf("linux: %s\n", line);
 		line_len = 0;
@@ -206,7 +217,7 @@ int main(int argc, char **argv)
 	int mib = 24, stay = 0, i, dt = 0;
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "--dt")) {
-			dt = 1;
+			dt = dt_mode = 1;
 			continue;
 		}
 		if (!strcmp(argv[i], "-m") && i + 1 < argc)
