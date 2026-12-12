@@ -140,3 +140,18 @@
 		};
 	};
 };
+
+/* Linux's WCD9335 driver has no fourth capture interface (AIF4_CAP): the
+ * card failed to probe on that one link (-EINVAL). */
+&sound {
+	/delete-node/ wcd-aif4-cap-dai-link;
+};
+
+/* The LP5562's EN pin is active high (its datasheet); with the flag
+ * mainline's tree gives, the chip was held disabled and did not answer
+ * on I2C (-ENXIO). */
+&blsp2_i2c3 {
+	lp5562@30 {
+		enable-gpios = <&pm8994_gpios 7 0>;
+	};
+};
