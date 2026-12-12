@@ -318,6 +318,205 @@ static void on_tab_changed(lv_event_t *e)
 		lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+
+/* ---- Music: Sunbeam's media player (the driver host plays; this shows) ---- */
+
+static lv_obj_t *mu_title, *mu_artist, *mu_time, *mu_bar, *mu_play_lbl, *mu_out, *mu_vol, *mu_drive, *mu_bt_state,
+	*mu_bt_list, *mu_lib, *mu_usb_btn_lbl;
+static int mu_tab = -1, mu_usb_host;
+static char bt_addr[32][20];
+static int nbt;
+
+static void on_mu(lv_event_t *e)
+{
+	sbctl_send((const char *)lv_event_get_user_data(e));
+}
+
+static void on_mu_vol(lv_event_t *e)
+{
+	(void)e;
+	char c[32];
+	snprintf(c, sizeof c, "media vol %d", (int)lv_slider_get_value(mu_vol));
+	sbctl_send(c);
+}
+
+static void on_mu_song(lv_event_t *e)
+{
+	char c[32];
+	snprintf(c, sizeof c, "media play %ld", (long)lv_event_get_user_data(e));
+	sbctl_send(c);
+}
+
+static void on_mu_bt(lv_event_t *e)
+{
+	long i = (long)lv_event_get_user_data(e);
+	char c[48];
+	if (i >= 0 && i < nbt) {
+		snprintf(c, sizeof c, "bt connect %s", bt_addr[i]);
+		sbctl_send(c);
+		lv_label_set_text(mu_bt_state, "Connecting...");
+	}
+}
+
+static void on_mu_usb(lv_event_t *e)
+{
+	(void)e;
+	mu_usb_host = !mu_usb_host;
+	sbctl_send(mu_usb_host ? "usb host" : "usb device");
+	lv_label_set_text(mu_usb_btn_lbl, mu_usb_host ? LV_SYMBOL_USB "  Back to adb" : LV_SYMBOL_USB "  Read USB drive");
+}
+
+static lv_obj_t *round_btn(lv_obj_t *parent, const char *sym, int size, const char *cmd, lv_obj_t **lbl)
+{
+	lv_obj_t *b = lv_button_create(parent);
+	lv_obj_set_size(b, size, size);
+	lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+	lv_obj_t *l = lv_label_create(b);
+	lv_label_set_text(l, sym);
+	lv_obj_set_style_text_font(l, &lv_font_montserrat_48, 0);
+	lv_obj_center(l);
+	lv_obj_add_event_cb(b, on_mu, LV_EVENT_CLICKED, (void *)cmd);
+	if (lbl)
+		*lbl = l;
+	return b;
+}
+
+static void build_music(lv_obj_t *t)
+{
+	column(t);
+	lv_obj_t *c = card(t, "NOW PLAYING");
+	mu_title = line(c, "Nothing playing");
+	lv_obj_set_style_text_font(mu_title, &lv_font_montserrat_48, 0);
+	mu_artist = line(c, "Plug in a USB drive with MP3s");
+	lv_obj_set_style_text_color(mu_artist, lv_palette_main(LV_PALETTE_GREY), 0);
+	mu_bar = lv_bar_create(c);
+	lv_obj_set_size(mu_bar, LV_PCT(100), 16);
+	lv_bar_set_range(mu_bar, 0, 1000);
+	mu_time = line(c, "0:00 / 0:00");
+	lv_obj_t *row = lv_obj_create(c);
+	lv_obj_remove_style_all(row);
+	lv_obj_set_size(row, LV_PCT(100), 220);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	round_btn(row, LV_SYMBOL_PREV, 150, "media prev", NULL);
+	round_btn(row, LV_SYMBOL_PLAY, 200, "media toggle", &mu_play_lbl);
+	round_btn(row, LV_SYMBOL_NEXT, 150, "media next", NULL);
+	lv_obj_t *vr = lv_obj_create(c);
+	lv_obj_remove_style_all(vr);
+	lv_obj_set_size(vr, LV_PCT(100), 80);
+	lv_obj_set_flex_flow(vr, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(vr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(vr, 30, 0);
+	lv_obj_t *vl = lv_label_create(vr);
+	lv_label_set_text(vl, LV_SYMBOL_VOLUME_MAX);
+	mu_vol = lv_slider_create(vr);
+	lv_obj_set_flex_grow(mu_vol, 1);
+	lv_slider_set_range(mu_vol, 0, 100);
+	lv_slider_set_value(mu_vol, 70, LV_ANIM_OFF);
+	lv_obj_add_event_cb(mu_vol, on_mu_vol, LV_EVENT_RELEASED, NULL);
+	mu_out = line(c, "Output: -");
+	lv_obj_set_style_text_font(mu_out, &lv_font_montserrat_20, 0);
+
+	c = card(t, "BLUETOOTH SPEAKERS AND HEADPHONES");
+	mu_bt_state = line(c, "Tap Search, then tap your speaker or headphones (put them in pairing mode)");
+	lv_obj_t *b = lv_button_create(c);
+	lv_obj_set_size(b, LV_PCT(100), 110);
+	lv_obj_t *bl = lv_label_create(b);
+	lv_label_set_text(bl, LV_SYMBOL_BLUETOOTH "  Search");
+	lv_obj_center(bl);
+	lv_obj_add_event_cb(b, on_mu, LV_EVENT_CLICKED, (void *)"bt scan");
+	mu_bt_list = lv_list_create(c);
+	lv_obj_set_size(mu_bt_list, LV_PCT(100), LV_SIZE_CONTENT);
+
+	c = card(t, "USB DRIVE");
+	mu_drive = line(c, "no USB drive");
+	b = lv_button_create(c);
+	lv_obj_set_size(b, LV_PCT(100), 110);
+	mu_usb_btn_lbl = lv_label_create(b);
+	lv_label_set_text(mu_usb_btn_lbl, LV_SYMBOL_USB "  Read USB drive");
+	lv_obj_center(mu_usb_btn_lbl);
+	lv_obj_add_event_cb(b, on_mu_usb, LV_EVENT_CLICKED, NULL);
+
+	c = card(t, "SONGS");
+	mu_lib = lv_list_create(c);
+	lv_obj_set_size(mu_lib, LV_PCT(100), LV_SIZE_CONTENT);
+	lv_list_add_text(mu_lib, "No songs yet");
+}
+
+static void handle_music(char kind, char *arg)
+{
+	if (kind == 'm') {
+		char st[8] = "", out[96] = "";
+		int pos = 0, dur = 0, v = 0, used = 0;
+		if (sscanf(arg, "%7s %d %d %d %n", st, &pos, &dur, &v, &used) < 4 || !used)
+			return;
+		char *rest = arg + used, *t1 = strchr(rest, '|'), *t2 = t1 ? strchr(t1 + 1, '|') : NULL;
+		if (!t1 || !t2)
+			return;
+		*t1 = 0, *t2 = 0;
+		snprintf(out, sizeof out, "Output: %s", rest);
+		lv_label_set_text(mu_out, out);
+		lv_label_set_text(mu_title, t1[1] ? t1 + 1 : "Nothing playing");
+		lv_label_set_text(mu_artist, t2[1] ? t2 + 1 : "");
+		lv_label_set_text(mu_play_lbl, !strcmp(st, "play") ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+		lv_label_set_text_fmt(mu_time, "%d:%02d / %d:%02d", pos / 60, pos % 60, dur / 60, dur % 60);
+		lv_bar_set_value(mu_bar, dur > 0 ? (pos * 1000 / dur > 1000 ? 1000 : pos * 1000 / dur) : 0, LV_ANIM_OFF);
+		if (!lv_slider_is_dragged(mu_vol))
+			lv_slider_set_value(mu_vol, v, LV_ANIM_OFF);
+	} else if (kind == 'l') {
+		if (!strcmp(arg, "begin")) {
+			lv_obj_clean(mu_lib);
+		} else if (!strncmp(arg, "end", 3)) {
+			if (!lv_obj_get_child_count(mu_lib))
+				lv_list_add_text(mu_lib, "No songs on the drive");
+		} else {
+			long i = atol(arg);
+			char *t1 = strchr(arg, '|'), *t2 = t1 ? strchr(t1 + 1, '|') : NULL;
+			if (!t1 || !t2)
+				return;
+			*t2 = 0;
+			char txt[200];
+			snprintf(txt, sizeof txt, "%s%s%s", t1 + 1, t2[1] ? "\n" : "", t2 + 1);
+			lv_obj_t *b = lv_list_add_button(mu_lib, LV_SYMBOL_AUDIO, txt);
+			lv_obj_set_style_text_font(b, &lv_font_montserrat_28, 0);
+			lv_obj_add_event_cb(b, on_mu_song, LV_EVENT_CLICKED, (void *)i);
+		}
+	} else if (kind == 'b') {
+		if (!strcmp(arg, "begin")) {
+			lv_obj_clean(mu_bt_list);
+			nbt = 0;
+		} else if (!strncmp(arg, "end", 3)) {
+			const char *s = arg[3] ? arg + 4 : "";
+			lv_label_set_text_fmt(mu_bt_state, "Bluetooth: %s", s);
+		} else {
+			char addr[20], st[16];
+			int audio = 0, used = 0;
+			if (sscanf(arg, "%19s %15s %d%n", addr, st, &audio, &used) < 3)
+				return;
+			char *name = strchr(arg + used, '|');
+			name = name ? name + 1 : addr;
+			char txt[160];
+			snprintf(txt, sizeof txt, "%s\n%s%s", name,
+				 !strcmp(st, "playing") ? "playing here" : !strcmp(st, "connected") ? "connected" :
+				 !strcmp(st, "paired") ? "paired, tap to connect" : "tap to connect",
+				 audio ? "" : " (not an audio device?)");
+			lv_obj_t *b = lv_list_add_button(mu_bt_list, LV_SYMBOL_BLUETOOTH, txt);
+			lv_obj_set_style_text_font(b, &lv_font_montserrat_28, 0);
+			if (nbt < 32) {
+				snprintf(bt_addr[nbt], sizeof bt_addr[nbt], "%s", addr);
+				lv_obj_add_event_cb(b, on_mu_bt, LV_EVENT_CLICKED, (void *)(long)nbt);
+				nbt++;
+			}
+		}
+	} else if (kind == 'h') {
+		lv_label_set_text(mu_drive, arg);
+		if (strstr(arg, "song") && !mu_usb_host) {
+			mu_usb_host = 1;
+			lv_label_set_text(mu_usb_btn_lbl, LV_SYMBOL_USB "  Back to adb");
+		}
+	}
+}
+
 static void build_ui(void)
 {
 	lv_obj_t *scr = lv_screen_active();
@@ -484,6 +683,12 @@ static void build_ui(void)
 	button(t, LV_SYMBOL_DOWNLOAD "  Reboot to Fastboot", lv_palette_main(LV_PALETTE_ORANGE), on_fastboot, 0);
 	button(t, LV_SYMBOL_LOOP "  Reboot", lv_palette_main(LV_PALETTE_BLUE), on_power, 0);
 	button(t, LV_SYMBOL_POWER "  Power off", lv_palette_main(LV_PALETTE_RED), on_power, 1);
+
+	/* Music: the phone's job; shown first */
+	t = lv_tabview_add_tab(tv, LV_SYMBOL_AUDIO "\nMusic");
+	build_music(t);
+	mu_tab = (int)lv_tabview_get_tab_count(tv) - 1;
+	lv_tabview_set_active(tv, (uint32_t)mu_tab, LV_ANIM_OFF);
 
 	/* Wi-Fi WPA2 password modal (hidden until a secured SSID is tapped) */
 	wifi_modal = lv_obj_create(scr);
@@ -682,6 +887,10 @@ static void touch_dot(int down)
 static void handle(char *l)
 {
 	char *arg = l[1] == ' ' ? l + 2 : l + 1;
+	if (l[0] == 'm' || l[0] == 'l' || l[0] == 'b' || l[0] == 'h') {
+		handle_music(l[0], arg);
+		return;
+	}
 	switch (l[0]) {
 	case 'S':
 		lv_label_set_text(st_host, arg);

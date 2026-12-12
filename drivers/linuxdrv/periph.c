@@ -347,6 +347,11 @@ static int audio_route(char *out, size_t outsz)
 	return ok ? 0 : -1;
 }
 
+int audio_route_headphones(char *out, size_t outsz)
+{
+	return audio_route(out, outsz);
+}
+
 static int audio_beep(char *out, size_t outsz)
 {
 	char rr[128];
@@ -630,7 +635,11 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 	} else if (strncmp(cmd, "gpu", 3) == 0 && (cmd[3] == 0 || cmd[3] == ' ')) {
 		gpu_cmd(cmd + 3, out, outsz);
 	} else if (strncmp(cmd, "bt", 2) == 0 && (cmd[2] == 0 || cmd[2] == ' ')) {
-		bt_cmd(cmd + 2, out, outsz);
+		if (media_cmd(cmd, out, outsz) > 0)
+			bt_cmd(cmd + 2, out, outsz);
+	} else if ((!strncmp(cmd, "media", 5) && (cmd[5] == 0 || cmd[5] == ' ')) ||
+		   (!strncmp(cmd, "usb", 3) && (cmd[3] == 0 || cmd[3] == ' '))) {
+		media_cmd(cmd, out, outsz);
 	} else if (strncmp(cmd, "audio", 5) == 0 && (cmd[5] == 0 || cmd[5] == ' ')) {
 		const char *sub = cmd + 5;
 		while (*sub == ' ') sub++;
@@ -675,7 +684,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		reboot(RB_AUTOBOOT);
 	} else {
 		snprintf(out, outsz,
-			 "sbctl commands: wifi | gpu | bt | audio [status|route|beep] | power | brightness [val] | vibrate [ms] | led [val] | devices | reboot [bootloader]\n");
+			 "sbctl commands: wifi | gpu | bt | audio [status|route|beep] | power | brightness [val] | vibrate [ms] | led [val] | media [play N|toggle|next|prev|stop|vol N|list] | bt [scan|connect ADDR|disconnect] | usb [host|device] | devices | reboot [bootloader]\n");
 	}
 }
 

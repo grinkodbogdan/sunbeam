@@ -50,9 +50,22 @@
 };
 
 &usb3_dwc3 {
-	dr_mode = "peripheral";
+	/* a device port (adb) by default; the media player turns it host for
+	 * a USB drive (usb-role-switch) and back */
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	/delete-property/ extcon;
 	/delete-property/ vbus-supply;
+};
+
+/ {
+	/* 5 V out of the USB port for a drive on an OTG adapter: the
+	 * charger's boost, switched by the media player (sysfs "state") */
+	usb-otg-vbus {
+		compatible = "regulator-output";
+		vout-supply = <&chg_otg>;
+	};
 };
 
 /* The aggre0 NoC's SMMU, in front of PCIe 0 (the Wi-Fi chip). Mainline
@@ -105,8 +118,9 @@
 	};
 };
 
-/* Fuel gauge (qcom_fg from msm8996-mainline) without smbchg dependency. */
-&pmi8994_smbchg { status = "disabled"; };
+/* The charger (smbchg): its OTG boost powers USB drives. The fuel gauge
+ * does not depend on it (power-supplies dropped below). */
+&pmi8994_smbchg { status = "okay"; };
 &pmi8994_fg { /delete-property/ power-supplies; };
 
 /* Disable cellular modem remoteproc until an RMTFS server is present. */

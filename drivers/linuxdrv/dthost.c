@@ -1046,6 +1046,7 @@ void dthost_watch_input(int seconds)
 	smmu_start();
 	gpu_start();
 	periph_start();
+	media_start();
 	if (getenv("SBHW_FORKTEST")) {
 		pid_t pid = fork();
 		if (pid == 0) {

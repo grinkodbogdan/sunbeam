@@ -17,3 +17,5 @@ int wifi_cmd(const char *cmd, char *out, size_t n);
 void gpu_start(void);
 int gpu_cmd(const char *cmd, char *out, size_t n);
 void periph_start(void);
+void media_start(void);
+int media_cmd(const char *cmd, char *out, size_t n);

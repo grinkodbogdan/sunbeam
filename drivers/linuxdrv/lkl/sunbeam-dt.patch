@@ -1737,6 +1737,65 @@ index 117976681..d43a60b40 100644
  
  	if (rdev->ena_pin) {
  		if (rdev->ena_gpio_state) {
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index acbca2ab5..755f7cb2f 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -39,3 +39,4 @@ obj-$(CONFIG_QCOM_ICC_BWMON)	+= icc-bwmon.o
+ qcom_ice-objs			+= ice.o
+ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
+ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
++obj-$(CONFIG_REGMAP) += pmic-sec-write.o
+diff --git a/drivers/soc/qcom/pmic-sec-write.c b/drivers/soc/qcom/pmic-sec-write.c
+new file mode 100644
+index 000000000..24ed51dfa
+--- /dev/null
++++ b/drivers/soc/qcom/pmic-sec-write.c
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Writes to Qualcomm PMIC registers behind the peripheral's secure-access
++ * lock (the msm8996 tree's charger driver calls these; its own copy of
++ * this file is not in the tree Sunbeam ports from). Each protected write
++ * is preceded by 0xA5 to the peripheral's SEC_ACCESS register (base + 0xD0).
++ */
++#include <linux/export.h>
++#include <linux/regmap.h>
++#include <linux/types.h>
++
++#define SEC_ACCESS	0xd0
++#define SEC_UNLOCK	0xa5
++
++static int unlock(struct regmap *regmap, u16 addr)
++{
++	return regmap_write(regmap, (addr & 0xff00) | SEC_ACCESS, SEC_UNLOCK);
++}
++
++int qcom_pmic_sec_write(struct regmap *regmap, u16 addr, u8 *val, int len)
++{
++	int i, ret;
++
++	for (i = 0; i < len; i++) {
++		ret = unlock(regmap, addr + i);
++		if (ret)
++			return ret;
++		ret = regmap_write(regmap, addr + i, val[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_pmic_sec_write);
++
++int qcom_pmic_sec_masked_write(struct regmap *regmap, u16 addr, u8 mask, u8 val)
++{
++	int ret = unlock(regmap, addr);
++
++	if (ret)
++		return ret;
++	return regmap_update_bits(regmap, addr, mask, val);
++}
++EXPORT_SYMBOL_GPL(qcom_pmic_sec_masked_write);
 diff --git a/include/asm-generic/current.h b/include/asm-generic/current.h
 index 9c2aeecbd..2192e9924 100644
 --- a/include/asm-generic/current.h
@@ -1767,3 +1826,39 @@ index cf4b11be3..66e3ee598 100644
  	struct device dev;
  	struct dev_pm_domain domain;	/* PM domain operations */
  	struct list_head gpd_list_node;	/* Node in the global PM domains list */
+diff --git a/include/linux/util_macros.h b/include/linux/util_macros.h
+index 6bb460c3e..2dcaf3b65 100644
+--- a/include/linux/util_macros.h
++++ b/include/linux/util_macros.h
+@@ -40,6 +40,31 @@
+  */
+ #define find_closest_descending(x, a, as) __find_closest(x, a, as, >=)
+ 
++#ifdef CONFIG_LKL
++/*
++ * find_closest_smaller - index of the largest element of @a (any order) not
++ * above @x; the smallest element's when all are above. (The msm8996 tree's
++ * charger driver uses it; mainline does not have it yet.)
++ */
++#define find_closest_smaller(x, a, as)					\
++({									\
++	typeof(as) __fcs_i, __fcs_best = 0, __fcs_min = 0;		\
++	long long __fcs_x = (x);					\
++	int __fcs_found = 0;						\
++	for (__fcs_i = 0; __fcs_i < (as); __fcs_i++) {			\
++		long long __fcs_v = (a)[__fcs_i];			\
++		if (__fcs_v < (long long)(a)[__fcs_min])		\
++			__fcs_min = __fcs_i;				\
++		if (__fcs_v <= __fcs_x &&				\
++		    (!__fcs_found || __fcs_v > (long long)(a)[__fcs_best])) { \
++			__fcs_best = __fcs_i;				\
++			__fcs_found = 1;				\
++		}							\
++	}								\
++	__fcs_found ? __fcs_best : __fcs_min;				\
++})
++#endif
++
+ /**
+  * is_insidevar - check if the @ptr points inside the @var memory range.
+  * @ptr:	the pointer to a memory address.
