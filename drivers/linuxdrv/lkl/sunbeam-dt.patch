@@ -1019,10 +1019,10 @@ index a11358669..dde66c61f 100644
  	BUG_ON(res != (void *)va);
  }
 diff --git a/drivers/base/firmware_loader/main.c b/drivers/base/firmware_loader/main.c
-index 324a9a3c0..28a94d9d2 100644
+index 324a9a3c0..1c2e5b3aa 100644
 --- a/drivers/base/firmware_loader/main.c
 +++ b/drivers/base/firmware_loader/main.c
-@@ -593,6 +593,112 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
+@@ -593,6 +593,116 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
  	return rc;
  }
  
@@ -1108,6 +1108,10 @@ index 324a9a3c0..28a94d9d2 100644
 +		rc = -ENOMEM;
 +		goto out;
 +	}
++	/* Requests made before the driver host copied the image's firmware
++	 * into /lib/firmware waited above: look there again first. */
++	snprintf(path, PATH_MAX, "/lib/firmware/%s", name);
++	rc = sunbeam_fw_read(fw_priv, path);
 +	for (p = dirs; rc && (d = strsep(&p, ",")) != NULL;) {
 +		if (!*d)
 +			continue;
@@ -1135,7 +1139,7 @@ index 324a9a3c0..28a94d9d2 100644
  /* firmware holds the ownership of pages */
  static void firmware_free_data(const struct firmware *fw)
  {
-@@ -929,6 +1035,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
+@@ -929,6 +1039,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
  	if (ret == -ENOENT && nondirect)
  		ret = fw_get_filesystem_firmware(device, fw->priv, ".xz",
  						 fw_decompress_xz);

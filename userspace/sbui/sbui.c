@@ -119,6 +119,8 @@ static void sbctl_send(const char *cmd)
 	rename("/tmp/sbctl.req.tmp", "/tmp/sbctl.req");
 }
 static lv_obj_t *touch_area, *touch_label, *canvas, *clear_btn;
+static float sp[3][2]; /* the stroke's last points */
+static int nsp, tsamples, trate;
 static int last_x = -1, last_y = -1;
 static lv_obj_t *key_box[4], *key_last;
 static lv_obj_t *fps_label, *log_label, *last_label, *klog_label;
@@ -220,6 +222,7 @@ static void on_clear(lv_event_t *e)
 	(void)e;
 	lv_canvas_fill_bg(canvas, lv_color_hex(0x15171a), LV_OPA_COVER);
 	last_x = -1;
+	nsp = 0;
 }
 
 static void on_wifi_rescan(lv_event_t *e)
@@ -548,34 +551,111 @@ static void tail_into(lv_obj_t *label, const char *path, int lines)
 }
 
 /* Adds the point to the stroke (down) or ends it. */
+/* Strokes are rasterised here, straight into the canvas: anti-aliased
+ * round dabs along a quadratic curve through the midpoints of the reported
+ * points (smooth at any report rate, no corners), and only the pixels a
+ * stroke touched are redrawn (redrawing the whole canvas per sample is what
+ * made drawing lag). */
+static int bx1, by1, bx2, by2; /* dirty box, canvas coordinates */
+
+static void dab(float cx, float cy)
+{
+	const float r = 7.0f;
+	lv_draw_buf_t *db = lv_canvas_get_draw_buf(canvas);
+	int cw = db->header.w, ch = db->header.h, stride = db->header.stride;
+	int x0 = (int)(cx - r - 1), x1 = (int)(cx + r + 1), y0 = (int)(cy - r - 1), y1 = (int)(cy + r + 1);
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 >= cw) x1 = cw - 1;
+	if (y1 >= ch) y1 = ch - 1;
+	if (x0 > x1 || y0 > y1)
+		return;
+	for (int y = y0; y <= y1; y++) {
+		uint8_t *row = db->data + (size_t)y * (size_t)stride;
+		for (int x = x0; x <= x1; x++) {
+			float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy, d2 = dx * dx + dy * dy;
+			if (d2 > (r + 0.5f) * (r + 0.5f))
+				continue;
+			float cov = 1.0f;
+			if (d2 > (r - 0.5f) * (r - 0.5f)) {
+				/* edge pixel: coverage from the distance (sqrt by two Newton steps) */
+				float d = r, t;
+				t = d2 / d; d = 0.5f * (d + t);
+				t = d2 / d; d = 0.5f * (d + t);
+				cov = r + 0.5f - d;
+				if (cov <= 0)
+					continue;
+			}
+			uint8_t *px = row + x * 3; /* LVGL RGB888: B, G, R */
+			const uint8_t col[3] = { 0xd4, 0xbc, 0x00 };
+			for (int k = 0; k < 3; k++) {
+				float v = (float)px[k] + ((float)col[k] - (float)px[k]) * cov;
+				px[k] = (uint8_t)(v + 0.5f);
+			}
+		}
+	}
+	if (x0 < bx1) bx1 = x0;
+	if (y0 < by1) by1 = y0;
+	if (x1 > bx2) bx2 = x1;
+	if (y1 > by2) by2 = y1;
+}
+
+static void seg_line(float ax, float ay, float bx, float by)
+{
+	float dx = bx - ax, dy = by - ay;
+	int n = (int)((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy)) / 3 + 1;
+	for (int i = 1; i <= n; i++)
+		dab(ax + dx * (float)i / (float)n, ay + dy * (float)i / (float)n);
+}
+
+static void seg_quad(float ax, float ay, float cx, float cy, float bx, float by)
+{
+	float l = (cx - ax < 0 ? ax - cx : cx - ax) + (cy - ay < 0 ? ay - cy : cy - ay) +
+		  (bx - cx < 0 ? cx - bx : bx - cx) + (by - cy < 0 ? cy - by : by - cy);
+	int n = (int)(l / 3) + 1;
+	for (int i = 1; i <= n; i++) {
+		float t = (float)i / (float)n, u = 1 - t;
+		dab(u * u * ax + 2 * u * t * cx + t * t * bx, u * u * ay + 2 * u * t * cy + t * t * by);
+	}
+}
+
 static void touch_dot(int down)
 {
-	if (!down) {
-		last_x = -1;
-		return;
-	}
-	if (tx < 0 || !tmaxx)
+	if (!canvas || tx < 0 || !tmaxx)
 		return;
 	lv_area_t a;
 	lv_obj_get_coords(canvas, &a);
-	int sx = tx * (W - 1) / tmaxx, sy = ty * (H - 1) / tmaxy;
-	int cx = sx - a.x1, cy = sy - a.y1;
-	lv_layer_t layer;
-	lv_canvas_init_layer(canvas, &layer);
-	lv_draw_line_dsc_t l;
-	lv_draw_line_dsc_init(&l);
-	l.color = lv_palette_main(LV_PALETTE_CYAN);
-	l.width = 14;
-	l.round_start = l.round_end = 1;
-	l.p1.x = last_x < 0 ? cx : last_x;
-	l.p1.y = last_x < 0 ? cy : last_y;
-	l.p2.x = cx;
-	l.p2.y = cy;
-	lv_draw_line(&layer, &l);
-	lv_canvas_finish_layer(canvas, &layer);
-	last_x = cx;
-	last_y = cy;
-	lv_label_set_text_fmt(touch_label, "%d, %d", sx, sy);
+	float x = (float)tx * (float)(W - 1) / (float)tmaxx - (float)a.x1;
+	float y = (float)ty * (float)(H - 1) / (float)tmaxy - (float)a.y1;
+	bx1 = by1 = 1 << 30;
+	bx2 = by2 = -1;
+	if (!down) {
+		/* the end: from the last midpoint to the last point */
+		if (nsp >= 2)
+			seg_line((sp[0][0] + sp[1][0]) / 2, (sp[0][1] + sp[1][1]) / 2, sp[1][0], sp[1][1]);
+		nsp = 0;
+	} else if (nsp == 0) {
+		sp[1][0] = x, sp[1][1] = y;
+		nsp = 1;
+		dab(x, y);
+	} else {
+		float px = sp[1][0], py = sp[1][1];
+		if ((x - px) * (x - px) + (y - py) * (y - py) < 4.0f)
+			return; /* under 2 px: wait for real movement */
+		if (nsp == 1)
+			seg_line(px, py, (px + x) / 2, (py + y) / 2);
+		else
+			seg_quad((sp[0][0] + px) / 2, (sp[0][1] + py) / 2, px, py, (px + x) / 2, (py + y) / 2);
+		sp[0][0] = px, sp[0][1] = py;
+		sp[1][0] = x, sp[1][1] = y;
+		nsp = 2;
+	}
+	tsamples++;
+	if (bx2 >= 0) {
+		lv_area_t d = { a.x1 + bx1, a.y1 + by1, a.x1 + bx2, a.y1 + by2 };
+		lv_obj_invalidate_area(canvas, &d);
+	}
+	(void)last_x, (void)last_y;
 }
 
 static void handle(char *l)
@@ -834,6 +914,10 @@ int main(void)
 			last_log = tick_ms();
 		}
 		if (tick_ms() - last_fps >= 1000) {
+			trate = tsamples;
+			tsamples = 0;
+			if (touch_label && lv_tabview_get_tab_active(tv) == 2 && trate)
+				lv_label_set_text_fmt(touch_label, "%d touch samples a second", trate);
 			fps = frames;
 			frames = 0;
 			last_fps = tick_ms();

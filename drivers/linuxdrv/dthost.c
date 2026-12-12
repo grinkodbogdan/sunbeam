@@ -464,6 +464,11 @@ static const struct { const char *part, *fs, *dirs; } fw_parts[] = {
 	{ "bluetooth", "vfat", "image" },
 	{ "persist", "ext4", "." },
 	{ "vendor", "ext4", "firmware,firmware/wlan/qca_cld" },
+	/* Treble ROMs for phones without a vendor partition put /vendor on
+	 * another one (cust on the Mi 5) */
+	{ "cust", "ext4", "firmware,firmware/wlan/qca_cld" },
+	{ "odm", "ext4", "firmware" },
+	{ "oem", "ext4", "firmware" },
 	{ "system", "ext4", "etc/firmware,etc/firmware/wlan/qca_cld,vendor/firmware,system/etc/firmware,system/vendor/firmware" },
 };
 
@@ -628,6 +633,37 @@ static void ufs_full_speed(void)
 		lkl_sys_close(d);
 }
 
+/* The top two levels of each mounted partition (with links shown), so a
+ * ROM whose firmware is not found can be read from adb: /tmp/fwtree.txt */
+static void fw_tree(FILE *f, const char *dir, int depth)
+{
+	int d = lkl_sys_open(dir, LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (d < 0)
+		return;
+	char buf[4096];
+	long len;
+	while ((len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len;) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			if (de->d_name[0] == '.')
+				continue;
+			char p[300];
+			snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+			if (de->d_type == 10 /* DT_LNK */) {
+				char t[200];
+				long n = lkl_sys_readlink(p, t, sizeof t - 1);
+				t[n > 0 ? n : 0] = 0;
+				fprintf(f, "%s -> %s\n", p, t);
+			} else {
+				fprintf(f, "%s%s\n", p, de->d_type == 4 ? "/" : "");
+				if (de->d_type == 4 && depth > 0)
+					fw_tree(f, p, depth - 1);
+			}
+		}
+	lkl_sys_close(d);
+}
+
 static void *firmware_thread(void *unused)
 {
 	(void)unused;
@@ -640,6 +676,7 @@ static void *firmware_thread(void *unused)
 	char names[256] = "";
 	for (int t = 0; t < 25 && !mounted; t++) {
 		int d = lkl_sys_open("/sysfs/class/block", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+		FILE *pf = fopen("/tmp/partitions.txt", "w");
 		char buf[4096];
 		long len;
 		while (d >= 0 && (len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
@@ -660,6 +697,9 @@ static void *firmware_thread(void *unused)
 				char *e = strchr(pn, '\n');
 				if (e)
 					*e = 0;
+				/* every partition's name, for working out where a ROM keeps things */
+				if (pf)
+					fprintf(pf, "%s %s\n", de->d_name, pn);
 				for (unsigned i = 0; i < sizeof fw_parts / sizeof *fw_parts; i++)
 					if (!strcmp(pn, fw_parts[i].part) && mount_part(de->d_name, (int)i) == 0) {
 						mounted++;
@@ -671,6 +711,8 @@ static void *firmware_thread(void *unused)
 			}
 		if (d >= 0)
 			lkl_sys_close(d);
+		if (pf)
+			fclose(pf);
 		if (!mounted)
 			sleep(1);
 	}
@@ -690,6 +732,16 @@ static void *firmware_thread(void *unused)
 		FILE *f = fopen("/tmp/fwdirs.txt", "w");
 		if (f) {
 			fprintf(f, "%s\n", fwdirs);
+			fclose(f);
+		}
+		f = fopen("/tmp/fwtree.txt", "w");
+		if (f) {
+			for (unsigned i = 0; i < sizeof fw_parts / sizeof *fw_parts; i++) {
+				char dir[64];
+				snprintf(dir, sizeof dir, "/fw/%s", fw_parts[i].part);
+				if (lkl_sys_access(dir, 0) == 0)
+					fw_tree(f, dir, 1);
+			}
 			fclose(f);
 		}
 	}
