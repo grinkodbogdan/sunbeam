@@ -54,3 +54,19 @@
 	/delete-property/ extcon;
 	/delete-property/ vbus-supply;
 };
+
+/* The aggre0 NoC's SMMU, in front of PCIe 0 (the Wi-Fi chip). Mainline
+ * leaves it out; the boot firmware routes the chip's stream to a context
+ * bank with nothing mapped. The driver host lets the faulting stream
+ * through untranslated once PCIe 0 is up (drivers/linuxdrv/smmu.c). From
+ * the vendor tree (msm-arm-smmu.dtsi). */
+&soc {
+	anoc0_smmu: iommu@1640000 {
+		compatible = "qcom,smmu-v2";
+		reg = <0x1640000 0x10000>;
+		#iommu-cells = <1>;
+		status = "disabled";
+		sunbeam,fault-bypass;
+		sunbeam,after-bound = "600000.pcie";
+	};
+};

@@ -108,6 +108,12 @@ static void *dt_ioremap(long addr, int size)
 	return va;
 }
 
+/* Registers for the host's own helpers (smmu.c). */
+void *dthost_map(uint64_t pa, int size)
+{
+	return dt_ioremap((long)pa, size);
+}
+
 static int ours(const volatile void *addr)
 {
 	for (int i = 0; i < nwin; i++)
@@ -678,6 +684,7 @@ void dthost_watch_input(int seconds)
 	pthread_detach(t);
 	adbd_start();
 	wifi_start();
+	smmu_start();
 	if (getenv("SBHW_FORKTEST")) {
 		pid_t pid = fork();
 		if (pid == 0) {

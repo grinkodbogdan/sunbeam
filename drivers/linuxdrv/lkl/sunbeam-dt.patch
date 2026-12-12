@@ -1054,6 +1054,23 @@ index d02451f95..eb5dd429b 100644
  	if (core->ops->set_parent && !core->ops->get_parent) {
  		pr_err("%s: %s must implement .get_parent & .set_parent\n",
  		       __func__, core->name);
+diff --git a/drivers/pci/of.c b/drivers/pci/of.c
+index dacea3fc5..3fce2741f 100644
+--- a/drivers/pci/of.c
++++ b/drivers/pci/of.c
+@@ -378,6 +378,12 @@ static int devm_of_pci_get_host_bridge_resources(struct device *dev,
+ 		 */
+ 		if (range.cpu_addr == OF_BAD_ADDR || range.size == 0)
+ 			continue;
++#ifndef CONFIG_MMU
++		/* No port I/O without an MMU to map it (Sunbeam driver
++		 * hosts): devices use their memory BARs. */
++		if ((range.flags & IORESOURCE_TYPE_BITS) == IORESOURCE_IO)
++			continue;
++#endif
+ 
+ 		err = of_pci_range_to_resource(&range, dev_node, &tmp_res);
+ 		if (err)
 diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
 index 29ad510e8..2fca94f85 100644
 --- a/drivers/pmdomain/core.c

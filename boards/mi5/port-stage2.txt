@@ -2,4 +2,4 @@
 # PC over the USB cable: /dev/ttyACM0), the Type-C controller, the QUSB2
 # PHY and its trim values in the QFPROM; UFS storage, for the firmware on
 # the phone's own partitions.
-xo-board|sleep-clk|divclk|^/remoteproc$|glink-edge$|rpm-requests$|rpm-requests/clock-controller|rpm-requests/regulators|^/smem$|hwlock@|mailbox@9820000|clock-controller@300000|pinctrl@1010000|spmi@400f000$|pmic@[0-3]$|pwrkey|resin|pmic@[02]/gpio|pmic@0/rtc|pon@800$|i2c@75ba000|synaptics|gpio-keys|vph-pwr|vdd-3v2-tp|usb@6af8800|usb@6a00000|phy@7411000|qfprom@74000|i2c@75b7000$|typec@47|ufshc@624000|phy@627000|bus@0$|pcie@600000|phy-wrapper@34000|wlan-en-1-8v
+xo-board|sleep-clk|divclk|^/remoteproc$|glink-edge$|rpm-requests$|rpm-requests/clock-controller|rpm-requests/regulators|^/smem$|hwlock@|mailbox@9820000|clock-controller@300000|pinctrl@1010000|spmi@400f000$|pmic@[0-3]$|pwrkey|resin|pmic@[02]/gpio|pmic@0/rtc|pon@800$|i2c@75ba000|synaptics|gpio-keys|vph-pwr|vdd-3v2-tp|usb@6af8800|usb@6a00000|phy@7411000|qfprom@74000|i2c@75b7000$|typec@47|ufshc@624000|phy@627000|bus@0$|pcie@600000|phy-wrapper@34000|wlan-en-1-8v|rome-vreg

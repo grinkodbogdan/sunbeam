@@ -8,3 +8,6 @@ void dthost_watch_input(int seconds);
 void dthost_ui(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void adbd_start(void);
 void wifi_start(void);
+#include <stdint.h>
+void *dthost_map(uint64_t pa, int size);
+void smmu_start(void);
