@@ -139,6 +139,7 @@ static struct {
 	char name[64];
 	int up;             /* streaming */
 	int sbc_ready;
+	int maxbp;          /* the bitpool agreed on (the adaptive one stays below) */
 	sbc_t sbc;
 	uint16_t seq;
 	uint32_t ts;
@@ -627,6 +628,7 @@ static int a2dp_open(const uint8_t *addr)
 	a2.sbc.endian = SBC_LE;
 	a2.sbc.mode = conf[8] & 0x01 ? SBC_MODE_JOINT_STEREO : SBC_MODE_STEREO;
 	a2.sbc.bitpool = conf[11];
+	a2.maxbp = conf[11];
 	a2.sig = s, a2.media = m, a2.omtu = omtu, a2.seid = seid;
 	memcpy(a2.a, addr, 6);
 	pthread_mutex_lock(&btlock);
@@ -655,7 +657,12 @@ static int a2dp_write(const int16_t *pcm, int frames)
 		pthread_mutex_unlock(&a2lock);
 		return -1;
 	}
-	size_t code = sbc_get_codesize(&a2.sbc), flen = sbc_get_frame_length(&a2.sbc);
+	/* the frame length at the current bitpool (8 subbands, 16 blocks,
+	 * 2 channels): sbc_get_frame_length() would report the previous one
+	 * until the next frame is encoded */
+	size_t code = sbc_get_codesize(&a2.sbc);
+	int bp = a2.sbc.bitpool;
+	size_t flen = 4 + 8 + (size_t)(a2.sbc.mode == SBC_MODE_JOINT_STEREO ? (8 + 16 * bp + 7) / 8 : (16 * bp + 7) / 8);
 	int perpkt = (int)((size_t)(a2.omtu - 13) / flen);
 	if (perpkt < 1)
 		perpkt = 1;
@@ -1028,7 +1035,13 @@ static void mount_data(void)
 	}
 	lkl_sys_mkdir("/data/music", 0777);
 	data_mounted = 1;
-	snprintf(data_state, sizeof data_state, "phone storage (%s): /data/music", where);
+	struct lkl_statfs sf;
+	long free_mb = -1, total_mb = -1;
+	if (lkl_sys_statfs("/data", &sf) == 0) {
+		free_mb = (long)((unsigned long long)sf.f_bavail * sf.f_bsize >> 20);
+		total_mb = (long)((unsigned long long)sf.f_blocks * sf.f_bsize >> 20);
+	}
+	snprintf(data_state, sizeof data_state, "phone storage (%s, %ld of %ld MB free): /data/music", where, free_mb, total_mb);
 	printf("media: %s\n", data_state);
 }
 
@@ -1099,9 +1112,25 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 		*sent += (uint64_t)n;
 		uint64_t due = *t0 + *sent * 1000000u / (uint64_t)a2.rate;
 		uint64_t now = now_us();
-		static uint64_t last_log, stalls;
+		static uint64_t last_log, stalls, last_adapt;
 		if (now > due + 100000)
 			stalls++;
+		/* The link carries less than the stream needs (Bluetooth's UART
+		 * through the driver host): lower the SBC bitpool (allowed per
+		 * frame within the negotiated range) until it keeps up; raise it
+		 * again when there is room. Lower quality instead of gaps. */
+		if (now - last_adapt > 1000000) {
+			pthread_mutex_lock(&a2lock);
+			if (now > due + 200000 && a2.sbc.bitpool > 14)
+				a2.sbc.bitpool = (uint8_t)(a2.sbc.bitpool * 3 / 4);
+			else if (now + 100000 < due && a2.sbc.bitpool < a2.maxbp)
+				a2.sbc.bitpool++;
+			pthread_mutex_unlock(&a2lock);
+			last_adapt = now;
+		}
+		/* far behind: skip ahead (a gap) rather than play everything late */
+		if (now > due + 600000)
+			*t0 = now - *sent * 1000000u / (uint64_t)a2.rate;
 		if (now - last_log > 5000000) { /* how the stream keeps up, for the log */
 			printf("a2dp: %u packets, mtu %d, bitpool %d, %s %lld ms, %llu late writes\n", a2.seq, a2.omtu,
 			       a2.sbc.bitpool, now > due ? "behind" : "ahead", (long long)((int64_t)(now > due ? now - due : due - now) / 1000),
@@ -1110,8 +1139,7 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 		}
 		if (due > now + 150000)
 			usleep((useconds_t)(due - now - 150000));
-		else if (now > due + 500000) /* fell far behind (a stall): restart the clock */
-			*t0 = now - *sent * 1000000u / (uint64_t)a2.rate;
+
 		return 0;
 	}
 	if (!jack_ok || jack_open(rate) < 0) {

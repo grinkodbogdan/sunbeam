@@ -197,6 +197,7 @@ struct stream {
 	pthread_mutex_t bm;
 	pthread_cond_t bc;
 	int okay_owed; /* a WRTE not yet acknowledged: the writer is behind */
+	char err[96];  /* why the file being pushed could not be written */
 	uint8_t *buf, *wbuf; /* arrived; being served */
 	size_t len, cap, wlen, wcap;
 	int fd; /* file being received */
@@ -536,9 +537,16 @@ static void sync_feed(struct stream *s)
 			if (s->wlen < need)
 				return;
 			if (!strcmp(id, "DATA")) {
-				if (s->fd >= 0 &&
-				    (in_lkl(s->path) ? lkl_sys_write(s->fd, (char *)s->wbuf + 8, n) : write(s->fd, s->wbuf + 8, n)) != (ssize_t)n)
-					f_close(s);
+				if (s->fd >= 0) {
+					long w = in_lkl(s->path) ? lkl_sys_write(s->fd, (char *)s->wbuf + 8, n)
+								 : (long)write(s->fd, s->wbuf + 8, n);
+					if (w != (long)n) {
+						snprintf(s->err, sizeof s->err, "%s", w < 0 ? (in_lkl(s->path) ? lkl_strerror(w) : strerror(errno))
+											: "short write (storage full?)");
+						printf("adb: writing %s: %s\n", s->path, s->err);
+						f_close(s);
+					}
+				}
 			} else {
 				int ok = s->fd >= 0;
 				if (s->fd >= 0) {
@@ -551,7 +559,7 @@ static void sync_feed(struct stream *s)
 				if (ok)
 					sync_reply(s, "OKAY", 0, NULL, 0);
 				else
-					sync_fail(s, "write failed");
+					sync_fail(s, s->err[0] ? s->err : "write failed");
 			}
 			memmove(s->wbuf, s->wbuf + need, s->wlen - need);
 			s->wlen -= need;
@@ -580,10 +588,14 @@ static void sync_feed(struct stream *s)
 				*comma = 0;
 			snprintf(s->path, sizeof s->path, "%s", arg);
 			mkdirs_for(s->path);
+			s->err[0] = 0;
 			s->fd = in_lkl(s->path) ? lkl_sys_open(s->path, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644)
 						: open(s->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			if (s->fd < 0)
+			if (s->fd < 0) {
+				snprintf(s->err, sizeof s->err, "%s", in_lkl(s->path) ? lkl_strerror(s->fd) : strerror(errno));
+				printf("adb: creating %s: %s\n", s->path, s->err);
 				s->fd = -1;
+			}
 		} else if (!strcmp(id, "QUIT")) {
 			stream_close(s, 1);
 			s->used = 0;
