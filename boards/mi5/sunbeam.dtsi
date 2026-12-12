@@ -169,3 +169,12 @@
 		enable-gpios = <&pm8994_gpios 7 0>;
 	};
 };
+
+/* The Bluetooth chip's UART at 1 Mbit/s instead of the driver's 3 Mbit/s:
+ * plenty for A2DP (about 0.35 Mbit/s), and the receive side (the chip's
+ * flow-control and completion events) no longer overruns the UART's FIFO
+ * while interrupts take their way through the driver host ("Frame
+ * reassembly failed"; music stuttered). */
+&bluetooth {
+	max-speed = <1000000>;
+};

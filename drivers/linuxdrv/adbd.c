@@ -196,6 +196,7 @@ struct stream {
 	int echo[2]; /* echo of typed input, sent by the reader thread */
 	pthread_mutex_t bm;
 	pthread_cond_t bc;
+	int okay_owed; /* a WRTE not yet acknowledged: the writer is behind */
 	uint8_t *buf, *wbuf; /* arrived; being served */
 	size_t len, cap, wlen, wcap;
 	int fd; /* file being received */
@@ -619,6 +620,13 @@ static void *sync_thread(void *p)
 		sync_feed(s);
 		if (!s->used)
 			return NULL;
+		pthread_mutex_lock(&s->bm);
+		int owed = s->okay_owed && s->len + s->wlen < (256u << 10);
+		if (owed)
+			s->okay_owed = 0;
+		pthread_mutex_unlock(&s->bm);
+		if (owed)
+			send_msg(A_OKAY, s->local, s->remote, NULL, 0);
 	}
 	if (s->fd >= 0)
 		f_close(s);
@@ -667,6 +675,7 @@ static void on_open(uint32_t remote, const char *svc)
 			stream_close(s, 1), s->used = 0;
 	} else if (!strncmp(svc, "sync:", 5)) {
 		s->sync = 1;
+		s->okay_owed = 0;
 		send_msg(A_OKAY, s->local, remote, NULL, 0);
 		pthread_t t;
 		pthread_create(&t, NULL, sync_thread, s);
@@ -761,6 +770,21 @@ static void serve(void)
 			struct stream *s = stream_find(m.arg1);
 			if (!s) {
 				send_msg(A_CLSE, 0, m.arg0, NULL, 0);
+				break;
+			}
+			if (s->sync) {
+				/* Flow control: the host sends its next WRTE only after
+				 * our OKAY. Writing to a partition is slower than USB;
+				 * acknowledging at once let a push pile up in memory
+				 * until it ran out (the push stopped at ~45%). */
+				on_write(s, data, m.data_length);
+				pthread_mutex_lock(&s->bm);
+				int behind = s->len + s->wlen > (1u << 20);
+				if (behind)
+					s->okay_owed = 1;
+				pthread_mutex_unlock(&s->bm);
+				if (!behind)
+					send_msg(A_OKAY, s->local, s->remote, NULL, 0);
 				break;
 			}
 			send_msg(A_OKAY, s->local, s->remote, NULL, 0);

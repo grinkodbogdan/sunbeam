@@ -1099,6 +1099,15 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 		*sent += (uint64_t)n;
 		uint64_t due = *t0 + *sent * 1000000u / (uint64_t)a2.rate;
 		uint64_t now = now_us();
+		static uint64_t last_log, stalls;
+		if (now > due + 100000)
+			stalls++;
+		if (now - last_log > 5000000) { /* how the stream keeps up, for the log */
+			printf("a2dp: %u packets, mtu %d, bitpool %d, %s %lld ms, %llu late writes\n", a2.seq, a2.omtu,
+			       a2.sbc.bitpool, now > due ? "behind" : "ahead", (long long)((int64_t)(now > due ? now - due : due - now) / 1000),
+			       (unsigned long long)stalls);
+			last_log = now;
+		}
 		if (due > now + 150000)
 			usleep((useconds_t)(due - now - 150000));
 		else if (now > due + 500000) /* fell far behind (a stall): restart the clock */
