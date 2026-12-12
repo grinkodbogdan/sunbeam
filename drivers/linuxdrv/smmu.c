@@ -256,3 +256,58 @@ void smmu_start(void)
 	pthread_create(&t, NULL, smmu_thread, NULL);
 	pthread_detach(t);
 }
+
+/* DesignWare PCIe controllers: the link's state machine (LTSSM) as the
+ * controller reports it, for the device list: 0x11 is L0 (link up),
+ * 0x00-0x01 detect (nothing answers: the endpoint has no power or no
+ * clock), 0x02-0x06 polling/configuration (it answers but does not
+ * train). */
+int dwpcie_state(char *out, size_t n)
+{
+	int d = lkl_sys_open("/sysfs/bus/platform/devices", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (d < 0)
+		return 0;
+	char buf[8192];
+	long len;
+	int w = 0;
+	while ((len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len;) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			char p[256], names[128];
+			snprintf(p, sizeof p, "/sysfs/bus/platform/devices/%s/of_node/reg-names", de->d_name);
+			long k = get(p, names, sizeof names);
+			if (k <= 0)
+				continue;
+			int idx = -1, i = 0;
+			for (long q = 0; q < k; i++) {
+				if (!strcmp(names + q, "dbi"))
+					idx = i;
+				q += (long)strlen(names + q) + 1;
+			}
+			if (idx < 0)
+				continue;
+			/* only a bound controller has its clocks on (an unclocked
+			 * read stalls the CPU) */
+			snprintf(p, sizeof p, "/sysfs/bus/platform/devices/%s/driver", de->d_name);
+			if (lkl_sys_access(p, 0) != 0)
+				continue;
+			uint8_t reg[64];
+			snprintf(p, sizeof p, "/sysfs/bus/platform/devices/%s/of_node/reg", de->d_name);
+			k = get(p, reg, sizeof reg);
+			if (k < (idx + 1) * 8)
+				continue;
+			uint64_t pa = 0;
+			for (int b = 0; b < 4; b++)
+				pa = pa << 8 | reg[idx * 8 + b];
+			volatile uint32_t *dbi = dthost_map(pa, 0x1000);
+			if (!dbi)
+				continue;
+			uint32_t d0 = dbi[0x728 / 4], d1 = dbi[0x72c / 4], ls = dbi[0x80 / 4];
+			w += snprintf(out + w, n - (size_t)w,
+				      "%s: LTSSM %#x (debug0 %#x debug1 %#x), link status %#x\n", de->d_name, d0 & 0x3f, d0, d1,
+				      ls >> 16);
+		}
+	lkl_sys_close(d);
+	return w;
+}

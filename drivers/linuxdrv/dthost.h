@@ -11,3 +11,5 @@ void wifi_start(void);
 #include <stdint.h>
 void *dthost_map(uint64_t pa, int size);
 void smmu_start(void);
+#include <stddef.h>
+int dwpcie_state(char *out, size_t n);

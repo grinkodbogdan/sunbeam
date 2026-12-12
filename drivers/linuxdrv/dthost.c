@@ -526,6 +526,72 @@ const char *dthost_cmdline(void)
 	       "sunbeam_strip=dmas,dma-names,interconnects,interconnect-names";
 }
 
+/* The last report as a file, for `adb pull /tmp/devices.txt`. */
+static char devlist[65536];
+static size_t devlen;
+
+static void devlist_add(const char *bus, const char *dev, const char *drv)
+{
+	if (devlen < sizeof devlist - 256)
+		devlen += (size_t)snprintf(devlist + devlen, sizeof devlist - devlen, "%-8s %-60s %s\n", bus, dev, drv);
+}
+
+/* Regulators as Linux has them, after the devices. */
+static void regulators_add(void)
+{
+	int d = lkl_sys_open("/sysfs/class/regulator", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (d < 0)
+		return;
+	char buf[4096];
+	long len;
+	devlen += (size_t)snprintf(devlist + devlen, sizeof devlist - devlen, "\nregulators:\n");
+	while ((len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len;) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			if (de->d_name[0] == '.')
+				continue;
+			char p[160], name[64] = "", state[16] = "", uv[16] = "", users[8] = "";
+			snprintf(p, sizeof p, "/sysfs/class/regulator/%s/name", de->d_name);
+			sys_get(p, name, sizeof name);
+			snprintf(p, sizeof p, "/sysfs/class/regulator/%s/state", de->d_name);
+			sys_get(p, state, sizeof state);
+			snprintf(p, sizeof p, "/sysfs/class/regulator/%s/microvolts", de->d_name);
+			sys_get(p, uv, sizeof uv);
+			snprintf(p, sizeof p, "/sysfs/class/regulator/%s/num_users", de->d_name);
+			sys_get(p, users, sizeof users);
+			for (char *c = name; *c; c++)
+				if (*c == '\n')
+					*c = 0;
+			for (char *c = state; *c; c++)
+				if (*c == '\n')
+					*c = 0;
+			for (char *c = uv; *c; c++)
+				if (*c == '\n')
+					*c = 0;
+			for (char *c = users; *c; c++)
+				if (*c == '\n')
+					*c = 0;
+			if (devlen < sizeof devlist - 256)
+				devlen += (size_t)snprintf(devlist + devlen, sizeof devlist - devlen,
+							   "  %-24s %-9s %8s uV  users %s\n", name, state, uv, users);
+		}
+	lkl_sys_close(d);
+}
+
+static void devlist_flush(void)
+{
+	regulators_add();
+	devlen += (size_t)snprintf(devlist + devlen, sizeof devlist - devlen, "\nPCIe:\n");
+	devlen += (size_t)dwpcie_state(devlist + devlen, sizeof devlist - devlen - 1);
+	FILE *f = fopen("/tmp/devices.txt", "w");
+	if (f) {
+		fwrite(devlist, 1, devlen, f);
+		fclose(f);
+	}
+	devlen = 0;
+}
+
 /* What bound: every device on the buses device trees populate. */
 void dthost_report(void)
 {
@@ -560,17 +626,20 @@ void dthost_report(void)
 					drv[k] = 0;
 					const char *name = strrchr(drv, '/');
 					dthost_ui("D %s %s %s", buses[b], de->d_name, name ? name + 1 : drv);
+					devlist_add(buses[b], de->d_name, name ? name + 1 : drv);
 					if (dthost_verbose)
 						printf("linuxdrv: %s %s: bound to \"%s\"\n", buses[b], de->d_name, name ? name + 1 : drv);
 					bound++;
 				} else {
 					dthost_ui("D %s %s -", buses[b], de->d_name);
+					devlist_add(buses[b], de->d_name, "(no driver)");
 				}
 			}
 		}
 		lkl_sys_close(d);
 	}
 	dthost_ui("R end %d %d", bound, total);
+	devlist_flush();
 	printf("linuxdrv: %d of %d devices have a Linux driver\n", bound, total);
 }
 

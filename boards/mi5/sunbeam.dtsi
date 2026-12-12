@@ -70,3 +70,10 @@
 		sunbeam,after-bound = "600000.pcie";
 	};
 };
+
+/* The Wi-Fi chip's 3.3 V: on from probe, without the off-on glitch a
+ * fixed regulator otherwise makes (an off-on cycle of this switch left the
+ * link stuck in polling on the DragonFly port). */
+&vdd_3v3 {
+	regulator-boot-on;
+};
