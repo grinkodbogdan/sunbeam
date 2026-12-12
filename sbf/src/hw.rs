@@ -167,6 +167,11 @@ impl IrqClaim {
     pub fn unmask(&self) {
         self.line.unmask();
     }
+
+    /// Level or edge sensing, as the device's driver asks.
+    pub fn set_edge(&self, edge: bool) {
+        self.line.set_edge(edge);
+    }
 }
 
 impl Drop for IrqClaim {

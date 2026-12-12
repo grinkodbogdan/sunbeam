@@ -136,7 +136,7 @@ static int dt_iomem_access(const volatile void *addr, void *val, int size, int w
 /* ---- interrupts ---- */
 
 #define MAX_IRQ 1024
-static struct irqfwd { int efd, irq; pthread_t th; volatile int quit; unsigned long count; } irqs[MAX_IRQ];
+static struct irqfwd { int efd, irq; pthread_t th; volatile int quit; unsigned long count; int edge; } irqs[MAX_IRQ];
 
 static void *irq_thread(void *p)
 {
@@ -168,6 +168,9 @@ static int dt_irq_request(int hwirq, int irq)
 	}
 	irqs[hwirq].efd = efd;
 	irqs[hwirq].irq = irq;
+	/* the sensing Linux asked for (before the claim): 2 level, 3 edge */
+	struct sbhw_mask ty = { (uint32_t)hwirq, irqs[hwirq].edge ? 3u : 2u };
+	ioctl(hw, SBHW_IRQ_MASK, &ty);
 	irqs[hwirq].quit = 0;
 	pthread_create(&irqs[hwirq].th, NULL, irq_thread, &irqs[hwirq]);
 	if (dthost_verbose)
@@ -180,6 +183,17 @@ static void dt_irq_mask(int hwirq, int masked)
 	struct sbhw_mask m = { (uint32_t)hwirq, (uint32_t)masked };
 	if (hwirq >= 0 && hwirq < MAX_IRQ && irqs[hwirq].efd > 0)
 		ioctl(hw, SBHW_IRQ_MASK, &m);
+}
+
+static void dt_irq_set_type(int hwirq, int edge)
+{
+	if (hwirq < 0 || hwirq >= MAX_IRQ)
+		return;
+	irqs[hwirq].edge = edge;
+	if (irqs[hwirq].efd > 0) {
+		struct sbhw_mask ty = { (uint32_t)hwirq, edge ? 3u : 2u };
+		ioctl(hw, SBHW_IRQ_MASK, &ty);
+	}
 }
 
 static void dt_irq_release(int hwirq)
@@ -434,6 +448,7 @@ int dthost_init(struct lkl_host_operations *ops)
 	ops->irq_request = dt_irq_request;
 	ops->irq_mask = dt_irq_mask;
 	ops->irq_release = dt_irq_release;
+	ops->irq_set_type = dt_irq_set_type;
 	base_page_alloc = ops->page_alloc;
 	ops->page_alloc = dt_page_alloc;
 	ops->mem_phys = dt_mem_phys;

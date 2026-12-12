@@ -27,7 +27,7 @@ use sunbeam_kernel::vfs::{self, errno::*, Dev, Inode};
 pub const MINOR: u16 = 250;
 const SBHW_MAP: usize = 0xC018_5301; // _IOWR('S', 1, {u64 pa, len, mmap offset})
 const SBHW_IRQ: usize = 0x4008_5302; // _IOW('S', 2, {u32 intid, i32 eventfd})
-const SBHW_IRQ_MASK: usize = 0x4008_5303; // _IOW('S', 3, {u32 intid, u32 masked})
+const SBHW_IRQ_MASK: usize = 0x4008_5303; // _IOW('S', 3, {u32 intid, u32 op}): 0 unmask, 1 mask, 2 level, 3 edge
 const SBHW_IRQ_FREE: usize = 0x4004_5304; // _IOW('S', 4, u32 intid)
 const SBHW_DMA: usize = 0xC018_5305; // _IOWR('S', 5, {u64 size, u32 flags, u32 _, u64 pa})
 const SBHW_SMC: usize = 0xC060_5306; // _IOWR('S', 6, {u64 in[8], u64 out[4]})
@@ -151,7 +151,12 @@ impl Special for Hw {
                 let (intid, masked) = (u32_at(&a, 0), u32_at(&a, 4));
                 let irqs = self.irqs.lock();
                 let i = irqs.iter().find(|i| i.claim.number() == intid).ok_or(EINVAL)?;
-                if masked != 0 { i.claim.mask() } else { i.claim.unmask() }
+                match masked {
+                    0 => i.claim.unmask(),
+                    1 => i.claim.mask(),
+                    2 | 3 => i.claim.set_edge(masked == 3),
+                    _ => return Err(EINVAL),
+                }
                 Ok(0)
             }
             SBHW_DMA => {

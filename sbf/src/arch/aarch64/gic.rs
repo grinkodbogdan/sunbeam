@@ -96,6 +96,26 @@ pub(crate) fn enable(intid: u32, on: bool) {
     }
 }
 
+/// Level (high) or edge (rising) sensing for an SPI, as its device tree
+/// says. The boot loader may have left another setting, and an edge-set
+/// line whose source stays asserted never fires again. Changed with the
+/// line disabled, as the GIC requires.
+pub(crate) fn set_edge(intid: u32, edge: bool) {
+    let n = intid as usize;
+    if n < 32 {
+        return;
+    }
+    let bit = 1u32 << (n % 32);
+    let was = rd(&GICD, 0x100 + 4 * (n / 32)) & bit != 0;
+    wr(&GICD, 0x180 + 4 * (n / 32), bit);
+    let r = 0xC00 + 4 * (n / 16);
+    let f = 2 << (2 * (n % 16));
+    wr(&GICD, r, if edge { rd(&GICD, r) | f } else { rd(&GICD, r) & !f });
+    if was {
+        wr(&GICD, 0x100 + 4 * (n / 32), bit);
+    }
+}
+
 /// Acknowledge the highest-priority pending interrupt.
 pub(crate) fn ack() -> Option<u32> {
     let id: u64;

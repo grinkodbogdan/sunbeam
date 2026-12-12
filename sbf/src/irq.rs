@@ -66,6 +66,14 @@ impl IrqLine {
     pub fn unmask(&self) {
         arch::intc::enable(self.irq);
     }
+
+    /// Edge or level sensing, where the controller has the choice.
+    pub fn set_edge(&self, edge: bool) {
+        #[cfg(target_arch = "aarch64")]
+        arch::intc::set_edge(self.irq, edge);
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = edge;
+    }
 }
 
 /// Masks a line from its own handler (which has no `IrqLine`).

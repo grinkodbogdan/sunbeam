@@ -347,6 +347,9 @@ pub(crate) mod intc {
     pub(crate) fn disable(irq: u32) {
         super::gic::enable(irq, false)
     }
+    pub(crate) fn set_edge(irq: u32, edge: bool) {
+        super::gic::set_edge(irq, edge)
+    }
 }
 
 pub(crate) mod timer {

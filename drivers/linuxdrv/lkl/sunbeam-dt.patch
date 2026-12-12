@@ -423,10 +423,10 @@ index 1cd62f60a..57763412a 100644
  #else // CONFIG_MMU
  #include <asm/page-mmu.h>
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 673a05951..fc3d58950 100644
+index 673a05951..725db15ac 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
-@@ -201,6 +201,20 @@ struct lkl_host_operations {
+@@ -201,6 +201,23 @@ struct lkl_host_operations {
  				enum lkl_prot prot);
  
  	struct lkl_dev_pci_ops *pci_ops;
@@ -444,6 +444,9 @@ index 673a05951..fc3d58950 100644
 +	int (*dma_pool)(unsigned long *pa, unsigned long *size);
 +	/* A secure monitor call made by the host's kernel: in a0-a7, out a0-a3. */
 +	void (*smc)(const unsigned long *in, unsigned long *out);
++	/* Edge (1) or level (0) sensing for interrupt \p hwirq; may come
++	 * before irq_request. */
++	void (*irq_set_type)(int hwirq, int edge);
  };
  
  /**
@@ -519,10 +522,10 @@ index 000000000..3ea173d7d
 +core_initcall(lkl_dma_pool_init);
 diff --git a/arch/lkl/kernel/hostirq.c b/arch/lkl/kernel/hostirq.c
 new file mode 100644
-index 000000000..0e8df1b2e
+index 000000000..7aff7fe7c
 --- /dev/null
 +++ b/arch/lkl/kernel/hostirq.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,131 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * The board's interrupt controller, as seen from a library kernel running
@@ -576,9 +579,14 @@ index 000000000..0e8df1b2e
 +		lkl_ops->irq_mask(hw(d), 0);
 +}
 +
++/* Level or edge, as the device tree says: the controller (Sunbeam's)
++ * senses level-high or rising-edge; the host may be asked before the line
++ * is claimed, and applies it then. */
 +static int hostirq_set_type(struct irq_data *d, unsigned int type)
 +{
-+	return 0; /* Sunbeam's kernel keeps the controller's configuration */
++	if (lkl_ops->irq_set_type)
++		lkl_ops->irq_set_type(hw(d), !!(type & IRQ_TYPE_EDGE_BOTH));
++	return 0;
 +}
 +
 +static struct irq_chip hostirq_chip = {
