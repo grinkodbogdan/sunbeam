@@ -280,7 +280,7 @@ static void *gpu_thread(void *unused)
 	gfd = fd;
 	uint64_t t0 = 0, t1 = 0;
 	long r = -1;
-	for (int attempt = 0; attempt < 8; attempt++) {
+	for (int attempt = 0; attempt < 3; attempt++) {
 		r = msm_param(gfd, MSM_PARAM_GPU_ID, &g_id);
 		if (r == 0 && g_id)
 			break;

@@ -239,7 +239,13 @@ pub fn alloc_dma(bytes: usize, uncached: bool) -> Option<Arc<DmaBuf>> {
 /// firmware (PSCI: CPUs, power off) stays the kernel's.
 pub fn firmware_call(a: [u64; 8]) -> Option<([u64; 4], u64)> {
     let owner = (a[0] >> 24) & 0x3F;
-    if owner != 2 {
+    // Qualcomm's secure monitor answers a long SiP call (loading a remote
+    // processor's image) with "interrupted" (1) and a session in x6; the
+    // caller resumes it with function ID 1. Refusing that left the call
+    // half-done in the secure world: the image was reported refused and
+    // the next such call hung the phone.
+    const QCOM_SCM_RESUME: u64 = 1;
+    if owner != 2 && a[0] != QCOM_SCM_RESUME {
         return None;
     }
     // Only where firmware takes SMCs (PSCI over SMC: there is an EL3); on

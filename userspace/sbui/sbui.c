@@ -120,7 +120,8 @@ static void sbctl_send(const char *cmd)
 }
 static lv_obj_t *touch_area, *touch_label, *canvas, *clear_btn;
 static float sp[3][2]; /* the stroke's last points */
-static int nsp, tsamples, trate;
+static int nsp, tsamples, trate, tgap_max;
+static uint32_t tlast_ms;
 static int last_x = -1, last_y = -1;
 static lv_obj_t *key_box[4], *key_last;
 static lv_obj_t *fps_label, *log_label, *last_label, *klog_label;
@@ -304,10 +305,24 @@ static void on_fastboot(lv_event_t *e)
 	sbctl_send("reboot bootloader");
 }
 
+/* On the Touch tab a drag draws: the tab view must not take it as a swipe
+ * to the next tab (it scrolled the whole screen under the finger, redrawing
+ * all of it every frame, and the stroke showed only after it snapped back). */
+static void on_tab_changed(lv_event_t *e)
+{
+	(void)e;
+	lv_obj_t *content = lv_tabview_get_content(tv);
+	if (lv_tabview_get_tab_active(tv) == 2)
+		lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+	else
+		lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+}
+
 static void build_ui(void)
 {
 	lv_obj_t *scr = lv_screen_active();
 	tv = lv_tabview_create(scr);
+	lv_obj_add_event_cb(tv, on_tab_changed, LV_EVENT_VALUE_CHANGED, NULL);
 	lv_tabview_set_tab_bar_position(tv, LV_DIR_BOTTOM);
 	lv_tabview_set_tab_bar_size(tv, 150);
 	lv_obj_t *bar = lv_tabview_get_tab_bar(tv);
@@ -651,6 +666,12 @@ static void touch_dot(int down)
 		nsp = 2;
 	}
 	tsamples++;
+	if (down && tlast_ms) {
+		int gap = (int)(tick_ms() - tlast_ms);
+		if (gap > tgap_max)
+			tgap_max = gap;
+	}
+	tlast_ms = down ? tick_ms() : 0;
 	if (bx2 >= 0) {
 		lv_area_t d = { a.x1 + bx1, a.y1 + by1, a.x1 + bx2, a.y1 + by2 };
 		lv_obj_invalidate_area(canvas, &d);
@@ -750,6 +771,7 @@ static void handle(char *l)
 		if (v == 1 && (code == 115 || code == 114)) {
 			int n = (int)lv_tabview_get_tab_count(tv), cur = (int)lv_tabview_get_tab_active(tv);
 			lv_tabview_set_active(tv, (uint32_t)((cur + (code == 114 ? 1 : n - 1)) % n), LV_ANIM_ON);
+			on_tab_changed(NULL);
 		}
 		break;
 	}
@@ -917,7 +939,8 @@ int main(void)
 			trate = tsamples;
 			tsamples = 0;
 			if (touch_label && lv_tabview_get_tab_active(tv) == 2 && trate)
-				lv_label_set_text_fmt(touch_label, "%d touch samples a second", trate);
+				lv_label_set_text_fmt(touch_label, "%d touch samples a second, longest gap %d ms", trate, tgap_max);
+			tgap_max = 0;
 			fps = frames;
 			frames = 0;
 			last_fps = tick_ms();
