@@ -72,9 +72,9 @@ static void touch_read(lv_indev_t *i, lv_indev_data_t *d)
 
 /* ---- widgets ---- */
 
-static lv_obj_t *tv, *st_host, *st_usb, *st_fw, *st_sum, *st_inputs, *dev_list;
-static lv_obj_t *touch_area, *touch_label, *dots[48];
-static int ndot;
+static lv_obj_t *tv, *st_host, *st_usb, *st_fw, *st_sum, *st_inputs, *dev_list, *st_wifi, *wifi_list;
+static lv_obj_t *touch_area, *touch_label, *canvas, *clear_btn;
+static int last_x = -1, last_y = -1;
 static lv_obj_t *key_box[4], *key_last;
 static lv_obj_t *fps_label, *log_label, *last_label, *klog_label;
 static char inputs[512];
@@ -170,6 +170,13 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, lv_color_t c, lv_eve
 	return b;
 }
 
+static void on_clear(lv_event_t *e)
+{
+	(void)e;
+	lv_canvas_fill_bg(canvas, lv_color_hex(0x15171a), LV_OPA_COVER);
+	last_x = -1;
+}
+
 static void build_ui(void)
 {
 	lv_obj_t *scr = lv_screen_active();
@@ -188,6 +195,8 @@ static void build_ui(void)
 	lv_obj_set_style_text_font(st_sum, &lv_font_montserrat_48, 0);
 	c = card(t, "USB");
 	st_usb = line(c, "Waiting for the USB controller...");
+	c = card(t, "WI-FI");
+	st_wifi = line(c, "Waiting for a Wi-Fi driver...");
 	c = card(t, "FIRMWARE");
 	st_fw = line(c, "Waiting for storage...");
 	c = card(t, "INPUT");
@@ -207,15 +216,21 @@ static void build_ui(void)
 	touch_label = lv_label_create(t);
 	lv_label_set_text(touch_label, "Draw with a finger");
 	lv_obj_align(touch_label, LV_ALIGN_TOP_MID, 0, 20);
-	for (int i = 0; i < 48; i++) {
-		dots[i] = lv_obj_create(t);
-		lv_obj_set_size(dots[i], 36, 36);
-		lv_obj_set_style_radius(dots[i], LV_RADIUS_CIRCLE, 0);
-		lv_obj_set_style_border_width(dots[i], 0, 0);
-		lv_obj_set_style_bg_color(dots[i], lv_palette_main(LV_PALETTE_CYAN), 0);
-		lv_obj_remove_flag(dots[i], LV_OBJ_FLAG_CLICKABLE);
-		lv_obj_add_flag(dots[i], LV_OBJ_FLAG_HIDDEN);
-	}
+	/* a canvas the size of the tab: strokes are drawn as lines between
+	 * the reported points, so they stay continuous at any report rate */
+	lv_obj_set_style_pad_all(t, 0, 0);
+	canvas = lv_canvas_create(t);
+	int cw = W, ch = H - 150;
+	lv_canvas_set_buffer(canvas, malloc((size_t)cw * (size_t)ch * 3), cw, ch, LV_COLOR_FORMAT_RGB888);
+	lv_canvas_fill_bg(canvas, lv_color_hex(0x15171a), LV_OPA_COVER);
+	lv_obj_set_pos(canvas, 0, 0);
+	lv_obj_move_background(canvas);
+	lv_obj_align(touch_label, LV_ALIGN_TOP_MID, 0, 20);
+	clear_btn = lv_button_create(t);
+	lv_obj_t *cl = lv_label_create(clear_btn);
+	lv_label_set_text(cl, LV_SYMBOL_TRASH " Clear");
+	lv_obj_align(clear_btn, LV_ALIGN_TOP_RIGHT, -24, 12);
+	lv_obj_add_event_cb(clear_btn, on_clear, LV_EVENT_CLICKED, NULL);
 
 	/* Keys */
 	t = lv_tabview_add_tab(tv, LV_SYMBOL_KEYBOARD "\nKeys");
@@ -286,6 +301,13 @@ static void build_ui(void)
 		}
 	}
 
+	/* Wi-Fi */
+	t = lv_tabview_add_tab(tv, LV_SYMBOL_WIFI "\nWi-Fi");
+	column(t);
+	wifi_list = lv_list_create(t);
+	lv_obj_set_size(wifi_list, LV_PCT(100), LV_SIZE_CONTENT);
+	lv_list_add_text(wifi_list, "No scan yet");
+
 	/* Power */
 	t = lv_tabview_add_tab(tv, LV_SYMBOL_POWER "\nPower");
 	column(t);
@@ -353,17 +375,35 @@ static void tail_into(lv_obj_t *label, const char *path, int lines)
 	lv_label_set_text(label, p);
 }
 
-static void touch_dot(void)
+/* Adds the point to the stroke (down) or ends it. */
+static void touch_dot(int down)
 {
+	if (!down) {
+		last_x = -1;
+		return;
+	}
 	if (tx < 0 || !tmaxx)
 		return;
 	lv_area_t a;
-	lv_obj_get_coords(touch_area, &a);
+	lv_obj_get_coords(canvas, &a);
 	int sx = tx * (W - 1) / tmaxx, sy = ty * (H - 1) / tmaxy;
-	lv_obj_t *d = dots[ndot++ % 48];
-	lv_obj_remove_flag(d, LV_OBJ_FLAG_HIDDEN);
-	lv_obj_set_pos(d, sx - a.x1 - 18, sy - a.y1 - 18);
-	lv_label_set_text_fmt(touch_label, "%d, %d  (raw %d, %d)", sx, sy, tx, ty);
+	int cx = sx - a.x1, cy = sy - a.y1;
+	lv_layer_t layer;
+	lv_canvas_init_layer(canvas, &layer);
+	lv_draw_line_dsc_t l;
+	lv_draw_line_dsc_init(&l);
+	l.color = lv_palette_main(LV_PALETTE_CYAN);
+	l.width = 14;
+	l.round_start = l.round_end = 1;
+	l.p1.x = last_x < 0 ? cx : last_x;
+	l.p1.y = last_x < 0 ? cy : last_y;
+	l.p2.x = cx;
+	l.p2.y = cy;
+	lv_draw_line(&layer, &l);
+	lv_canvas_finish_layer(canvas, &layer);
+	last_x = cx;
+	last_y = cy;
+	lv_label_set_text_fmt(touch_label, "%d, %d", sx, sy);
 }
 
 static void handle(char *l)
@@ -378,6 +418,25 @@ static void handle(char *l)
 		break;
 	case 'M':
 		lv_label_set_text(st_fw, arg);
+		break;
+	case 'N':
+		lv_label_set_text(st_wifi, arg);
+		break;
+	case 'W':
+		if (!strcmp(arg, "begin")) {
+			lv_obj_clean(wifi_list);
+		} else if (strcmp(arg, "end")) {
+			int dbm, sec;
+			unsigned mhz;
+			int used = 0;
+			if (sscanf(arg, "%d %u %d %n", &dbm, &mhz, &sec, &used) >= 3 && used) {
+				char t[128];
+				snprintf(t, sizeof t, "%s\n%d dBm, %s GHz%s", arg + used, dbm, mhz > 4000 ? "5" : "2.4",
+					 sec ? ", secured" : ", open");
+				lv_obj_t *b = lv_list_add_button(wifi_list, LV_SYMBOL_WIFI, t);
+				lv_obj_set_style_text_font(b, &lv_font_montserrat_20, 0);
+			}
+		}
 		break;
 	case 'A':
 		sscanf(arg, "%d %d", &tmaxx, &tmaxy);
@@ -398,8 +457,8 @@ static void handle(char *l)
 			tx = x;
 			ty = y;
 			tdown = d;
-			if (d && lv_tabview_get_tab_active(tv) == 2)
-				touch_dot();
+			if (lv_tabview_get_tab_active(tv) == 2)
+				touch_dot(d);
 		}
 		break;
 	}

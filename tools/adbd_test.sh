@@ -20,4 +20,6 @@ check '$A push "$T/f" "$T/out/pushed" >/dev/null && cmp -s "$T/f" "$T/out/pushed
 check '$A pull "$T/out/pushed" "$T/pulled" >/dev/null && cmp -s "$T/f" "$T/pulled"' "adb pull"
 check '$A shell ls "$T/out" | grep -q pushed' "adb shell ls"
 check 'printf "echo \$((1+2))x\nexit\n" | $A shell | tr -d "\r" | grep -q "3x"' "interactive adb shell"
+# a real terminal (raw mode, Enter = CR): what `adb shell` from a PC does
+check 'python3 "$ROOT/tools/adb_tty_check.py" "127.0.0.1:$PORT"' "interactive adb shell in a terminal (echo, Enter, backspace)"
 echo "[adbd] all checks passed"

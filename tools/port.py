@@ -282,6 +282,9 @@ def main():
             # the device's screen: sbui (LVGL) shows the drivers, touch, keys
             run(["sh", os.path.join(ROOT, "tools/build-sbui.sh"), iarch])
             env["SBUI"] = os.path.join(ROOT, "build", iarch, "sbui")
+            if os.path.exists(os.path.join(ROOT, "boards", a.name, "firmware.txt")):
+                run(["sh", os.path.join(ROOT, "tools/fetch-firmware.sh"), a.name])
+                env["FIRMWARE"] = os.path.join(ROOT, "build", "firmware", a.name)
         run(["sh", os.path.join(ROOT, "tools/mkinitramfs.sh"), iarch], env=env)
         shutil.copy(os.path.join(ROOT, "build", iarch, "initramfs-drivers.cpio"), os.path.join(out, "initramfs.cpio"))
 

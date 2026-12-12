@@ -19,7 +19,9 @@
  *   coherent DMA        -> an uncached SBHW_DMA pool
  *   SCM / SMCCC calls   -> SBHW_SMC (Sunbeam passes on SiP calls only)
  */
+#include <dirent.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -31,6 +33,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <lkl.h>
@@ -366,9 +369,52 @@ static int mount_part(const char *dev, int i)
 	return 0;
 }
 
+/* Firmware that came with the image (Sunbeam's /lib/firmware) into
+ * Linux's /lib/firmware, where its loader looks first. */
+static int copy_tree(const char *from, const char *to)
+{
+	DIR *d = opendir(from);
+	if (!d)
+		return 0;
+	lkl_sys_mkdir(to, 0755);
+	int n = 0;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.')
+			continue;
+		char src[512], dst[512];
+		snprintf(src, sizeof src, "%s/%s", from, e->d_name);
+		snprintf(dst, sizeof dst, "%s/%s", to, e->d_name);
+		struct stat st;
+		if (stat(src, &st))
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			n += copy_tree(src, dst);
+			continue;
+		}
+		int in = open(src, O_RDONLY), out = lkl_sys_open(dst, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
+		char buf[65536];
+		ssize_t r;
+		while (in >= 0 && out >= 0 && (r = read(in, buf, sizeof buf)) > 0)
+			lkl_sys_write(out, buf, (unsigned long)r);
+		if (in >= 0)
+			close(in);
+		if (out >= 0) {
+			lkl_sys_close(out);
+			n++;
+		}
+	}
+	closedir(d);
+	return n;
+}
+
 static void *firmware_thread(void *unused)
 {
 	(void)unused;
+	lkl_sys_mkdir("/lib", 0755);
+	int bundled = copy_tree("/lib/firmware", "/lib/firmware");
+	if (bundled)
+		printf("linuxdrv: firmware: %d files from the image\n", bundled);
 	int mounted = 0, seen = 0;
 	char names[256] = "";
 	for (int t = 0; t < 25 && !mounted; t++) {
@@ -626,6 +672,7 @@ void dthost_watch_input(int seconds)
 	pthread_create(&t, NULL, firmware_thread, NULL);
 	pthread_detach(t);
 	adbd_start();
+	wifi_start();
 	int fds[16];
 	for (int i = 0; i < 16; i++)
 		fds[i] = -1;
@@ -633,16 +680,27 @@ void dthost_watch_input(int seconds)
 	if (seconds > 0)
 		printf("linuxdrv: watching input for %d s\n", seconds);
 	int x = -1, y = -1, down = 0, moved = 0;
-	for (long t = 0; seconds <= 0 || t < seconds * 100L; t++) {
-		if (t % 500 == 499 && t < 30000) {
+	struct timespec t0, now;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	long next_scan = 2000, next_irqlog = 5000, next_report = 20000;
+	for (;;) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+		if (seconds > 0 && ms >= seconds * 1000L)
+			break;
+		if (ms >= next_irqlog && ms < 300000) {
 			log_interrupts(0);
 			log_host_irqs();
+			next_irqlog += 5000;
 		}
-		if (t % 200 == 199) {
+		if (ms >= next_scan) {
 			int before = n;
 			n = open_new_inputs(fds, n);
-			if (n != before || t % 2000 == 1999)
+			if (n != before || ms >= next_report) {
 				dthost_report();
+				next_report = ms + 20000;
+			}
+			next_scan += 2000;
 		}
 		for (int i = 0; i < 16; i++) {
 			struct lkl_input_event ev;
@@ -676,6 +734,19 @@ void dthost_watch_input(int seconds)
 				}
 			}
 		}
-		usleep(10000);
+		/* wait inside Linux: an event wakes this at once */
+		struct lkl_pollfd pf[16];
+		int np = 0;
+		for (int i = 0; i < 16; i++)
+			if (fds[i] >= 0) {
+				pf[np].fd = fds[i];
+				pf[np].events = 1; /* POLLIN */
+				pf[np].revents = 0;
+				np++;
+			}
+		if (np)
+			lkl_sys_poll(pf, np, 250);
+		else
+			usleep(250000);
 	}
 }

@@ -92,6 +92,6 @@ if [ -n "${SBPORT_OVERLAY:-}" ]; then
     done
 fi
 make -C tools/lkl CROSS_COMPILE="$CROSS" -j"$(nproc)" "$src/tools/lkl/lib/lkl.o" "$src/tools/lkl/liblkl.a" >"$out.log" 2>&1 || { tail -30 "$out.log"; exit 1; }
-"${CROSS}gcc" -static -O2 -Wall -Wno-format-truncation -Wno-unused-result -I tools/lkl/include -o "$out" "$here/linuxdrv.c" "$here/dthost.c" "$here/adbd.c" tools/lkl/liblkl.a -lpthread -lrt
+"${CROSS}gcc" -static -O2 -Wall -Wno-format-truncation -Wno-unused-result -I tools/lkl/include -o "$out" "$here/linuxdrv.c" "$here/dthost.c" "$here/adbd.c" "$here/wifi.c" tools/lkl/liblkl.a -lpthread -lrt
 "${CROSS}strip" "$out"
 echo "linuxdrv: $out ($(du -h "$out" | cut -f1))"

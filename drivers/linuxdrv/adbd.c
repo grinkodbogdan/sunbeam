@@ -100,6 +100,75 @@ static long read_exact(void *buf, size_t n)
 	return 0;
 }
 
+/* ---- a terminal for interactive shells ----
+ * There are no pseudo-terminals: the shell reads a pipe. The PC's adb (or
+ * serial terminal) is in raw mode, so this does what a tty's line
+ * discipline would: echo, Enter as a newline, backspace, Ctrl-C/Ctrl-D,
+ * and newlines as CR LF on the way out. */
+struct term {
+	char line[1024];
+	size_t n;
+	pid_t pid; /* the shell: its process group gets Ctrl-C */
+};
+
+/* Input from the PC: complete lines go to the shell (fd), echo to
+ * `echo(ctx, bytes, n)`. Returns 1 at end of input (Ctrl-D on an empty
+ * line). */
+static int term_input(struct term *t, int fd, const uint8_t *in, size_t len,
+		      void (*echo)(void *, const char *, size_t), void *ctx)
+{
+	for (size_t i = 0; i < len; i++) {
+		uint8_t c = in[i];
+		if (c == '\r' || c == '\n') {
+			if (c == '\n' && i > 0 && in[i - 1] == '\r')
+				continue;
+			echo(ctx, "\n", 1);
+			t->line[t->n++] = '\n';
+			if (write(fd, t->line, t->n) < 0)
+				return 1;
+			t->n = 0;
+		} else if (c == 0x7f || c == 0x08) {
+			if (t->n) {
+				t->n--;
+				echo(ctx, "\b \b", 3);
+			}
+		} else if (c == 0x03) {
+			t->n = 0;
+			echo(ctx, "^C\n", 3);
+			if (t->pid > 0)
+				kill(-t->pid, SIGINT);
+			if (write(fd, "\n", 1) < 0)
+				return 1;
+		} else if (c == 0x04) {
+			if (!t->n)
+				return 1;
+		} else if (c == 0x15) { /* Ctrl-U */
+			while (t->n) {
+				t->n--;
+				echo(ctx, "\b \b", 3);
+			}
+		} else if (c >= 0x20 || c == '\t') {
+			if (t->n < sizeof t->line - 2) {
+				t->line[t->n++] = (char)c;
+				echo(ctx, (const char *)&c, 1);
+			}
+		}
+	}
+	return 0;
+}
+
+/* Output to the PC: LF -> CR LF. `out` must hold 2 * n bytes. */
+static size_t term_output(const char *in, size_t n, char *out)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (in[i] == '\n')
+			out[o++] = '\r';
+		out[o++] = in[i];
+	}
+	return o;
+}
+
 /* ---- streams ---- */
 
 #define MAX_STREAMS 16
@@ -118,6 +187,9 @@ struct stream {
 	 * stream's own (replies wait for the host's acknowledgements, which
 	 * the protocol thread reads) */
 	int sync;
+	int tty; /* interactive shell: a terminal is emulated */
+	struct term term;
+	int echo[2]; /* echo of typed input, sent by the reader thread */
 	pthread_mutex_t bm;
 	pthread_cond_t bc;
 	uint8_t *buf, *wbuf; /* arrived; being served */
@@ -193,16 +265,33 @@ static void stream_close(struct stream *s, int tell_host)
 static void *shell_reader(void *p)
 {
 	struct stream *s = p;
-	char buf[16384];
+	char buf[512], cooked[2 * sizeof buf];
 	for (;;) {
-		ssize_t n = read(s->from_child, buf, sizeof buf);
-		if (n <= 0)
-			break;
-		if (stream_write(s, buf, (size_t)n) < 0)
+		int src = s->from_child;
+		if (s->tty) {
+			struct pollfd pf[2] = { { s->from_child, POLLIN, 0 }, { s->echo[0], POLLIN, 0 } };
+			if (poll(pf, 2, -1) < 0)
+				continue;
+			/* the echo first, then what the shell said */
+			src = (pf[1].revents & POLLIN) ? s->echo[0] : s->from_child;
+		}
+		ssize_t n = read(src, buf, sizeof buf);
+		if (n <= 0) {
+			if (src == s->from_child)
+				break;
+			continue;
+		}
+		int r = s->tty ? stream_write(s, cooked, term_output(buf, (size_t)n, cooked))
+			       : stream_write(s, buf, (size_t)n);
+		if (r < 0)
 			break;
 	}
 	close(s->from_child);
 	s->from_child = -1;
+	if (s->tty) {
+		close(s->echo[0]);
+		close(s->echo[1]);
+	}
 	if (s->pid > 0)
 		waitpid(s->pid, NULL, 0);
 	s->pid = 0;
@@ -243,6 +332,7 @@ static int start_shell(struct stream *s, const char *cmd)
 		return -1;
 	}
 	s->pid = pid;
+	s->term.pid = pid;
 	s->to_child = in[1];
 	s->from_child = out[0];
 	return pthread_create(&s->th, NULL, shell_reader, s) ? -1 : (pthread_detach(s->th), 0);
@@ -483,6 +573,9 @@ static void on_open(uint32_t remote, const char *svc)
 	if (!strncmp(svc, "shell", 5) || !strncmp(svc, "exec:", 5)) {
 		const char *cmd = strchr(svc, ':');
 		send_msg(A_OKAY, s->local, remote, NULL, 0);
+		s->tty = (!cmd || !cmd[1]) && pipe(s->echo) == 0;
+		if (s->tty)
+			fcntl(s->echo[1], F_SETFL, O_NONBLOCK);
 		if (start_shell(s, cmd ? cmd + 1 : "") < 0)
 			stream_close(s, 1), s->used = 0;
 	} else if (!strncmp(svc, "sync:", 5)) {
@@ -498,6 +591,13 @@ static void on_open(uint32_t remote, const char *svc)
 	} else {
 		send_msg(A_CLSE, 0, remote, NULL, 0);
 		s->used = 0;
+	}
+}
+
+static void echo_pipe(void *fd, const char *b, size_t n)
+{
+	if (write(*(int *)fd, b, n) < 0) {
+		/* echo dropped if the reader is behind */
 	}
 }
 
@@ -519,6 +619,11 @@ static void on_write(struct stream *s, const uint8_t *data, uint32_t len)
 		s->len += len;
 		pthread_cond_signal(&s->bc);
 		pthread_mutex_unlock(&s->bm);
+	} else if (s->to_child >= 0 && s->tty) {
+		if (term_input(&s->term, s->to_child, data, len, echo_pipe, &s->echo[1])) {
+			close(s->to_child);
+			s->to_child = -1;
+		}
 	} else if (s->to_child >= 0) {
 		write(s->to_child, data, len);
 	}
@@ -675,6 +780,16 @@ static void *ep0_thread(void *p)
 static int acm_tty = -1;
 static int con_in = -1, con_out = -1;
 
+static struct term acm_term;
+
+static void echo_acm(void *unused, const char *b, size_t n)
+{
+	(void)unused;
+	char c[16];
+	size_t m = term_output(b, n < 8 ? n : 8, c);
+	lkl_sys_write(acm_tty, c, m);
+}
+
 /* The serial console: /dev/ttyGS0 <-> a shell. */
 static void *acm_thread(void *unused)
 {
@@ -687,7 +802,7 @@ static void *acm_thread(void *unused)
 				continue;
 			}
 		}
-		if (con_in < 0) {
+		if (con_in == -1) {
 			int in[2], out[2];
 			if (pipe(in) || pipe(out)) {
 				sleep(1);
@@ -707,19 +822,26 @@ static void *acm_thread(void *unused)
 			}
 			close(in[0]);
 			close(out[1]);
+			acm_term.pid = pid;
+			acm_term.n = 0;
 			con_in = in[1];
 			con_out = out[0];
 			fcntl(con_out, F_SETFL, fcntl(con_out, F_GETFL) | O_NONBLOCK);
 		}
 		char buf[1024];
 		long n = lkl_sys_read(acm_tty, buf, sizeof buf);
-		if (n > 0)
-			write(con_in, buf, (size_t)n);
-		ssize_t m = read(con_out, buf, sizeof buf);
-		if (m > 0)
-			lkl_sys_write(acm_tty, buf, m);
-		else if (m == 0) {
+		if (n > 0 && con_in >= 0 && term_input(&acm_term, con_in, (uint8_t *)buf, (size_t)n, echo_acm, NULL)) {
 			close(con_in);
+			con_in = -2; /* Ctrl-D: the shell sees the end, exits, and a new one starts */
+		}
+		ssize_t m = read(con_out, buf, 512);
+		if (m > 0) {
+			char cooked[1024];
+			lkl_sys_write(acm_tty, cooked, (long)term_output(buf, (size_t)m, cooked));
+		}
+		else if (m == 0) {
+			if (con_in >= 0)
+				close(con_in);
 			close(con_out);
 			con_in = con_out = -1;
 			waitpid(-1, NULL, WNOHANG);

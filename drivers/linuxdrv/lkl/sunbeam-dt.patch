@@ -326,15 +326,22 @@ index 003ca5a75..03ff7b897 100644
  ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
  LKL_ENTRY_POINTS += \
 diff --git a/arch/lkl/drivers/pci.c b/arch/lkl/drivers/pci.c
-index f4e969fb8..e4111b19f 100644
+index f4e969fb8..83feaf440 100644
 --- a/arch/lkl/drivers/pci.c
 +++ b/arch/lkl/drivers/pci.c
-@@ -195,6 +195,12 @@ static int __init setup_pci_device(char *str)
+@@ -195,6 +195,19 @@ static int __init setup_pci_device(char *str)
  
  early_param("lkl_pci", setup_pci_device);
  
 +int pcibios_device_add(struct pci_dev *dev)
 +{
++	struct pci_host_bridge *b = pci_find_host_bridge(dev->bus);
++
++	/* Behind a device-tree host controller (a Sunbeam driver host
++	 * driving the board's PCIe): physical addresses, dma-direct. Only
++	 * the host's VFIO bridge needs the host's DMA ops. */
++	if (b && b->dev.parent && b->dev.parent->of_node)
++		return 0;
 +	set_dma_ops(&dev->dev, &lkl_dma_ops);
 +	return 0;
 +}

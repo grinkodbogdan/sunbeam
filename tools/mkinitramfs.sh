@@ -176,6 +176,11 @@ fi
 if [ -n "${LINUXDRV:-}" ]; then
     cp "$LINUXDRV" "$STAGE/bin/linuxdrv"
     [ -n "${SBUI:-}" ] && cp "$SBUI" "$STAGE/bin/sbui"
+    # firmware the device does not carry (tools/fetch-firmware.sh)
+    if [ -n "${FIRMWARE:-}" ] && [ -d "$FIRMWARE" ]; then
+        mkdir -p "$STAGE/lib/firmware"
+        cp -r "$FIRMWARE"/. "$STAGE/lib/firmware/"
+    fi
     for app in reboot poweroff mount umount dd; do ln -sf busybox "$STAGE/bin/$app"; done
     OUT="$ROOT/build/$ARCH/initramfs-drivers.cpio"
 fi
