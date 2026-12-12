@@ -132,14 +132,30 @@ extern "C" fn sbf_a64_trap(kind: u64, f: &mut Frame) {
             user::preempt_from_user();
             return;
         }
-        8 | 10 | 11 => {
-            // synchronous exception (SVC, fault), FIQ or SError from EL0
+        8 => {
+            // synchronous exception (SVC, fault) from EL0
             let (esr, far): (u64, u64);
             // SAFETY: reading the syndrome/fault-address registers has no side effects.
             unsafe { asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) esr, out(reg) far) };
             trap::exit();
-            let reason = if kind == 8 && esr >> 26 == 0x15 { user::REASON_SYSCALL } else { user::REASON_EXCEPTION };
+            let reason = if esr >> 26 == 0x15 { user::REASON_SYSCALL } else { user::REASON_EXCEPTION };
             user::exit_to_kernel(&f.words(), esr, far, reason)
+        }
+        10 | 11 => {
+            // asynchronous FIQ or SError taken from EL0 (e.g. bus/XPU abort on a probed MMIO read):
+            // log and mask/continue rather than killing user processes with SIGSEGV.
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            let esr: u64;
+            // SAFETY: reading the syndrome register has no side effects.
+            unsafe { asm!("mrs {}, esr_el1", out(reg) esr) };
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::kprintln!("[sbf] async abort vec={} esr={:#x} at user pc={:#x} (ignored)", kind, esr, f.elr);
+            }
+            if kind == 10 {
+                f.spsr |= 1 << 6;
+            }
+            trap::exit();
+            return;
         }
         4 => {
             let esr: u64;

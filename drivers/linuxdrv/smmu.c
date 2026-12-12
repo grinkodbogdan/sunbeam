@@ -1,26 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * IOMMUs (ARM SMMU v1/v2) in front of devices a driver host drives.
+ * IOMMUs (ARM SMMU v1/v2) in front of unmanaged devices (e.g. PCIe Wi-Fi)
+ * marked with "sunbeam,fault-bypass" in the device tree.
  *
- * A library kernel has no MMU, so Linux's IOMMU drivers cannot run in it,
- * yet a device whose stream the boot firmware routes to a context bank
- * with nothing mapped (or does not match at all, with unmatched streams
- * faulting) cannot reach memory. The driver host's DMA uses physical
- * addresses, so such a stream only needs to be let through untranslated.
- *
- * For each SMMU the device tree marks with "sunbeam,fault-bypass", once
- * the device named by "sunbeam,after-bound" has a driver (its clocks and
- * power are then on: reading an unclocked SMMU stalls the CPU), this
- * watches the SMMU's faults and, for the faulting stream only:
- *  - a context-bank fault: the matching stream-match entries go to bypass;
- *  - an unidentified stream: a new exact entry (never a full mask: this
- *    family drops it and resets) to bypass, or, where bypass is refused,
- *    to the last context bank with translation off (Linux's Qualcomm
- *    quirk).
- * Then the PCI devices (not bridges) are removed and rescanned, so their
- * drivers start again with DMA working (a driver may stay bound after
- * its DMA failed). Learned on the Xiaomi Mi 5 by the
- * DragonFly port (wec7-c2, sys/dev/qcom/pcie_msm8996.c).
+ * Once the device named by "sunbeam,after-bound" has a driver (so clocks and
+ * power domains are on), this proactively puts pre-existing stream entries
+ * into bypass (using Qualcomm's identity context bank quirk when firmware
+ * turns S2CR_BYPASS writes into S2CR_FAULT), clears USFCFG where allowed,
+ * watches for any remaining global or context-bank faults (ICF/USF/SMCF/CB),
+ * and rescans PCI endpoints so drivers start cleanly with DMA working.
  */
 #include <dirent.h>
 #include <pthread.h>
@@ -34,22 +22,28 @@
 #include "dthost.h"
 
 #define SCR0 0x000
+#define NSCR0 0x400
 #define SIDR0 0x020
 #define SIDR1 0x024
 #define SGFSR 0x048
+#define NSGFSR 0x448
 #define SGFSYNR1 0x054
+#define NSGFSYNR1 0x454
 #define SMR(n) (0x800 + 4 * (n))
 #define S2CR(n) (0xc00 + 4 * (n))
 #define CB_SCTLR 0x000
 #define CB_FSR 0x058
+#define S2CR_TYPE_MASK (3u << 16)
 #define S2CR_BYPASS (1u << 16)
 
 struct smmu {
-	char node[256];  /* /sysfs/firmware/devicetree/base/... */
-	char after[64];  /* platform device that must be bound first */
+	char node[256];
+	char after[64];
 	uint64_t pa, len;
 	volatile uint8_t *r;
-	int ready;
+	uint32_t pg, nsmr, ncb;
+	uint64_t cb0;
+	int ready, bypass_quirk, bypass_cb;
 };
 
 static struct smmu smmus[8];
@@ -86,8 +80,6 @@ static void find(const char *dir, int depth)
 		snprintf(p, sizeof p, "%s/reg", dir);
 		long n = get(p, reg, sizeof reg);
 		if (n >= 8) {
-			/* #address-cells 1 or 2 under soc: take the last 4 or 8
-			 * bytes before the size; reg is big-endian */
 			uint64_t pa = 0, len = 0;
 			int cells = n >= 16 ? 2 : 1;
 			for (int i = 0; i < 4 * cells; i++)
@@ -114,7 +106,7 @@ static void find(const char *dir, int depth)
 		for (long o = 0; o < len;) {
 			struct lkl_linux_dirent64 *de = (void *)(buf + o);
 			o += de->d_reclen;
-			if (de->d_type == 4 /* DT_DIR */ && de->d_name[0] != '.') {
+			if (de->d_type == 4 && de->d_name[0] != '.') {
 				char sub[512];
 				snprintf(sub, sizeof sub, "%s/%s", dir, de->d_name);
 				find(sub, depth + 1);
@@ -132,8 +124,6 @@ static void put(const char *path, const char *v)
 	}
 }
 
-/* PCI devices: removed and found again, so their drivers start again
- * (now that their DMA gets through). */
 static void reprobe_pci(void)
 {
 	int d = lkl_sys_open("/sysfs/bus/pci/devices", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
@@ -151,7 +141,7 @@ static void reprobe_pci(void)
 				continue;
 			snprintf(p, sizeof p, "/sysfs/bus/pci/devices/%s/class", de->d_name);
 			get(p, cls, sizeof cls - 1);
-			if (!strncmp(cls, "0x0604", 6)) /* bridges stay */
+			if (!strncmp(cls, "0x0604", 6))
 				continue;
 			snprintf(p, sizeof p, "/sysfs/bus/pci/devices/%s/remove", de->d_name);
 			put(p, "1");
@@ -160,68 +150,156 @@ static void reprobe_pci(void)
 		}
 	lkl_sys_close(d);
 	if (removed) {
-		sleep(1);
+		usleep(200000);
 		put("/sysfs/bus/pci/rescan", "1");
 	}
 }
 
-static int fix(struct smmu *s)
+static int is_entry_bypassed(struct smmu *s, uint32_t i)
+{
+	uint32_t v = rd(s, S2CR(i));
+	if (!s->bypass_quirk)
+		return (v & S2CR_TYPE_MASK) == S2CR_BYPASS;
+	return (v & S2CR_TYPE_MASK) == 0 && (v & 0xff) == (uint32_t)s->bypass_cb;
+}
+
+static void set_entry_bypass(struct smmu *s, uint32_t i)
+{
+	if (!s->bypass_quirk) {
+		wr(s, S2CR(i), S2CR_BYPASS);
+		if ((rd(s, S2CR(i)) & S2CR_TYPE_MASK) == S2CR_BYPASS)
+			return;
+		if (s->bypass_cb >= 0)
+			s->bypass_quirk = 1;
+	}
+	if (s->bypass_cb >= 0)
+		wr(s, S2CR(i), (uint32_t)s->bypass_cb);
+}
+
+static int init_smmu(struct smmu *s)
 {
 	uint32_t idr0 = rd(s, SIDR0), idr1 = rd(s, SIDR1);
-	uint32_t pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
+	s->pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
 	uint32_t npage = 1u << (((idr1 >> 28) & 7) + 1);
-	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff;
-	uint64_t cb0 = (uint64_t)npage * pg;
-	int changed = 0;
+	s->nsmr = idr0 & 0xff;
+	if (s->nsmr > 128)
+		s->nsmr = 128;
+	s->ncb = idr1 & 0xff;
+	s->cb0 = (uint64_t)npage * s->pg;
+	s->bypass_cb = -1;
+	if (s->ncb && s->cb0 + (uint64_t)s->ncb * s->pg <= s->len) {
+		s->bypass_cb = (int)(s->ncb - 1);
+		wr(s, (uint32_t)(s->cb0 + (uint64_t)s->bypass_cb * s->pg) + CB_SCTLR, 0);
+		wr(s, s->pg + 4u * (uint32_t)s->bypass_cb, 1u << 16); /* CBAR: S1 trans (off), S2 bypass */
+	}
+	/* Probe Qualcomm S2CR_BYPASS -> FAULT quirk on the last SMR slot if free */
+	if (s->nsmr > 0) {
+		uint32_t probe_idx = s->nsmr - 1;
+		uint32_t orig_s2cr = rd(s, S2CR(probe_idx));
+		wr(s, S2CR(probe_idx), S2CR_BYPASS);
+		if ((rd(s, S2CR(probe_idx)) & S2CR_TYPE_MASK) != S2CR_BYPASS && s->bypass_cb >= 0)
+			s->bypass_quirk = 1;
+		wr(s, S2CR(probe_idx), orig_s2cr);
+	}
+	printf("linuxdrv: smmu %#llx: watching (scr0 %#x, %u smrs, %u cbs, cb0 %#llx, quirk %d cb %d)\n",
+	       (unsigned long long)s->pa, rd(s, SCR0), s->nsmr, s->ncb, (unsigned long long)s->cb0,
+	       s->bypass_quirk, s->bypass_cb);
 
-	for (uint32_t n = 0; n < ncb && n < 64 && cb0 + (n + 1) * pg <= s->len; n++) {
-		uint32_t fsr = rd(s, (uint32_t)(cb0 + n * pg) + CB_FSR);
+	int changed = 0;
+	/* Proactively bypass every pre-existing valid SMR entry so PCIe DMA works at once. */
+	for (uint32_t i = 0; i < s->nsmr; i++) {
+		uint32_t smr = rd(s, SMR(i));
+		if (!(smr & (1u << 31)))
+			continue;
+		if (!is_entry_bypassed(s, i)) {
+			set_entry_bypass(s, i);
+			printf("linuxdrv: smmu %#llx: pre-existing smr[%u]=%#x -> s2cr %#x\n",
+			       (unsigned long long)s->pa, i, smr, rd(s, S2CR(i)));
+			changed++;
+		}
+	}
+	/* Clear USFCFG (bit 10) if writable so unidentified streams pass through too. */
+	uint32_t scr0 = rd(s, SCR0);
+	if (scr0 & (1u << 10))
+		wr(s, SCR0, scr0 & ~(1u << 10));
+	uint32_t nscr0 = rd(s, NSCR0);
+	if (nscr0 & (1u << 10))
+		wr(s, NSCR0, nscr0 & ~(1u << 10));
+	return changed;
+}
+
+static int handle_gfsr(struct smmu *s, uint32_t gfsr_off, uint32_t synr1_off)
+{
+	uint32_t gfsr = rd(s, gfsr_off);
+	if (!gfsr)
+		return 0;
+	uint32_t sid = rd(s, synr1_off) & 0x7fff;
+	int changed = 0;
+	printf("linuxdrv: smmu %#llx: gfsr(%#x)=%#x stream %#x\n",
+	       (unsigned long long)s->pa, gfsr_off, gfsr, sid);
+	int matched = 0;
+	for (uint32_t i = 0; i < s->nsmr; i++) {
+		uint32_t smr = rd(s, SMR(i));
+		if (!(smr & (1u << 31)))
+			continue;
+		if (((smr ^ sid) & ~((smr >> 16) & 0x7fff) & 0x7fff) == 0) {
+			matched = 1;
+			if (!is_entry_bypassed(s, i)) {
+				set_entry_bypass(s, i);
+				printf("linuxdrv: smmu %#llx: stream %#x (entry %u) -> s2cr %#x\n",
+				       (unsigned long long)s->pa, sid, i, rd(s, S2CR(i)));
+				changed++;
+			}
+		}
+	}
+	if (!matched) {
+		for (uint32_t i = 0; i < s->nsmr; i++) {
+			if (!(rd(s, SMR(i)) & (1u << 31))) {
+				set_entry_bypass(s, i);
+				wr(s, SMR(i), (1u << 31) | sid);
+				printf("linuxdrv: smmu %#llx: new stream %#x -> entry %u (s2cr %#x)\n",
+				       (unsigned long long)s->pa, sid, i, rd(s, S2CR(i)));
+				changed++;
+				break;
+			}
+		}
+	}
+	wr(s, gfsr_off, gfsr);
+	return changed;
+}
+
+static int fix(struct smmu *s)
+{
+	int changed = 0;
+	for (uint32_t n = 0; n < s->ncb && n < 64 && s->cb0 + (uint64_t)(n + 1) * s->pg <= s->len; n++) {
+		uint32_t fsr = rd(s, (uint32_t)(s->cb0 + (uint64_t)n * s->pg) + CB_FSR);
 		if (!fsr)
 			continue;
-		uint32_t sid = rd(s, pg + 0x400 + 4 * n) & 0xffff; /* CBFRSYNRA */
-		printf("linuxdrv: smmu %#llx: context bank %u fault %#x, stream %#x\n", (unsigned long long)s->pa, n,
-		       fsr, sid);
-		for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+		uint32_t sid = rd(s, s->pg + 0x400 + 4 * n) & 0xffff;
+		printf("linuxdrv: smmu %#llx: context bank %u fault %#x, stream %#x\n",
+		       (unsigned long long)s->pa, n, fsr, sid);
+		for (uint32_t i = 0; i < s->nsmr; i++) {
 			uint32_t smr = rd(s, SMR(i));
 			if (!(smr & (1u << 31)) || ((smr ^ sid) & ~((smr >> 16) & 0x7fff) & 0x7fff))
 				continue;
-			if ((rd(s, S2CR(i)) & (3u << 16)) == S2CR_BYPASS)
-				continue;
-			wr(s, S2CR(i), S2CR_BYPASS);
-			printf("linuxdrv: smmu %#llx: stream %#x (entry %u) passes untranslated\n",
-			       (unsigned long long)s->pa, sid, i);
-			changed++;
-		}
-		wr(s, (uint32_t)(cb0 + n * pg) + CB_FSR, fsr);
-	}
-
-	uint32_t gfsr = rd(s, SGFSR);
-	if (gfsr & 2) { /* unidentified stream */
-		uint32_t sid = rd(s, SGFSYNR1) & 0x7fff, i;
-		for (i = 0; i < nsmr && i < 128; i++)
-			if (!(rd(s, SMR(i)) & (1u << 31)))
-				break;
-		if (i < nsmr && i < 128) {
-			wr(s, S2CR(i), S2CR_BYPASS);
-			wr(s, SMR(i), (1u << 31) | sid);
-			if ((rd(s, S2CR(i)) & (3u << 16)) != S2CR_BYPASS && ncb && cb0 + ncb * pg <= s->len) {
-				uint32_t cb = ncb - 1;
-				wr(s, (uint32_t)(cb0 + cb * pg) + CB_SCTLR, 0); /* translation off */
-				wr(s, pg + 4 * cb, 1u << 16);                   /* CBAR: S1, S2 bypass */
-				wr(s, S2CR(i), cb);
+			if (!is_entry_bypassed(s, i)) {
+				set_entry_bypass(s, i);
+				printf("linuxdrv: smmu %#llx: stream %#x (entry %u) -> s2cr %#x\n",
+				       (unsigned long long)s->pa, sid, i, rd(s, S2CR(i)));
+				changed++;
 			}
-			printf("linuxdrv: smmu %#llx: new stream %#x -> entry %u, untranslated (s2cr %#x)\n",
-			       (unsigned long long)s->pa, sid, i, rd(s, S2CR(i)));
-			changed++;
 		}
-		wr(s, SGFSR, gfsr);
+		wr(s, (uint32_t)(s->cb0 + (uint64_t)n * s->pg) + CB_FSR, fsr);
 	}
+	changed += handle_gfsr(s, SGFSR, SGFSYNR1);
+	changed += handle_gfsr(s, NSGFSR, NSGFSYNR1);
 	return changed;
 }
 
 static void *smmu_thread(void *unused)
 {
 	(void)unused;
+	int fast = 150; /* 15 s at 100 ms */
 	for (;;) {
 		int changed = 0;
 		for (int k = 0; k < nsmmu; k++) {
@@ -235,14 +313,18 @@ static void *smmu_thread(void *unused)
 				if (!s->r)
 					continue;
 				s->ready = 1;
-				printf("linuxdrv: smmu %#llx: watching (scr0 %#x, %u stream entries)\n",
-				       (unsigned long long)s->pa, rd(s, SCR0), rd(s, SIDR0) & 0xff);
+				changed += init_smmu(s);
 			}
 			changed += fix(s);
 		}
 		if (changed)
 			reprobe_pci();
-		sleep(1);
+		if (fast > 0) {
+			fast--;
+			usleep(100000);
+		} else {
+			sleep(1);
+		}
 	}
 	return NULL;
 }
@@ -257,11 +339,6 @@ void smmu_start(void)
 	pthread_detach(t);
 }
 
-/* DesignWare PCIe controllers: the link's state machine (LTSSM) as the
- * controller reports it, for the device list: 0x11 is L0 (link up),
- * 0x00-0x01 detect (nothing answers: the endpoint has no power or no
- * clock), 0x02-0x06 polling/configuration (it answers but does not
- * train). */
 int dwpcie_state(char *out, size_t n)
 {
 	int d = lkl_sys_open("/sysfs/bus/platform/devices", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
@@ -287,8 +364,6 @@ int dwpcie_state(char *out, size_t n)
 			}
 			if (idx < 0)
 				continue;
-			/* only a bound controller has its clocks on (an unclocked
-			 * read stalls the CPU) */
 			snprintf(p, sizeof p, "/sysfs/bus/platform/devices/%s/driver", de->d_name);
 			if (lkl_sys_access(p, 0) != 0)
 				continue;

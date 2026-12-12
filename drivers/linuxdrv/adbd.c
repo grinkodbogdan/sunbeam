@@ -604,7 +604,12 @@ static void on_open(uint32_t remote, const char *svc)
 		pthread_create(&t, NULL, sync_thread, s);
 		pthread_detach(t);
 	} else if (!strncmp(svc, "reboot:", 7)) {
+		const char *mode = svc + 7;
 		send_msg(A_OKAY, s->local, remote, NULL, 0);
+		if (mode[0]) {
+			lkl_sys_reboot(0xfee1dead, 672274793, 0xa1b2c3d4, (void *)mode);
+			usleep(100000);
+		}
 		sync();
 		reboot(RB_AUTOBOOT);
 	} else {

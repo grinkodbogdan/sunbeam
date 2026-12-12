@@ -32,6 +32,7 @@ const SBHW_IRQ_FREE: usize = 0x4004_5304; // _IOW('S', 4, u32 intid)
 const SBHW_DMA: usize = 0xC018_5305; // _IOWR('S', 5, {u64 size, u32 flags, u32 _, u64 pa})
 const SBHW_SMC: usize = 0xC060_5306; // _IOWR('S', 6, {u64 in[8], u64 out[4]})
 const DMA_UNCACHED: u32 = 1;
+const DMA_MMAP_UNCACHED: u64 = 1 << 62;
 
 pub fn enabled() -> bool {
     sbf::platform::cmdline_has("hw=1")
@@ -176,8 +177,9 @@ impl Special for Hw {
             SBHW_SMC => {
                 let a = t.read_mem(arg, 64)?;
                 let args: [u64; 8] = core::array::from_fn(|i| u64_at(&a, 8 * i));
-                let r = sbf::hw::firmware_call(args).ok_or(EPERM)?;
+                let (r, r6) = sbf::hw::firmware_call(args).ok_or(EPERM)?;
                 let out: Vec<u8> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
+                t.write_mem(arg + 48, &r6.to_le_bytes())?;
                 t.write_mem(arg + 64, &out)?;
                 Ok(0)
             }
@@ -193,8 +195,10 @@ impl Special for Hw {
 
     /// mmap at a claimed window's physical address (or inside it).
     fn mmap(&self, off: u64, len: usize) -> Result<Mapping, Errno> {
+        let force_uncached = off & DMA_MMAP_UNCACHED != 0;
+        let off = off & !DMA_MMAP_UNCACHED;
         if let Some(b) = self.dma.lock().iter().find(|b| off >= b.phys() && off + len as u64 <= b.phys() + b.len() as u64) {
-            return Ok(Mapping::Dma { buf: b.clone(), offset: (off - b.phys()) as usize });
+            return Ok(Mapping::Dma { buf: b.clone(), offset: (off - b.phys()) as usize, uncached: b.uncached() || force_uncached });
         }
         let ws = self.windows.lock();
         let w = ws

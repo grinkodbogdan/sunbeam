@@ -18,8 +18,10 @@ if [ ! -f "$DT/.done" ]; then
     rm -rf "$DT"
     git clone -q --depth 1 --filter=blob:none --sparse -b msm8996-stable-6.12.y \
         https://gitlab.com/msm8996-mainline/linux.git "$DT"
-    git -C "$DT" sparse-checkout set arch/arm64/boot/dts/qcom include/dt-bindings include/uapi/linux scripts/dtc/include-prefixes
+    git -C "$DT" sparse-checkout set arch/arm64/boot/dts/qcom include/dt-bindings include/uapi/linux scripts/dtc/include-prefixes drivers/power/supply drivers/mfd include/soc/qcom
     touch "$DT/.done"
+elif [ ! -d "$DT/include/soc/qcom" ]; then
+    git -C "$DT" sparse-checkout add drivers/power/supply drivers/mfd include/soc/qcom
 fi
 Q=$DT/arch/arm64/boot/dts/qcom
 { cat "$Q/msm8996-xiaomi-gemini.dts"; echo '#include "sunbeam-mi5.dtsi"'; } > "$OUT/gemini.dts"
@@ -35,3 +37,9 @@ RAMDISK=${RAMDISK:-$ROOT/build/aarch64/initramfs.cpio}
 python3 "$ROOT/tools/mkbootimg.py" --kernel "$OUT/Image.gz-dtb" --ramdisk "$RAMDISK" \
     --base 0x80000000 --kernel-offset 0x8000 --ramdisk-offset 0x2a00000 --tags-offset 0x100 \
     --pagesize 4096 --cmdline "${CMDLINE:-}" -o "$OUT/boot.img"
+SZ=$(stat -c %s "$OUT/boot.img")
+echo "boot.img: $((SZ / 1024)) KiB ($SZ bytes) -> $OUT/boot.img"
+if [ "$SZ" -ge 37748736 ]; then
+    echo "build-mi5.sh: boot.img ($SZ bytes) exceeds 36 MiB LK limit!" >&2
+    exit 1
+fi

@@ -975,10 +975,10 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
                     vm.map_device(at, claim, *bar, *offset, len, perm.write).map_err(|_| EINVAL)?;
                     mm.add(at, at + len, Perm { write: perm.write, exec: false });
                 }
-                Mapping::Dma { buf, offset } => {
-                    vm.map_dma(at, buf, *offset, len, perm.write).map_err(|_| EINVAL)?;
+                Mapping::Dma { buf, offset, uncached } => {
+                    vm.map_dma(at, buf, *offset, len, perm.write, *uncached).map_err(|_| EINVAL)?;
                     #[cfg(target_arch = "aarch64")]
-                    if len >= 1 << 20 {
+                    if len >= 16 << 20 {
                         sbf::console::log_bytes(alloc::format!("[hw] DMA memory mapped at {:#x}\n", at).as_bytes());
                     }
                     mm.add(at, at + len, Perm { write: perm.write, exec: false });

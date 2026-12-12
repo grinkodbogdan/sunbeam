@@ -31,6 +31,7 @@ pub enum HwError {
 pub struct MmioClaim {
     base: u64,
     len: u64,
+    nomap: bool,
 }
 
 static CLAIMS: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
@@ -56,6 +57,12 @@ impl MmioClaim {
         (self.base, self.len)
     }
 
+    /// True if this window lies inside a firmware `no-map` DRAM carve-out
+    /// (normal non-cacheable memory, not Device-nGnRnE registers).
+    pub fn is_nomap(&self) -> bool {
+        self.nomap
+    }
+
     /// Physical address of `[off, off+len)` inside the window.
     pub(crate) fn window(&self, off: usize, len: usize) -> Option<u64> {
         let end = (off as u64).checked_add(len as u64)?;
@@ -77,11 +84,11 @@ pub fn claim_mmio(base: u64, len: u64) -> Result<Arc<MmioClaim>, HwError> {
         return Err(HwError::Range);
     }
     let r = (start, end - start);
-    let ok = platform::with(|b| {
+    let (ok, nomap) = platform::with(|b| {
         let in_ram = b.regions[..b.nregions].iter().any(|m| m.kind == MemKind::Usable && overlaps(r, (m.base, m.len)));
         let in_nomap = b.nomap[..b.nnomap].iter().any(|&(s, l)| r.0 >= s && r.0 + r.1 <= s + l);
         if in_ram && !in_nomap {
-            return false;
+            return (false, false);
         }
         // the interrupt controller (GIC distributor + redistributors / PLIC)
         let intc = b.intc.iter().filter(|&&a| a != 0).any(|&a| overlaps(r, (a, 0x20_0000)));
@@ -89,7 +96,7 @@ pub fn claim_mmio(base: u64, len: u64) -> Result<Arc<MmioClaim>, HwError> {
         let used = b.devices[..b.ndevices].iter().zip(&b.claimed[..b.ndevices]).any(|(d, &c)| {
             c && matches!(d.map(|d| d.regs), Some(platform::RegSpace::Mmio { base, len }) if overlaps(r, (base, len)))
         });
-        !(intc || ecam || used)
+        (!(intc || ecam || used), in_nomap)
     });
     if !ok {
         return Err(HwError::Kernel);
@@ -117,7 +124,7 @@ pub fn claim_mmio(base: u64, len: u64) -> Result<Arc<MmioClaim>, HwError> {
     for f in released {
         f();
     }
-    Ok(Arc::new(MmioClaim { base: r.0, len: r.1 }))
+    Ok(Arc::new(MmioClaim { base: r.0, len: r.1, nomap }))
 }
 
 /// An interrupt line forwarded to a driver host: masked when it fires,
@@ -230,7 +237,7 @@ pub fn alloc_dma(bytes: usize, uncached: bool) -> Option<Arc<DmaBuf>> {
 /// processors, secure buffers, GPU zap shaders). Only SMCCC calls to the
 /// SoC vendor's service ("SiP", owner 2) are passed on; the rest of the
 /// firmware (PSCI: CPUs, power off) stays the kernel's.
-pub fn firmware_call(a: [u64; 8]) -> Option<[u64; 4]> {
+pub fn firmware_call(a: [u64; 8]) -> Option<([u64; 4], u64)> {
     let owner = (a[0] >> 24) & 0x3F;
     if owner != 2 {
         return None;

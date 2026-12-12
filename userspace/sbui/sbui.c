@@ -73,6 +73,22 @@ static void touch_read(lv_indev_t *i, lv_indev_data_t *d)
 /* ---- widgets ---- */
 
 static lv_obj_t *tv, *st_host, *st_usb, *st_fw, *st_sum, *st_inputs, *dev_list, *st_wifi, *wifi_list;
+static lv_obj_t *st_gpu, *st_bt, *st_audio, *st_power, *hw_gpu_lbl, *hw_br_lbl;
+static lv_obj_t *wifi_modal, *wifi_modal_title, *wifi_pass_ta, *wifi_kb;
+static struct { char ssid[64]; int sec; } wifi_nets[64];
+static int nwifi_nets, led_state;
+static char wifi_sel_ssid[64];
+
+static void sbctl_send(const char *cmd)
+{
+	unlink("/tmp/sbctl.resp");
+	FILE *f = fopen("/tmp/sbctl.req.tmp", "w");
+	if (!f) return;
+	fputs(cmd, f);
+	fputc('\n', f);
+	fclose(f);
+	rename("/tmp/sbctl.req.tmp", "/tmp/sbctl.req");
+}
 static lv_obj_t *touch_area, *touch_label, *canvas, *clear_btn;
 static int last_x = -1, last_y = -1;
 static lv_obj_t *key_box[4], *key_last;
@@ -177,6 +193,85 @@ static void on_clear(lv_event_t *e)
 	last_x = -1;
 }
 
+static void on_wifi_rescan(lv_event_t *e)
+{
+	(void)e;
+	lv_label_set_text(st_wifi, "Wi-Fi: scanning...");
+	sbctl_send("wifi scan");
+}
+
+static void on_wifi_kb(lv_event_t *e)
+{
+	lv_event_code_t code = lv_event_get_code(e);
+	if (code == LV_EVENT_READY) {
+		const char *psk = lv_textarea_get_text(wifi_pass_ta);
+		char cmd[256];
+		snprintf(cmd, sizeof cmd, "wifi connect \"%s\" %s", wifi_sel_ssid, psk ? psk : "");
+		sbctl_send(cmd);
+		lv_obj_add_flag(wifi_modal, LV_OBJ_FLAG_HIDDEN);
+	} else if (code == LV_EVENT_CANCEL) {
+		lv_obj_add_flag(wifi_modal, LV_OBJ_FLAG_HIDDEN);
+	}
+}
+
+static void on_wifi_pick(lv_event_t *e)
+{
+	int idx = (int)(long)lv_event_get_user_data(e);
+	if (idx < 0 || idx >= nwifi_nets) return;
+	snprintf(wifi_sel_ssid, sizeof wifi_sel_ssid, "%s", wifi_nets[idx].ssid);
+	if (!wifi_nets[idx].sec) {
+		char cmd[128];
+		snprintf(cmd, sizeof cmd, "wifi connect \"%s\"", wifi_sel_ssid);
+		sbctl_send(cmd);
+		return;
+	}
+	lv_label_set_text_fmt(wifi_modal_title, "Password for %s", wifi_sel_ssid);
+	lv_textarea_set_text(wifi_pass_ta, "");
+	lv_obj_remove_flag(wifi_modal, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_move_foreground(wifi_modal);
+}
+
+static void on_gpu_bench(lv_event_t *e)
+{
+	(void)e;
+	if (hw_gpu_lbl) lv_label_set_text(hw_gpu_lbl, "Running 1088x1920 2D GPU benchmark...");
+	sbctl_send("gpu bench");
+}
+
+static void on_brightness(lv_event_t *e)
+{
+	int v = (int)lv_slider_get_value(lv_event_get_target(e));
+	if (hw_br_lbl) lv_label_set_text_fmt(hw_br_lbl, "Backlight: %d / 4095", v);
+	char cmd[48];
+	snprintf(cmd, sizeof cmd, "brightness %d", v);
+	sbctl_send(cmd);
+}
+
+static void on_vibrate(lv_event_t *e)
+{
+	(void)e;
+	sbctl_send("vibrate 150");
+}
+
+static void on_led_toggle(lv_event_t *e)
+{
+	(void)e;
+	led_state = !led_state;
+	sbctl_send(led_state ? "led 255" : "led 0");
+}
+
+static void on_audio_beep(lv_event_t *e)
+{
+	(void)e;
+	sbctl_send("audio beep");
+}
+
+static void on_fastboot(lv_event_t *e)
+{
+	(void)e;
+	sbctl_send("reboot bootloader");
+}
+
 static void build_ui(void)
 {
 	lv_obj_t *scr = lv_screen_active();
@@ -195,8 +290,16 @@ static void build_ui(void)
 	lv_obj_set_style_text_font(st_sum, &lv_font_montserrat_48, 0);
 	c = card(t, "USB");
 	st_usb = line(c, "Waiting for the USB controller...");
+	c = card(t, "GPU");
+	st_gpu = line(c, "Waiting for DRM GPU...");
 	c = card(t, "WI-FI");
 	st_wifi = line(c, "Waiting for a Wi-Fi driver...");
+	c = card(t, "BLUETOOTH");
+	st_bt = line(c, "Waiting for Bluetooth...");
+	c = card(t, "AUDIO & DSP");
+	st_audio = line(c, "Waiting for DSP / Audio...");
+	c = card(t, "POWER & THERMAL");
+	st_power = line(c, "Waiting for power sensors...");
 	c = card(t, "FIRMWARE");
 	st_fw = line(c, "Waiting for storage...");
 	c = card(t, "INPUT");
@@ -304,16 +407,56 @@ static void build_ui(void)
 	/* Wi-Fi */
 	t = lv_tabview_add_tab(tv, LV_SYMBOL_WIFI "\nWi-Fi");
 	column(t);
+	button(t, LV_SYMBOL_REFRESH "  Rescan Wi-Fi", lv_palette_main(LV_PALETTE_TEAL), on_wifi_rescan, 0);
 	wifi_list = lv_list_create(t);
 	lv_obj_set_size(wifi_list, LV_PCT(100), LV_SIZE_CONTENT);
 	lv_list_add_text(wifi_list, "No scan yet");
+
+	/* Hardware / GPU controls */
+	t = lv_tabview_add_tab(tv, LV_SYMBOL_SETTINGS "\nHW");
+	column(t);
+	c = card(t, "ADRENO GPU");
+	hw_gpu_lbl = line(c, "Waiting for GPU...");
+	button(t, LV_SYMBOL_PLAY "  GPU 2D Benchmark", lv_palette_main(LV_PALETTE_AMBER), on_gpu_bench, 0);
+	c = card(t, "BACKLIGHT");
+	hw_br_lbl = line(c, "Backlight: 2048 / 4095");
+	lv_obj_t *sl = lv_slider_create(c);
+	lv_obj_set_width(sl, LV_PCT(100));
+	lv_obj_set_height(sl, 36);
+	lv_slider_set_range(sl, 100, 4095);
+	lv_slider_set_value(sl, 2048, LV_ANIM_OFF);
+	lv_obj_add_event_cb(sl, on_brightness, LV_EVENT_RELEASED, NULL);
+	button(t, LV_SYMBOL_BELL "  Vibrate (150 ms)", lv_palette_main(LV_PALETTE_INDIGO), on_vibrate, 0);
+	button(t, LV_SYMBOL_EYE_OPEN "  Toggle LEDs", lv_palette_main(LV_PALETTE_GREEN), on_led_toggle, 0);
+	button(t, LV_SYMBOL_AUDIO "  Audio Test Tone", lv_palette_main(LV_PALETTE_PURPLE), on_audio_beep, 0);
 
 	/* Power */
 	t = lv_tabview_add_tab(tv, LV_SYMBOL_POWER "\nPower");
 	column(t);
 	button(t, LV_SYMBOL_REFRESH "  Restart drivers", lv_palette_main(LV_PALETTE_BLUE_GREY), on_restart, 0);
+	button(t, LV_SYMBOL_DOWNLOAD "  Reboot to Fastboot", lv_palette_main(LV_PALETTE_ORANGE), on_fastboot, 0);
 	button(t, LV_SYMBOL_LOOP "  Reboot", lv_palette_main(LV_PALETTE_BLUE), on_power, 0);
 	button(t, LV_SYMBOL_POWER "  Power off", lv_palette_main(LV_PALETTE_RED), on_power, 1);
+
+	/* Wi-Fi WPA2 password modal (hidden until a secured SSID is tapped) */
+	wifi_modal = lv_obj_create(scr);
+	lv_obj_set_size(wifi_modal, LV_PCT(100), LV_PCT(100));
+	lv_obj_set_style_bg_color(wifi_modal, lv_color_hex(0x101216), 0);
+	lv_obj_set_style_bg_opa(wifi_modal, LV_OPA_90, 0);
+	lv_obj_set_flex_flow(wifi_modal, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_style_pad_all(wifi_modal, 32, 0);
+	lv_obj_set_style_pad_row(wifi_modal, 24, 0);
+	wifi_modal_title = line(wifi_modal, "Wi-Fi Password");
+	wifi_pass_ta = lv_textarea_create(wifi_modal);
+	lv_obj_set_width(wifi_pass_ta, LV_PCT(100));
+	lv_textarea_set_one_line(wifi_pass_ta, true);
+	lv_textarea_set_placeholder_text(wifi_pass_ta, "Enter WPA2 password...");
+	wifi_kb = lv_keyboard_create(wifi_modal);
+	lv_obj_set_size(wifi_kb, LV_PCT(100), 540);
+	lv_keyboard_set_textarea(wifi_kb, wifi_pass_ta);
+	lv_obj_add_event_cb(wifi_kb, on_wifi_kb, LV_EVENT_READY, NULL);
+	lv_obj_add_event_cb(wifi_kb, on_wifi_kb, LV_EVENT_CANCEL, NULL);
+	lv_obj_add_flag(wifi_modal, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* ---- the driver host's lines ---- */
@@ -419,22 +562,43 @@ static void handle(char *l)
 	case 'M':
 		lv_label_set_text(st_fw, arg);
 		break;
+	case 'G':
+		lv_label_set_text(st_gpu, arg);
+		if (hw_gpu_lbl) lv_label_set_text(hw_gpu_lbl, arg);
+		break;
+	case 'B':
+		lv_label_set_text(st_bt, arg);
+		break;
+	case 'O':
+		lv_label_set_text(st_audio, arg);
+		break;
+	case 'P':
+		lv_label_set_text(st_power, arg);
+		break;
 	case 'N':
 		lv_label_set_text(st_wifi, arg);
 		break;
 	case 'W':
 		if (!strcmp(arg, "begin")) {
 			lv_obj_clean(wifi_list);
+			nwifi_nets = 0;
 		} else if (strcmp(arg, "end")) {
 			int dbm, sec;
 			unsigned mhz;
 			int used = 0;
 			if (sscanf(arg, "%d %u %d %n", &dbm, &mhz, &sec, &used) >= 3 && used) {
 				char t[128];
-				snprintf(t, sizeof t, "%s\n%d dBm, %s GHz%s", arg + used, dbm, mhz > 4000 ? "5" : "2.4",
-					 sec ? ", secured" : ", open");
+				const char *ssid = arg + used;
+				snprintf(t, sizeof t, "%s\n%d dBm, %s GHz%s", ssid, dbm, mhz > 4000 ? "5" : "2.4",
+					 sec ? ", WPA2 (tap to connect)" : ", open (tap to connect)");
 				lv_obj_t *b = lv_list_add_button(wifi_list, LV_SYMBOL_WIFI, t);
 				lv_obj_set_style_text_font(b, &lv_font_montserrat_20, 0);
+				if (nwifi_nets < 64 && strcmp(ssid, "(hidden)") != 0) {
+					int idx = nwifi_nets++;
+					snprintf(wifi_nets[idx].ssid, sizeof wifi_nets[idx].ssid, "%s", ssid);
+					wifi_nets[idx].sec = sec;
+					lv_obj_add_event_cb(b, on_wifi_pick, LV_EVENT_CLICKED, (void *)(long)idx);
+				}
 			}
 		}
 		break;
@@ -513,7 +677,7 @@ static void start_host(void)
 		for (int fd = 4; fd < 64; fd++)
 			close(fd);
 		setenv("SBUI_FD", "3", 1);
-		execl("/bin/linuxdrv", "linuxdrv", "--dt", "-m", "64", "-t", "0", (char *)NULL);
+		execl("/bin/linuxdrv", "linuxdrv", "--dt", "-m", "192", "-t", "0", (char *)NULL);
 		_exit(127);
 	}
 	close(u[1]);

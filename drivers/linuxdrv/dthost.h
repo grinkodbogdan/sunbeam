@@ -13,3 +13,7 @@ void *dthost_map(uint64_t pa, int size);
 void smmu_start(void);
 #include <stddef.h>
 int dwpcie_state(char *out, size_t n);
+int wifi_cmd(const char *cmd, char *out, size_t n);
+void gpu_start(void);
+int gpu_cmd(const char *cmd, char *out, size_t n);
+void periph_start(void);

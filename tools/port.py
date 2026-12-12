@@ -135,6 +135,9 @@ def overlay_for(tree, driver, config, out_dir):
     with open(os.path.join(dst, "Makefile"), "w") as f:
         if not existing:
             f.write(f"# Carried in from {tree}:{rel_dir} by tools/port.py\n")
+            tinc = os.path.abspath(os.path.join(tree, "include"))
+            if os.path.isdir(tinc):
+                f.write(f"ccflags-y += -idirafter {tinc}\n")
         else:
             f.write(existing)
         f.write(f"ccflags-y += -DCONFIG_{sym}=1\nobj-y += {obj}.o\n")

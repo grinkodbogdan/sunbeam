@@ -73,7 +73,7 @@ pub enum Mapping {
     /// A claimed device-tree register window (/dev/sunbeam-hw).
     Mmio { claim: Arc<sbf::hw::MmioClaim>, offset: usize },
     /// DMA memory of a driver host (/dev/sunbeam-hw).
-    Dma { buf: Arc<sbf::hw::DmaBuf>, offset: usize },
+    Dma { buf: Arc<sbf::hw::DmaBuf>, offset: usize, uncached: bool },
     /// The screen (/dev/fb0).
     #[cfg(target_arch = "aarch64")]
     Fb { screen: Arc<sbf::fbcon::Screen> },

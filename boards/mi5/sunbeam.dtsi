@@ -63,7 +63,7 @@
 &soc {
 	anoc0_smmu: iommu@1640000 {
 		compatible = "qcom,smmu-v2";
-		reg = <0x1640000 0x10000>;
+		reg = <0x1640000 0x20000>;
 		#iommu-cells = <1>;
 		status = "disabled";
 		sunbeam,fault-bypass;
@@ -77,3 +77,37 @@
 &vdd_3v3 {
 	regulator-boot-on;
 };
+
+/* Keep LK's continuous-splash MDP, DSI PHY/PLL, and MDP SMMU untouched for
+ * sbui while mmcc, adreno_smmu, headless Adreno 530 GPU, and pmi8994_wled run. */
+&mdss { status = "disabled"; };
+&mdp { status = "disabled"; };
+&mdss_dsi0 { status = "disabled"; };
+&mdss_dsi0_phy { status = "disabled"; };
+&mdp_smmu { status = "disabled"; };
+
+/* Leave unused multimedia/LPASS SMMUs and video codec off so arm-smmu only
+ * manages adreno_smmu for the GPU. */
+&venus { status = "disabled"; };
+&venus_smmu { status = "disabled"; };
+&vfe_smmu { status = "disabled"; };
+&lpass_q6_smmu { status = "disabled"; };
+
+/* TrustZone XPU-protected blocks on Mi 5 stock firmware. */
+&cryptobam { status = "disabled"; };
+&crypto { status = "disabled"; };
+&rng { status = "disabled"; };
+
+/* Use the phone's signed a530_zap.mdt + .b00..b02 from /system/etc/firmware. */
+&gpu {
+	zap-shader {
+		/delete-property/ firmware-name;
+	};
+};
+
+/* Fuel gauge (qcom_fg from msm8996-mainline) without smbchg dependency. */
+&pmi8994_smbchg { status = "disabled"; };
+&pmi8994_fg { /delete-property/ power-supplies; };
+
+/* Disable cellular modem remoteproc until an RMTFS server is present. */
+&mss_pil { status = "disabled"; };

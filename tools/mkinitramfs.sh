@@ -150,7 +150,7 @@ if [ -x /bin/linuxdrv ] && grep -qw dthost /proc/cmdline 2>/dev/null; then
     if [ -n "$quiet" ] && [ -x /bin/sbui ] && [ -e /dev/fb0 ]; then
         /bin/sbui
     else
-        /bin/linuxdrv --dt -m 64 -t 0 &
+        /bin/linuxdrv --dt -m 192 -t 0 &
     fi
 fi
 exec /bin/sh
@@ -176,6 +176,10 @@ fi
 if [ -n "${LINUXDRV:-}" ]; then
     cp "$LINUXDRV" "$STAGE/bin/linuxdrv"
     [ -n "${SBUI:-}" ] && cp "$SBUI" "$STAGE/bin/sbui"
+    $DYNCC -static -O2 -s -o "$STAGE/bin/sbctl" "$ROOT/userspace/sbctl.c"
+    ln -sf sbctl "$STAGE/bin/wifi"
+    ln -sf sbctl "$STAGE/bin/gpu"
+    ln -sf sbctl "$STAGE/bin/bt"
     # firmware the device does not carry (tools/fetch-firmware.sh)
     if [ -n "${FIRMWARE:-}" ] && [ -d "$FIRMWARE" ]; then
         mkdir -p "$STAGE/lib/firmware"

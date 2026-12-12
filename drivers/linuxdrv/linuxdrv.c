@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/reboot.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -215,12 +216,15 @@ static void exercise_watchdog(void)
 int main(int argc, char **argv)
 {
 	int mib = 24, stay = 0, i, dt = 0;
+	const char *reboot_mode = NULL;
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "--dt")) {
 			dt = dt_mode = 1;
 			continue;
 		}
-		if (!strcmp(argv[i], "-m") && i + 1 < argc)
+		if (!strcmp(argv[i], "--reboot") && i + 1 < argc)
+			reboot_mode = argv[++i];
+		else if (!strcmp(argv[i], "-m") && i + 1 < argc)
 			mib = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc)
 			stay = atoi(argv[++i]);
@@ -251,6 +255,14 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		lkl_mount_fs("sysfs");
+		if (reboot_mode) {
+			printf("linuxdrv: rebooting into '%s'\n", reboot_mode);
+			lkl_sys_reboot(0xfee1dead, 672274793, 0xa1b2c3d4, (void *)reboot_mode);
+			usleep(100000);
+			sync();
+			reboot(RB_AUTOBOOT);
+			return 0;
+		}
 		dthost_ui("S Linux is up");
 		dthost_report();
 		dthost_watch_input(stay);

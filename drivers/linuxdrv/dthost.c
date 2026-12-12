@@ -59,17 +59,29 @@ int dthost_verbose;
 
 /* ---- register windows ---- */
 
-#define MAX_WIN 256
+#define MAX_WIN 1024
 static struct { uint64_t pa, len; uint8_t *va; } win[MAX_WIN];
 static int nwin;
+static struct { uint64_t pa, len; } claimed[MAX_WIN];
+static int nclaimed;
 static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *(*base_ioremap)(long, int);
 static int (*base_iomem_access)(const volatile void *, void *, int, int);
 
 static struct { uint8_t *va; uint64_t pa, len; } ram, pool;
 
+static int find_claim(uint64_t p)
+{
+	for (int i = 0; i < nclaimed; i++)
+		if (p >= claimed[i].pa && p < claimed[i].pa + claimed[i].len)
+			return i;
+	return -1;
+}
+
 static void *dt_ioremap(long addr, int size)
 {
+	if (size <= 0)
+		return NULL;
 	uint64_t pa = (uint64_t)addr, end = pa + (uint64_t)size;
 	if (pool.va && pa >= pool.pa && end <= pool.pa + pool.len)
 		return pool.va + (pa - pool.pa);
@@ -80,26 +92,99 @@ static void *dt_ioremap(long addr, int size)
 			pthread_mutex_unlock(&win_lock);
 			return va;
 		}
-	struct sbhw_map m = { pa, (uint64_t)size, 0 };
-	void *va = NULL;
-	if (nwin < MAX_WIN && ioctl(hw, SBHW_MAP, &m) == 0) {
-		uint64_t len = ((pa + size + 4095) & ~4095ull) - m.offset;
-		uint8_t *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, hw, (off_t)m.offset);
-		if (p != MAP_FAILED) {
-			win[nwin].pa = m.offset;
-			win[nwin].len = len;
-			win[nwin].va = p;
-			nwin++;
-			va = p + (pa - m.offset);
-			if (dthost_verbose)
-				printf("linuxdrv: mapped %#llx+%#llx\n", (unsigned long long)m.offset, (unsigned long long)len);
+	uint64_t p0 = pa & ~4095ull;
+	uint64_t p1 = (end + 4095ull) & ~4095ull;
+	uint64_t total = p1 - p0;
+	int any_overlap = 0;
+	for (int i = 0; i < nclaimed; i++)
+		if (p0 < claimed[i].pa + claimed[i].len && claimed[i].pa < p1) {
+			any_overlap = 1;
+			break;
 		}
-	} else {
-		printf("linuxdrv: Sunbeam refused registers %#llx+%#x (%s)\n", (unsigned long long)pa, size,
-		       nwin < MAX_WIN ? strerror(errno) : "too many windows");
-		if (base_ioremap) {
-			pthread_mutex_unlock(&win_lock);
-			return base_ioremap(addr, size); /* not ours: PCI BARs through VFIO */
+	void *va = NULL;
+	if (!any_overlap) {
+		struct sbhw_map m = { p0, total, 0 };
+		if (nwin < MAX_WIN && nclaimed < MAX_WIN && ioctl(hw, SBHW_MAP, &m) == 0) {
+			claimed[nclaimed].pa = m.offset;
+			claimed[nclaimed].len = total;
+			nclaimed++;
+			uint8_t *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, hw, (off_t)m.offset);
+			if (p != MAP_FAILED) {
+				win[nwin].pa = m.offset;
+				win[nwin].len = total;
+				win[nwin].va = p;
+				nwin++;
+				va = p + (pa - m.offset);
+				if (dthost_verbose)
+					printf("linuxdrv: mapped %#llx+%#llx\n", (unsigned long long)m.offset, (unsigned long long)total);
+			}
+		} else {
+			printf("linuxdrv: Sunbeam refused registers %#llx+%#x (%s)\n", (unsigned long long)pa, size,
+			       nwin < MAX_WIN ? strerror(errno) : "too many windows");
+			if (base_ioremap) {
+				pthread_mutex_unlock(&win_lock);
+				return base_ioremap(addr, size); /* not ours: PCI BARs through VFIO */
+			}
+		}
+	} else if (nwin < MAX_WIN) {
+		/* Partial overlap with an earlier claim (e.g. qcom_smem mapping a
+		 * 4 KiB header before mapping the whole SMEM partition): claim only
+		 * the missing gaps and stitch every piece into one contiguous VA. */
+		int ok = 1;
+		for (uint64_t cur = p0; cur < p1 && ok;) {
+			int ci = find_claim(cur);
+			if (ci >= 0) {
+				uint64_t next = claimed[ci].pa + claimed[ci].len;
+				cur = next < p1 ? next : p1;
+				continue;
+			}
+			uint64_t gap_end = cur + 4096;
+			while (gap_end < p1 && find_claim(gap_end) < 0)
+				gap_end += 4096;
+			struct sbhw_map m = { cur, gap_end - cur, 0 };
+			if (nclaimed >= MAX_WIN || ioctl(hw, SBHW_MAP, &m) != 0) {
+				ok = 0;
+				break;
+			}
+			claimed[nclaimed].pa = m.offset;
+			claimed[nclaimed].len = gap_end - cur;
+			nclaimed++;
+			cur = gap_end;
+		}
+		if (ok) {
+			uint8_t *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (base != MAP_FAILED) {
+				for (uint64_t cur = p0; cur < p1 && ok;) {
+					int ci = find_claim(cur);
+					if (ci < 0) {
+						ok = 0;
+						break;
+					}
+					uint64_t sub_end = claimed[ci].pa + claimed[ci].len;
+					if (sub_end > p1)
+						sub_end = p1;
+					uint64_t sub_len = sub_end - cur;
+					void *r = mmap(base + (cur - p0), sub_len, PROT_READ | PROT_WRITE,
+						       MAP_SHARED | MAP_FIXED, hw, (off_t)cur);
+					if (r == MAP_FAILED) {
+						ok = 0;
+						break;
+					}
+					cur = sub_end;
+				}
+				if (ok) {
+					win[nwin].pa = p0;
+					win[nwin].len = total;
+					win[nwin].va = base;
+					nwin++;
+					va = base + (pa - p0);
+					if (dthost_verbose)
+						printf("linuxdrv: stitched %#llx+%#llx\n", (unsigned long long)p0,
+						       (unsigned long long)total);
+				} else {
+					munmap(base, total);
+				}
+			}
 		}
 	}
 	if (!va)
@@ -252,9 +337,37 @@ static void *dt_page_alloc(unsigned long size)
 	return ram.va;
 }
 
+static void dt_shmem_init(unsigned long size)
+{
+	struct sbhw_dma d = { size, 0, 0, 0 };
+	printf("linuxdrv: asking Sunbeam for %lu MiB of DMA memory\n", size >> 20);
+	if (ioctl(hw, SBHW_DMA, &d) < 0) {
+		printf("linuxdrv: no DMA memory from Sunbeam (%s)\n", strerror(errno));
+		return;
+	}
+	ram.pa = d.pa;
+	ram.len = size;
+	printf("linuxdrv: Linux RAM %lu MiB at physical %#llx\n", size >> 20, (unsigned long long)ram.pa);
+}
+
+static void *dt_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lkl_prot prot)
+{
+	if (!ram.pa || pg_off + size > ram.len)
+		return NULL;
+	uint64_t off = ram.pa + pg_off;
+	if (prot & LKL_PROT_NOCACHE)
+		off |= (1ull << 62);
+	void *p = mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, hw, (off_t)off);
+	if (p == MAP_FAILED)
+		return NULL;
+	if (!ram.va && pg_off == 0)
+		ram.va = p;
+	return p;
+}
+
 static unsigned long dt_mem_phys(void *va)
 {
-	return va == ram.va && ram.va ? ram.pa : 0;
+	return (va == ram.va && ram.pa) ? ram.pa : 0;
 }
 
 static int dt_dma_pool(unsigned long *pa, unsigned long *size)
@@ -267,7 +380,7 @@ static int dt_dma_pool(unsigned long *pa, unsigned long *size)
 	return 0;
 }
 
-static void dt_smc(const unsigned long *in, unsigned long *out)
+static void dt_smc(unsigned long *in, unsigned long *out)
 {
 	struct sbhw_smc s;
 	for (int i = 0; i < 8; i++)
@@ -276,6 +389,7 @@ static void dt_smc(const unsigned long *in, unsigned long *out)
 		out[0] = (unsigned long)-1; /* SMCCC_RET_NOT_SUPPORTED */
 		return;
 	}
+	in[6] = s.in[6];
 	for (int i = 0; i < 4; i++)
 		out[i] = s.out[i];
 }
@@ -508,6 +622,8 @@ int dthost_init(struct lkl_host_operations *ops)
 	ops->irq_set_type = dt_irq_set_type;
 	base_page_alloc = ops->page_alloc;
 	ops->page_alloc = dt_page_alloc;
+	ops->shmem_init = dt_shmem_init;
+	ops->shmem_mmap = dt_shmem_mmap;
 	ops->mem_phys = dt_mem_phys;
 	ops->dma_pool = dt_dma_pool;
 	ops->smc = dt_smc;
@@ -522,8 +638,7 @@ int dthost_init(struct lkl_host_operations *ops)
  * and no DMA yet. */
 const char *dthost_cmdline(void)
 {
-	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive "
-	       "sunbeam_strip=dmas,dma-names,interconnects,interconnect-names";
+	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive";
 }
 
 /* The last report as a file, for `adb pull /tmp/devices.txt`. */
@@ -754,6 +869,8 @@ void dthost_watch_input(int seconds)
 	adbd_start();
 	wifi_start();
 	smmu_start();
+	gpu_start();
+	periph_start();
 	if (getenv("SBHW_FORKTEST")) {
 		pid_t pid = fork();
 		if (pid == 0) {

@@ -64,18 +64,18 @@ pub(crate) fn flush_dcache(va: usize, len: usize) {
 /// # Safety
 /// Firmware calls can change any state the firmware controls; callers
 /// decide which functions to allow.
-pub(crate) unsafe fn smc(a: [u64; 8]) -> [u64; 4] {
-    let (r0, r1, r2, r3): (u64, u64, u64, u64);
+pub(crate) unsafe fn smc(a: [u64; 8]) -> ([u64; 4], u64) {
+    let (r0, r1, r2, r3, r6): (u64, u64, u64, u64, u64);
     // SAFETY: forwarded to caller; SMCCC preserves x18-x30 and the stack.
     unsafe {
         asm!("smc #0",
             inout("x0") a[0] => r0, inout("x1") a[1] => r1, inout("x2") a[2] => r2, inout("x3") a[3] => r3,
-            inout("x4") a[4] => _, inout("x5") a[5] => _, inout("x6") a[6] => _, inout("x7") a[7] => _,
+            inout("x4") a[4] => _, inout("x5") a[5] => _, inout("x6") a[6] => r6, inout("x7") a[7] => _,
             out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
             out("x14") _, out("x15") _, out("x16") _, out("x17") _,
             options(nostack))
     };
-    [r0, r1, r2, r3]
+    ([r0, r1, r2, r3], r6)
 }
 
 pub(crate) fn halt_forever() -> ! {

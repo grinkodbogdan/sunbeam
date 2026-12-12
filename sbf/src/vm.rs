@@ -115,8 +115,9 @@ enum Backing {
 fn page_flags(b: &Backing, perm: Perm) -> u64 {
     let f = paging::leaf_flags(perm.write, perm.exec);
     match b {
-        Backing::Device(DeviceOwner::Dma(d), _) if d.uncached() => paging::uncached_flags(f),
-        Backing::Device(DeviceOwner::Dma(_), _) => f,
+        Backing::Device(DeviceOwner::Dma(_, true), _) => paging::uncached_flags(f),
+        Backing::Device(DeviceOwner::Dma(_, false), _) => f,
+        Backing::Device(DeviceOwner::Mmio(m), _) if m.is_nomap() => paging::uncached_flags(paging::leaf_flags(perm.write, false)),
         #[cfg(target_arch = "aarch64")]
         Backing::Device(DeviceOwner::Fb(_), _) => paging::uncached_flags(f),
         Backing::Device(..) => paging::device_flags(paging::leaf_flags(perm.write, false)),
@@ -139,7 +140,7 @@ enum DeviceOwner {
     Pci(#[allow(dead_code)] Arc<crate::pci::PciClaim>),
     Mmio(#[allow(dead_code)] Arc<crate::hw::MmioClaim>),
     /// A driver host's DMA memory: RAM, mapped cached or uncached.
-    Dma(Arc<crate::hw::DmaBuf>),
+    Dma(#[allow(dead_code)] Arc<crate::hw::DmaBuf>, bool),
     /// The screen: normal memory, uncached (the display reads RAM).
     #[cfg(target_arch = "aarch64")]
     Fb(#[allow(dead_code)] Arc<crate::fbcon::Screen>),
@@ -270,7 +271,7 @@ impl VmSpace {
     }
 
     /// Maps `len` bytes of a DMA buffer from `offset` at `va`.
-    pub fn map_dma(&mut self, va: usize, buf: &Arc<crate::hw::DmaBuf>, offset: usize, len: usize, write: bool) -> Result<(), VmError> {
+    pub fn map_dma(&mut self, va: usize, buf: &Arc<crate::hw::DmaBuf>, offset: usize, len: usize, write: bool, uncached: bool) -> Result<(), VmError> {
         check_range(va, len)?;
         if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || offset + len > buf.len() {
             return Err(VmError::BadAddress);
@@ -278,10 +279,15 @@ impl VmSpace {
         if (va..va + len).step_by(PAGE_SIZE).any(|p| self.pages.contains_key(&p)) {
             return Err(VmError::AlreadyMapped);
         }
+        let uncached = uncached || buf.uncached();
+        #[cfg(target_arch = "aarch64")]
+        if uncached && !buf.uncached() {
+            crate::arch::cpu::flush_dcache(phys_to_virt(buf.phys() as usize + offset), len);
+        }
         let perm = Perm { write, exec: false };
         for (i, p) in (va..va + len).step_by(PAGE_SIZE).enumerate() {
             let pa = buf.phys() as usize + offset + i * PAGE_SIZE;
-            self.install(p, Page { backing: Backing::Device(DeviceOwner::Dma(buf.clone()), pa), perm })?;
+            self.install(p, Page { backing: Backing::Device(DeviceOwner::Dma(buf.clone(), uncached), pa), perm })?;
         }
         Ok(())
     }

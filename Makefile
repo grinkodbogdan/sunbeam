@@ -264,6 +264,19 @@ mi5:
 	sh tools/mkinitramfs.sh aarch64
 	sh tools/build-mi5.sh
 
+# Full Xiaomi Mi 5 image: all mainline + msm8996-mainline drivers (GPU, Wi-Fi,
+# Bluetooth, Audio/DSPs, battery/charger, backlight, haptics, LEDs, thermal, NFC)
+# plus sbui and sbctl.
+mi5-full:
+	$(MAKE) --no-print-directory BOARD=mi5 kernel
+	$(MAKE) --no-print-directory ARCH=aarch64 kernel
+	sh tools/mkinitramfs.sh aarch64
+	sh tools/build-mi5.sh
+	python3 tools/port.py --name mi5 --arch arm64 --dtb build/mi5/gemini.dtb \
+	    --host-tree build/deps/lkl-arm64 --tree msm8996=build/deps/msm8996-dts \
+	    --config-extra boards/mi5/config-extra --build
+	RAMDISK=build/port/mi5/initramfs.cpio CMDLINE="hw=1 dthost quiet" sh tools/build-mi5.sh
+
 # The Mi 5 image in QEMU (virt with the phone's memory layout): boot,
 # relocation, firmware carve-outs, framebuffer console.
 test-mi5: mi5

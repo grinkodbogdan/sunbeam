@@ -182,3 +182,32 @@ a reboot to recovery, and Wi-Fi is unstable.
 
 Testing on the phone needs an unlocked bootloader. A UART on the board's
 test points makes the first boots much easier.
+
+## Building and using the full Mi 5 image
+
+```sh
+make mi5-full
+fastboot boot build/mi5/boot.img
+```
+
+`make mi5-full` builds the Mi 5 Sunbeam kernel, compiles the full LKL 6.12
+driver host (mainline + `msm8996-mainline` carried-in fuel gauge/charger
+drivers) with `sbui`, `sbctl`, and redistributable Wi-Fi/GPU/Bluetooth
+firmware, and packs `build/mi5/boot.img` (< 36 MiB).
+
+Over `adb shell` (or via the `sbui` touch UI):
+
+```sh
+wifi status
+wifi selftest
+wifi connect "MySSID" "MyPassword"
+wifi http example.com /
+gpu status
+gpu bench
+bt status
+sbctl audio status
+sbctl power
+sbctl brightness 2048
+sbctl vibrate 150
+sbctl reboot bootloader
+```

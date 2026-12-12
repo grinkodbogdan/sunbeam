@@ -5,3 +5,10 @@ ath10k/QCA6174/hw3.0/board-2.bin
 ath10k/QCA6174/hw3.0/board.bin
 LICENSES/LICENSE.QualcommAtheros-ath10k
 ath10k/QCA6174/hw3.0/notice_ath10k_firmware-6.txt
+qcom/a530_pm4.fw
+qcom/a530_pfp.fw
+qcom/a530v3_gpmu.fw2
+qca/rampatch_00130302.bin
+qca/nvm_00130302.bin
+LICENSES/LICENSE.qcom
+LICENSES/LICENSE.QualcommAtheros-ar3k

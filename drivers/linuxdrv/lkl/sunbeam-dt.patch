@@ -1,8 +1,8 @@
 diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
-index ffb706aa7..91b6ea23e 100644
+index ffb706aa7..1fd8faf7e 100644
 --- a/arch/lkl/Kconfig
 +++ b/arch/lkl/Kconfig
-@@ -15,6 +15,16 @@ config LKL
+@@ -15,6 +15,17 @@ config LKL
  	select GENERIC_STRNLEN_USER
  	select HAVE_ARCH_KASAN
  	select TRACING
@@ -16,10 +16,29 @@ index ffb706aa7..91b6ea23e 100644
 +	select ARCH_HAS_SYNC_DMA_FOR_CPU
 +	select DMA_GLOBAL_POOL
 +	select HAVE_ARM_SMCCC
++	select ARCH_HAS_PHYS_TO_DMA if MMU
  
  config LKL_FUZZING
  	bool "LLVM fuzzing instrumentation"
-@@ -196,3 +206,8 @@ config LKL_HOST_MEMMOVE
+@@ -63,7 +74,7 @@ config PGTABLE_LEVELS
+ 
+ config LKL_MEMORY_START
+ 	hex
+-	default 0x50000000
++	default 0x1000000000
+ 	help
+ 	  Base address of kernel virtual address space for LKL. No particular
+ 	  reason for picking this specific value. It is assumed that the host
+@@ -72,7 +83,7 @@ config LKL_MEMORY_START
+ 
+ config LKL_TASK_UNMAPPED_BASE
+ 	hex
+-	default 0x100000
++	default 0x0800000000
+ 	help
+ 	  Starting virtual address for LKL user-space mmap. It is assumed that
+ 	  the host mmap is able to map requested amount of memory starting from
+@@ -196,3 +207,8 @@ config LKL_HOST_MEMMOVE
  	help
  	  Set to "y" if LKL should call the host memmove hook instead of
  	  performing memory moves manually.
@@ -349,6 +368,25 @@ index f4e969fb8..83feaf440 100644
  const struct dma_map_ops lkl_dma_ops = {
  	.alloc = lkl_dma_alloc,
  	.free = lkl_dma_free,
+diff --git a/arch/lkl/include/asm/dma-direct.h b/arch/lkl/include/asm/dma-direct.h
+new file mode 100644
+index 000000000..215f7bc0c
+--- /dev/null
++++ b/arch/lkl/include/asm/dma-direct.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_DMA_DIRECT_H
++#define _ASM_LKL_DMA_DIRECT_H
++
++#ifdef CONFIG_MMU
++#include <linux/types.h>
++struct device;
++
++dma_addr_t phys_to_dma(struct device *dev, phys_addr_t paddr);
++phys_addr_t dma_to_phys(struct device *dev, dma_addr_t daddr);
++#endif
++
++#endif
 diff --git a/arch/lkl/include/asm/dma-mapping.h b/arch/lkl/include/asm/dma-mapping.h
 index 56a673267..b87c614c9 100644
 --- a/arch/lkl/include/asm/dma-mapping.h
@@ -370,7 +408,7 @@ diff --git a/arch/lkl/include/asm/irq.h b/arch/lkl/include/asm/irq.h
 index e2fbe1a5c..f7059115b 100644
 --- a/arch/lkl/include/asm/irq.h
 +++ b/arch/lkl/include/asm/irq.h
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,11 @@
  
  #define IRQ_STATUS_BITS		(sizeof(long) * 8)
  #define NR_IRQS			((int)(IRQ_STATUS_BITS * IRQ_STATUS_BITS))
@@ -378,9 +416,22 @@ index e2fbe1a5c..f7059115b 100644
 + * above the ones LKL hands out itself (lkl_get_free_irq). */
 +#define HOSTIRQ_BASE		1024
 +#define HOSTIRQ_COUNT		1024
++#define irq_canonicalize(irq)	(irq)
  
  void run_irqs(void);
  void set_irq_pending(int irq);
+diff --git a/arch/lkl/include/asm/page-mmu.h b/arch/lkl/include/asm/page-mmu.h
+index a1a54ef82..013e40193 100644
+--- a/arch/lkl/include/asm/page-mmu.h
++++ b/arch/lkl/include/asm/page-mmu.h
+@@ -44,6 +44,7 @@ typedef struct page *pgtable_t;
+ 
+ extern unsigned long memory_start;
+ extern unsigned long memory_end;
++extern long lkl_phys_delta;
+ 
+ #define PAGE_OFFSET		(memory_start)
+ // Define ARCH_PFN_OFFSET so that kernel virtual addresses are the same as
 diff --git a/arch/lkl/include/asm/page-nommu.h b/arch/lkl/include/asm/page-nommu.h
 index b0249c000..8f326bd9a 100644
 --- a/arch/lkl/include/asm/page-nommu.h
@@ -429,11 +480,51 @@ index 1cd62f60a..57763412a 100644
  #include <asm/page-nommu.h>
  #else // CONFIG_MMU
  #include <asm/page-mmu.h>
+diff --git a/arch/lkl/include/asm/pgtable-mmu-3level.h b/arch/lkl/include/asm/pgtable-mmu-3level.h
+index 232b6cee1..22d2495a9 100644
+--- a/arch/lkl/include/asm/pgtable-mmu-3level.h
++++ b/arch/lkl/include/asm/pgtable-mmu-3level.h
+@@ -20,6 +20,9 @@
+ #define _PAGE_USER	0x040
+ #define _PAGE_ACCESSED	0x080
+ #define _PAGE_DIRTY	0x100
++#define _PAGE_NOCACHE	0x200
++#define pgprot_noncached(prot)	__pgprot(pgprot_val(prot) | _PAGE_NOCACHE)
++#define pgprot_writecombine	pgprot_noncached
+ /* If _PAGE_PRESENT is clear, we use these: */
+ #define _PAGE_PROTNONE	0x010	/* if the user mapped it with PROT_NONE; pte_present gives true */
+ #define _PAGE_SWP_EXCLUSIVE	0x400
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index d3a79f412..8d6551695 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -41,10 +41,12 @@ struct thread_struct { };
+ #define task_pt_regs(tsk) (struct pt_regs *)(NULL)
+ 
+ /* We don't have strict user/kernel spaces */
+-#define TASK_SIZE ((unsigned long)-1)
+ #ifndef CONFIG_MMU
++#define TASK_SIZE ((unsigned long)-1)
+ #define TASK_UNMAPPED_BASE	0
+ #else
++#define TASK_SIZE		0x3000000000UL
++#define TASK_SIZE_MAX		((unsigned long)-1)
+ #define TASK_UNMAPPED_BASE	CONFIG_LKL_TASK_UNMAPPED_BASE
+ #define STACK_TOP			(CONFIG_LKL_MEMORY_START - 16 * PAGE_SIZE)
+ #define STACK_TOP_MAX		STACK_TOP
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 673a05951..725db15ac 100644
+index 673a05951..8370a38e2 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
-@@ -201,6 +201,23 @@ struct lkl_host_operations {
+@@ -61,6 +61,7 @@ enum lkl_prot {
+ 	LKL_PROT_READ = 1,
+ 	LKL_PROT_WRITE = 2,
+ 	LKL_PROT_EXEC = 4,
++	LKL_PROT_NOCACHE = 8,
+ };
+ 
+ /**
+@@ -201,6 +202,23 @@ struct lkl_host_operations {
  				enum lkl_prot prot);
  
  	struct lkl_dev_pci_ops *pci_ops;
@@ -450,7 +541,7 @@ index 673a05951..725db15ac 100644
 +	/* An uncached, physically contiguous pool for coherent DMA. */
 +	int (*dma_pool)(unsigned long *pa, unsigned long *size);
 +	/* A secure monitor call made by the host's kernel: in a0-a7, out a0-a3. */
-+	void (*smc)(const unsigned long *in, unsigned long *out);
++	void (*smc)(unsigned long *in, unsigned long *out);
 +	/* Edge (1) or level (0) sensing for interrupt \p hwirq; may come
 +	 * before irq_request. */
 +	void (*irq_set_type)(int hwirq, int edge);
@@ -470,10 +561,10 @@ index 80a557a92..cbadd7858 100644
 +obj-$(CONFIG_HAVE_ARM_SMCCC) += smccc.o
 diff --git a/arch/lkl/kernel/dma.c b/arch/lkl/kernel/dma.c
 new file mode 100644
-index 000000000..3ea173d7d
+index 000000000..fec08507b
 --- /dev/null
 +++ b/arch/lkl/kernel/dma.c
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,73 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * DMA for device-tree devices in a Sunbeam driver host: LKL's RAM has real
@@ -483,9 +574,29 @@ index 000000000..3ea173d7d
 + * coherent buffers from the host's uncached pool (lkl_ops->dma_pool).
 + */
 +#include <linux/dma-map-ops.h>
++#include <linux/dma-direct.h>
 +#include <linux/init.h>
 +#include <linux/mm.h>
 +#include <asm/host_ops.h>
++
++#ifdef CONFIG_MMU
++dma_addr_t phys_to_dma(struct device *dev, phys_addr_t paddr)
++{
++	if (paddr >= memory_start && paddr < memory_end)
++		return (dma_addr_t)(paddr + lkl_phys_delta);
++	return (dma_addr_t)paddr;
++}
++
++phys_addr_t dma_to_phys(struct device *dev, dma_addr_t daddr)
++{
++	unsigned long ram_pa = memory_start + lkl_phys_delta;
++	unsigned long ram_end = memory_end + lkl_phys_delta;
++
++	if (daddr >= ram_pa && daddr < ram_end)
++		return (phys_addr_t)(daddr - lkl_phys_delta);
++	return (phys_addr_t)daddr;
++}
++#endif
 +
 +static void dcache_op(phys_addr_t paddr, size_t size, int inval)
 +{
@@ -731,19 +842,20 @@ index fdbabc3e6..e0c4abc84 100644
  }
  
 diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
-index 57b075200..5bd886503 100644
+index 57b075200..2d48b68a7 100644
 --- a/arch/lkl/kernel/setup.c
 +++ b/arch/lkl/kernel/setup.c
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,9 @@
  #include <asm/syscalls.h>
  #include <asm/cpu.h>
  #include <linux/screen_info.h>
 +#include <linux/of_fdt.h>
 +#include <linux/of.h>
++#include <linux/clk-provider.h>
  
  struct lkl_host_operations *lkl_ops;
  static char cmd_line[COMMAND_LINE_SIZE];
-@@ -22,6 +24,50 @@ static int is_running;
+@@ -22,6 +25,58 @@ static int is_running;
  void (*pm_power_off)(void) = NULL;
  static unsigned long mem_size = 64 * 1024 * 1024;
  
@@ -789,12 +901,20 @@ index 57b075200..5bd886503 100644
 +		}
 +	}
 +}
++
++static int __init lkl_sunbeam_clk_init(void)
++{
++	if (lkl_dtb && !of_machine_is_compatible("linux,dummy-virt"))
++		of_clk_init(NULL);
++	return 0;
++}
++arch_initcall(lkl_sunbeam_clk_init);
 +#endif
 +
  struct screen_info screen_info;
  
  static long lkl_panic_blink(int state)
-@@ -43,6 +89,13 @@ void __init setup_arch(char **cl)
+@@ -43,6 +98,13 @@ void __init setup_arch(char **cl)
  	panic_blink = lkl_panic_blink;
  	parse_early_param();
  	bootmem_init(mem_size);
@@ -810,7 +930,7 @@ index 57b075200..5bd886503 100644
  static void __init lkl_run_kernel(void *arg)
 diff --git a/arch/lkl/kernel/smccc.c b/arch/lkl/kernel/smccc.c
 new file mode 100644
-index 000000000..aa195aa9b
+index 000000000..4f503ec6e
 --- /dev/null
 +++ b/arch/lkl/kernel/smccc.c
 @@ -0,0 +1,42 @@
@@ -826,7 +946,7 @@ index 000000000..aa195aa9b
 +
 +static void call(int hvc, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
 +		 unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
-+		 struct arm_smccc_res *res)
++		 struct arm_smccc_res *res, struct arm_smccc_quirk *quirk)
 +{
 +	unsigned long in[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
 +	unsigned long out[4] = { (unsigned long)SMCCC_RET_NOT_SUPPORTED, 0, 0, 0 };
@@ -839,22 +959,22 @@ index 000000000..aa195aa9b
 +		res->a2 = out[2];
 +		res->a3 = out[3];
 +	}
++	if (quirk && quirk->id == ARM_SMCCC_QUIRK_QCOM_A6)
++		quirk->state.a6 = in[6];
 +}
 +
 +asmlinkage void __arm_smccc_smc(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
 +				unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
 +				struct arm_smccc_res *res, struct arm_smccc_quirk *quirk)
 +{
-+	call(0, a0, a1, a2, a3, a4, a5, a6, a7, res);
-+	if (quirk)
-+		quirk->state.a6 = 0;
++	call(0, a0, a1, a2, a3, a4, a5, a6, a7, res, quirk);
 +}
 +
 +asmlinkage void __arm_smccc_hvc(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
 +				unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7,
 +				struct arm_smccc_res *res, struct arm_smccc_quirk *quirk)
 +{
-+	call(1, a0, a1, a2, a3, a4, a5, a6, a7, res);
++	call(1, a0, a1, a2, a3, a4, a5, a6, a7, res, quirk);
 +}
 diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
 index 799581379..ecfc43515 100644
@@ -877,6 +997,27 @@ index 799581379..ecfc43515 100644
  	memory_end = memory_start + mem_size;
  
  	if (PAGE_ALIGN(memory_start) != memory_start) {
+diff --git a/arch/lkl/mm/mmu_mem.c b/arch/lkl/mm/mmu_mem.c
+index a11358669..dde66c61f 100644
+--- a/arch/lkl/mm/mmu_mem.c
++++ b/arch/lkl/mm/mmu_mem.c
+@@ -42,11 +42,14 @@ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte)
+ {
+ 	// TODO: At the moment we mmap memory as RWX. However, we should mmap pages
+ 	// with proper access flags (read-only, read-write, etc)
+-	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
++	int prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
+ 	unsigned long pa = pte.pte & PAGE_MASK;
++
++	if (pte.pte & _PAGE_NOCACHE)
++		prot |= LKL_PROT_NOCACHE;
+ 	unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);
+ 
+-	void *res = lkl_ops->shmem_mmap((void *)va, pg_off, PAGE_SIZE * nr, prot);
++	void *res = lkl_ops->shmem_mmap((void *)va, pg_off, PAGE_SIZE * nr, (enum lkl_prot)prot);
+ 
+ 	BUG_ON(res != (void *)va);
+ }
 diff --git a/drivers/base/firmware_loader/main.c b/drivers/base/firmware_loader/main.c
 index 324a9a3c0..ed9a01a85 100644
 --- a/drivers/base/firmware_loader/main.c
@@ -1054,17 +1195,349 @@ index d02451f95..eb5dd429b 100644
  	if (core->ops->set_parent && !core->ops->get_parent) {
  		pr_err("%s: %s must implement .get_parent & .set_parent\n",
  		       __func__, core->name);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index cfc74a9e2..e1ffd22a8 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -264,8 +264,24 @@ static int adreno_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon"))
++	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon")) {
+ 		adreno_device_register_headless();
++	} else if (IS_ENABLED(CONFIG_LKL)) {
++		static const char *const mdss_compats[] = {
++			"qcom,mdss", "qcom,sdm845-mdss", "qcom,msm8998-dpu", NULL
++		};
++		bool has_mdss = false;
++		int ci;
++
++		for (ci = 0; mdss_compats[ci] && !has_mdss; ci++) {
++			struct device_node *np = of_find_compatible_node(NULL, NULL, mdss_compats[ci]);
++			if (np && of_device_is_available(np))
++				has_mdss = true;
++			of_node_put(np);
++		}
++		if (!has_mdss)
++			adreno_device_register_headless();
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 8c13b0870..d442b5d0e 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -10,6 +10,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/of_address.h>
+ #include <linux/uaccess.h>
++#include <linux/iommu.h>
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_file.h>
+@@ -17,6 +18,7 @@
+ #include <drm/drm_of.h>
+ 
+ #include "msm_drv.h"
++#include "msm_mmu.h"
+ #include "msm_debugfs.h"
+ #include "msm_gem.h"
+ #include "msm_gpu.h"
+@@ -117,6 +119,9 @@ bool msm_use_mmu(struct drm_device *dev)
+ 	 * On other platforms IOMMU can be declared specified either for the
+ 	 * MDP/DPU device or for its parent, MDSS device.
+ 	 */
++	if (IS_ENABLED(CONFIG_LKL) && IS_ENABLED(CONFIG_IOMMU_SUPPORT))
++		return true;
++
+ 	return priv->is_a2xx ||
+ 		device_iommu_mapped(dev->dev) ||
+ 		device_iommu_mapped(dev->dev->parent);
+@@ -624,6 +629,50 @@ static int msm_ioctl_gem_info_get_metadata(struct drm_gem_object *obj,
+ 	return 0;
+ }
+ 
++#define MSM_INFO_SUNBEAM_VADDR		0x5100
++#define MSM_INFO_SUNBEAM_MAP_PHYS	0x5101
++
++static int msm_ioctl_gem_info_sunbeam(struct drm_device *dev, struct drm_file *file,
++		struct drm_gem_object *obj, struct drm_msm_gem_info *args)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct msm_file_private *ctx = file->driver_priv;
++	struct msm_gem_vma *vma;
++	phys_addr_t pa;
++	size_t len;
++	void *v;
++	int ret;
++
++	if (!priv->gpu)
++		return -EINVAL;
++	if (args->info == MSM_INFO_SUNBEAM_VADDR) {
++		v = msm_gem_get_vaddr(obj);
++		if (IS_ERR(v))
++			return PTR_ERR(v);
++		args->value = (u64)(uintptr_t)v;
++		return 0;
++	}
++	pa = args->value & PAGE_MASK;
++	len = PAGE_ALIGN(args->len + offset_in_page(args->value));
++	if (!args->len || len > SZ_64M)
++		return -EINVAL;
++	vma = msm_gem_vma_new(ctx->aspace);
++	if (!vma)
++		return -ENOMEM;
++	ret = msm_gem_vma_init(vma, len, 0, U64_MAX);
++	if (ret) {
++		kfree(vma);
++		return ret;
++	}
++	ret = msm_iommu_sunbeam_map_phys(ctx->aspace->mmu, vma->iova, pa, len,
++					 IOMMU_READ | IOMMU_WRITE);
++	if (ret)
++		return ret;
++	vma->mapped = true;
++	args->value = vma->iova + offset_in_page(args->value);
++	return 0;
++}
++
+ static int msm_ioctl_gem_info(struct drm_device *dev, void *data,
+ 		struct drm_file *file)
+ {
+@@ -648,6 +697,8 @@ static int msm_ioctl_gem_info(struct drm_device *dev, void *data,
+ 	case MSM_INFO_GET_NAME:
+ 	case MSM_INFO_SET_METADATA:
+ 	case MSM_INFO_GET_METADATA:
++	case MSM_INFO_SUNBEAM_VADDR:
++	case MSM_INFO_SUNBEAM_MAP_PHYS:
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -660,6 +711,10 @@ static int msm_ioctl_gem_info(struct drm_device *dev, void *data,
+ 	msm_obj = to_msm_bo(obj);
+ 
+ 	switch (args->info) {
++	case MSM_INFO_SUNBEAM_VADDR:
++	case MSM_INFO_SUNBEAM_MAP_PHYS:
++		ret = msm_ioctl_gem_info_sunbeam(dev, file, obj, args);
++		break;
+ 	case MSM_INFO_GET_OFFSET:
+ 		args->value = msm_gem_mmap_offset(obj);
+ 		break;
+diff --git a/drivers/gpu/drm/msm/msm_iommu.c b/drivers/gpu/drm/msm/msm_iommu.c
+index 2a94e8231..ba09fc4b2 100644
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -374,6 +374,18 @@ static int msm_iommu_map(struct msm_mmu *mmu, uint64_t iova,
+ 	return (ret == len) ? 0 : -EINVAL;
+ }
+ 
++int msm_iommu_sunbeam_map_phys(struct msm_mmu *mmu, uint64_t iova, phys_addr_t pa,
++			       size_t len, int prot)
++{
++	struct msm_iommu *iommu = to_msm_iommu(mmu);
++
++	if (mmu->type != MSM_MMU_IOMMU)
++		return -EOPNOTSUPP;
++	if (iova & BIT_ULL(48))
++		iova |= GENMASK_ULL(63, 49);
++	return iommu_map(iommu->domain, iova, pa, len, prot, GFP_KERNEL);
++}
++
+ static int msm_iommu_unmap(struct msm_mmu *mmu, uint64_t iova, size_t len)
+ {
+ 	struct msm_iommu *iommu = to_msm_iommu(mmu);
+diff --git a/drivers/gpu/drm/msm/msm_mmu.h b/drivers/gpu/drm/msm/msm_mmu.h
+index 88af4f490..7150ce102 100644
+--- a/drivers/gpu/drm/msm/msm_mmu.h
++++ b/drivers/gpu/drm/msm/msm_mmu.h
+@@ -41,6 +41,8 @@ static inline void msm_mmu_init(struct msm_mmu *mmu, struct device *dev,
+ }
+ 
+ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks);
++int msm_iommu_sunbeam_map_phys(struct msm_mmu *mmu, uint64_t iova, phys_addr_t pa,
++			       size_t len, int prot);
+ struct msm_mmu *msm_iommu_gpu_new(struct device *dev, struct msm_gpu *gpu, unsigned long quirks);
+ 
+ static inline void msm_mmu_set_fault_handler(struct msm_mmu *mmu, void *arg,
+diff --git a/drivers/interconnect/core.c b/drivers/interconnect/core.c
+index 7e9b996b4..ccaa415bb 100644
+--- a/drivers/interconnect/core.c
++++ b/drivers/interconnect/core.c
+@@ -1100,6 +1100,8 @@ void icc_sync_state(struct device *dev)
+ 
+ 	if (count < providers_count)
+ 		return;
++	if (IS_ENABLED(CONFIG_LKL))
++		return;
+ 
+ 	mutex_lock(&icc_lock);
+ 	mutex_lock(&icc_bw_lock);
+diff --git a/drivers/iommu/Kconfig b/drivers/iommu/Kconfig
+index b3aa1f5d5..9a2755eb9 100644
+--- a/drivers/iommu/Kconfig
++++ b/drivers/iommu/Kconfig
+@@ -32,8 +32,8 @@ config IOMMU_IO_PGTABLE
+ config IOMMU_IO_PGTABLE_LPAE
+ 	bool "ARMv7/v8 Long Descriptor Format"
+ 	select IOMMU_IO_PGTABLE
+-	depends on ARM || ARM64 || COMPILE_TEST
+-	depends on !GENERIC_ATOMIC64	# for cmpxchg64()
++	depends on ARM || ARM64 || COMPILE_TEST || LKL
++	depends on !GENERIC_ATOMIC64 || LKL	# for cmpxchg64()
+ 	help
+ 	  Enable support for the ARM long descriptor pagetable format.
+ 	  This allocator supports 4K/2M/1G, 16K/32M and 64K/512M page
+@@ -317,8 +317,8 @@ config APPLE_DART
+ # ARM IOMMU support
+ config ARM_SMMU
+ 	tristate "ARM Ltd. System MMU (SMMU) Support"
+-	depends on ARM64 || ARM || COMPILE_TEST
+-	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_LPAE
++	depends on ARM64 || ARM || COMPILE_TEST || LKL
++	depends on !GENERIC_ATOMIC64 || LKL	# for IOMMU_IO_PGTABLE_LPAE
+ 	select IOMMU_API
+ 	select IOMMU_IO_PGTABLE_LPAE
+ 	select ARM_DMA_USE_IOMMU if ARM
+@@ -478,7 +478,7 @@ config QCOM_IOMMU
+ 	# Note: iommu drivers cannot (yet?) be built as modules
+ 	bool "Qualcomm IOMMU Support"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+-	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_LPAE
++	depends on !GENERIC_ATOMIC64 || LKL	# for IOMMU_IO_PGTABLE_LPAE
+ 	select QCOM_SCM
+ 	select IOMMU_API
+ 	select IOMMU_IO_PGTABLE_LPAE
+diff --git a/drivers/iommu/io-pgtable-arm.c b/drivers/iommu/io-pgtable-arm.c
+index 0e67f1721..5c7ca3614 100644
+--- a/drivers/iommu/io-pgtable-arm.c
++++ b/drivers/iommu/io-pgtable-arm.c
+@@ -178,10 +178,19 @@ static inline bool iopte_table(arm_lpae_iopte pte, int lvl)
+ 	return iopte_type(pte) == ARM_LPAE_PTE_TYPE_TABLE;
+ }
+ 
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++#include <linux/dma-direct.h>
++#define sb_real(pa)	((phys_addr_t)phys_to_dma(NULL, (pa)))
++#define sb_win(pa)	(dma_to_phys(NULL, (dma_addr_t)(pa)))
++#else
++#define sb_real(pa)	(pa)
++#define sb_win(pa)	(pa)
++#endif
++
+ static arm_lpae_iopte paddr_to_iopte(phys_addr_t paddr,
+ 				     struct arm_lpae_io_pgtable *data)
+ {
+-	arm_lpae_iopte pte = paddr;
++	arm_lpae_iopte pte = sb_real(paddr);
+ 
+ 	/* Of the bits which overlap, either 51:48 or 15:12 are always RES0 */
+ 	return (pte | (pte >> (48 - 12))) & ARM_LPAE_PTE_ADDR_MASK;
+@@ -193,17 +202,17 @@ static phys_addr_t iopte_to_paddr(arm_lpae_iopte pte,
+ 	u64 paddr = pte & ARM_LPAE_PTE_ADDR_MASK;
+ 
+ 	if (ARM_LPAE_GRANULE(data) < SZ_64K)
+-		return paddr;
++		return sb_win(paddr);
+ 
+ 	/* Rotate the packed high-order bits back to the top */
+-	return (paddr | (paddr << (48 - 12))) & (ARM_LPAE_PTE_ADDR_MASK << 4);
++	return sb_win((paddr | (paddr << (48 - 12))) & (ARM_LPAE_PTE_ADDR_MASK << 4));
+ }
+ 
+ static bool selftest_running = false;
+ 
+ static dma_addr_t __arm_lpae_dma_addr(void *pages)
+ {
+-	return (dma_addr_t)virt_to_phys(pages);
++	return (dma_addr_t)sb_real(virt_to_phys(pages));
+ }
+ 
+ static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
+@@ -234,7 +243,7 @@ static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
+ 		 * address directly, so if the DMA layer suggests otherwise by
+ 		 * translating or truncating them, that bodes very badly...
+ 		 */
+-		if (dma != virt_to_phys(pages))
++		if (dma != sb_real(virt_to_phys(pages)))
+ 			goto out_unmap;
+ 	}
+ 
+@@ -1020,7 +1029,7 @@ arm_64_lpae_alloc_pgtable_s1(struct io_pgtable_cfg *cfg, void *cookie)
+ 	wmb();
+ 
+ 	/* TTBR */
+-	cfg->arm_lpae_s1_cfg.ttbr = virt_to_phys(data->pgd);
++	cfg->arm_lpae_s1_cfg.ttbr = sb_real(virt_to_phys(data->pgd));
+ 	return &data->iop;
+ 
+ out_free_data:
+@@ -1122,7 +1131,7 @@ arm_64_lpae_alloc_pgtable_s2(struct io_pgtable_cfg *cfg, void *cookie)
+ 	wmb();
+ 
+ 	/* VTTBR */
+-	cfg->arm_lpae_s2_cfg.vttbr = virt_to_phys(data->pgd);
++	cfg->arm_lpae_s2_cfg.vttbr = sb_real(virt_to_phys(data->pgd));
+ 	return &data->iop;
+ 
+ out_free_data:
+diff --git a/drivers/of/of_reserved_mem.c b/drivers/of/of_reserved_mem.c
+index 46e1c3fbc..eef6cf19b 100644
+--- a/drivers/of/of_reserved_mem.c
++++ b/drivers/of/of_reserved_mem.c
+@@ -19,6 +19,7 @@
+ #include <linux/mm.h>
+ #include <linux/sizes.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/of_address.h>
+ #include <linux/sort.h>
+ #include <linux/slab.h>
+ #include <linux/memblock.h>
+@@ -611,6 +612,32 @@ struct reserved_mem *of_reserved_mem_lookup(struct device_node *np)
+ 		if (!strcmp(reserved_mem[i].name, name))
+ 			return &reserved_mem[i];
+ 
++#ifdef CONFIG_LKL
++	{
++		static struct reserved_mem extra[32];
++		static int nextra;
++		static DEFINE_MUTEX(lock);
++		struct reserved_mem *rm = NULL;
++		struct resource r;
++
++		mutex_lock(&lock);
++		for (i = 0; i < nextra && !rm; i++)
++			if (!strcmp(extra[i].name, name))
++				rm = &extra[i];
++		if (!rm && nextra < ARRAY_SIZE(extra) &&
++		    !of_address_to_resource(np, 0, &r)) {
++			rm = &extra[nextra++];
++			rm->name = name;
++			rm->base = r.start;
++			rm->size = resource_size(&r);
++			pr_info("lkl: reserved memory %s: %pa+%pa\n",
++				name, &rm->base, &rm->size);
++		}
++		mutex_unlock(&lock);
++		if (rm)
++			return rm;
++	}
++#endif
+ 	return NULL;
+ }
+ EXPORT_SYMBOL_GPL(of_reserved_mem_lookup);
 diff --git a/drivers/pci/of.c b/drivers/pci/of.c
-index dacea3fc5..3fce2741f 100644
+index dacea3fc5..3cbe1aa92 100644
 --- a/drivers/pci/of.c
 +++ b/drivers/pci/of.c
-@@ -378,6 +378,12 @@ static int devm_of_pci_get_host_bridge_resources(struct device *dev,
+@@ -378,6 +378,11 @@ static int devm_of_pci_get_host_bridge_resources(struct device *dev,
  		 */
  		if (range.cpu_addr == OF_BAD_ADDR || range.size == 0)
  			continue;
-+#ifndef CONFIG_MMU
-+		/* No port I/O without an MMU to map it (Sunbeam driver
-+		 * hosts): devices use their memory BARs. */
++#ifdef CONFIG_LKL
++		/* No port I/O in Sunbeam driver hosts: devices use their memory BARs. */
 +		if ((range.flags & IORESOURCE_TYPE_BITS) == IORESOURCE_IO)
 +			continue;
 +#endif
@@ -1072,7 +1545,7 @@ index dacea3fc5..3fce2741f 100644
  		err = of_pci_range_to_resource(&range, dev_node, &tmp_res);
  		if (err)
 diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
-index 29ad510e8..2fca94f85 100644
+index 29ad510e8..44fc2709b 100644
 --- a/drivers/pmdomain/core.c
 +++ b/drivers/pmdomain/core.c
 @@ -755,6 +755,10 @@ static int _genpd_power_off(struct generic_pm_domain *genpd, bool timed)
@@ -1096,6 +1569,29 @@ index 29ad510e8..2fca94f85 100644
  	genpd->device_count = 0;
  	genpd->provider = NULL;
  	genpd->device_id = -ENXIO;
+@@ -2923,6 +2930,8 @@ static int __genpd_dev_pm_attach(struct device *dev, struct device *base_dev,
+ 		mutex_unlock(&gpd_list_lock);
+ 		dev_dbg(dev, "%s() failed to find PM domain: %ld\n",
+ 			__func__, PTR_ERR(pd));
++		if (IS_ENABLED(CONFIG_LKL))
++			return -EPROBE_DEFER;
+ 		return driver_deferred_probe_check_state(base_dev);
+ 	}
+ 
+diff --git a/drivers/pmdomain/qcom/rpmpd.c b/drivers/pmdomain/qcom/rpmpd.c
+index 0be6b3026..f12ff914a 100644
+--- a/drivers/pmdomain/qcom/rpmpd.c
++++ b/drivers/pmdomain/qcom/rpmpd.c
+@@ -1144,6 +1144,9 @@ static void rpmpd_sync_state(struct device *dev)
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (IS_ENABLED(CONFIG_LKL))
++		return;
++
+ 	mutex_lock(&rpmpd_lock);
+ 	for (i = 0; i < desc->num_pds; i++) {
+ 		pd = rpmpds[i];
 diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
 index 117976681..d43a60b40 100644
 --- a/drivers/regulator/core.c
@@ -1128,3 +1624,18 @@ index cf4b11be3..66e3ee598 100644
  	struct device dev;
  	struct dev_pm_domain domain;	/* PM domain operations */
  	struct list_head gpd_list_node;	/* Node in the global PM domains list */
+diff --git a/include/asm-generic/current.h b/include/asm-generic/current.h
+--- a/include/asm-generic/current.h
++++ b/include/asm-generic/current.h
+@@ -5,7 +5,10 @@
+ #ifndef __ASSEMBLY__
+ #include <linux/thread_info.h>
+ 
+-#define get_current() (current_thread_info()->task)
++static __always_inline struct task_struct *get_current(void)
++{
++	return current_thread_info()->task;
++}
+ #define current get_current()
+ #endif
+ 

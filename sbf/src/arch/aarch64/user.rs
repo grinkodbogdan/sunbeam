@@ -114,7 +114,7 @@ fn save_state(r: &mut UserRegs) {
 /// `r.root` must be a live root mapping only memory owned by the address
 /// space; `r.pc`/`r.sp` must be user addresses.
 pub(crate) unsafe fn enter(r: &mut UserRegs) -> u64 {
-    r.pstate &= 0xF000_0000; // EL0t, interrupts unmasked; keep only NZCV
+    r.pstate = (r.pstate & 0xF000_0000) | (1 << 6); // EL0t, IRQ unmasked, FIQ masked; keep NZCV
     // SAFETY: forwarded to caller.
     unsafe {
         load_state(r);

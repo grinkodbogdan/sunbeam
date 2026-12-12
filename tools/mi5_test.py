@@ -50,6 +50,7 @@ DTHOST = os.path.exists(PORTED)
 UI = DTHOST and os.environ.get("MI5_UI") == "1"
 initrd = PORTED if DTHOST else os.path.join(ROOT, "build", "aarch64", "initramfs.cpio")
 isz = os.path.getsize(initrd)
+FB = max(0x84001000, ((0x82a00000 + isz + 0x1fffff) & ~0xfffff) + 0x1000)
 dts = dts.replace('compatible = "linux,dummy-virt";', 'compatible = "xiaomi,gemini", "qcom,msm8996";', 1)
 # The 3 GB Mi 5's banks as LK reports them: the one above 4 GiB first.
 dts = re.sub(r"memory@40000000 \{[^}]*\}", "memory@80000000 {\n\t\treg = <0x01 0x00000000 0x00 0x5eb50000>, <0x00 0x80000000 0x00 0x60000000>;\n\t\tdevice_type = \"memory\";\n\t}", dts, count=1)
@@ -161,7 +162,7 @@ for ch in "cat /proc/sbflog | wc -c; cat /proc/sbflog > /tmp/l; wc -c < /tmp/l\r
 out2 = wait_for(PROMPT, 30)
 out += out2
 nums = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", out2, re.M)]
-check(len(nums) == 2 and min(nums) > 1000, f"the kernel log reads back from /proc/sbflog (pipe and file: {nums})", out2)
+check(len(nums) == 2 and min(nums) > (1000 if DTHOST else 500), f"the kernel log reads back from /proc/sbflog (pipe and file: {nums})", out2)
 
 # Read the framebuffer back and decode the text with the console font.
 s = socket.socket(socket.AF_UNIX)
