@@ -85,3 +85,7 @@ CONFIG_CHARGER_QCOM_SMBCHG=y
 CONFIG_REGULATOR_USERSPACE_CONSUMER=y
 # The phone's own storage (userdata) for the music: ext4 or F2FS
 CONFIG_F2FS_FS=y
+# i2c-dev (sbctl i2c scan, to find the speaker amplifier) and the
+# NXP TFA989x amplifier driver (the loudspeaker, once its bus is known)
+CONFIG_I2C_CHARDEV=y
+CONFIG_SND_SOC_TFA989X=y

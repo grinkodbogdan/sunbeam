@@ -178,3 +178,14 @@
 &bluetooth {
 	max-speed = <1000000>;
 };
+
+/* The loudspeaker amplifier's reset line (SPKR_PA_RST, TFA98xx: high =
+ * reset): released, so it answers on its i2c bus (sbctl i2c scan). */
+&tlmm {
+	spkr-pa-rst-hog {
+		gpio-hog;
+		gpios = <2 0>;
+		output-low;
+		line-name = "SPKR_PA_RST";
+	};
+};

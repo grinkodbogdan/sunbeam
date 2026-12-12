@@ -191,16 +191,34 @@ static void bt_report(void)
 	pthread_mutex_unlock(&btlock);
 }
 
-static int mgmt_send(uint16_t op, const void *p, uint16_t len)
+/* The controller's index: hci0 normally, but a controller whose setup
+ * failed and was registered again comes back as hci1, hci2...; every
+ * command to a gone index is answered "invalid index" (0x11). Learnt from
+ * the index lists and index-added events. */
+static uint16_t bt_idx;
+
+static int mgmt_send_to(uint16_t idx, uint16_t op, const void *p, uint16_t len)
 {
 	uint8_t b[300];
 	if (mgmt < 0 || len > sizeof b - 6)
 		return -1;
 	b[0] = (uint8_t)op, b[1] = (uint8_t)(op >> 8);
-	b[2] = 0, b[3] = 0; /* hci0 */
+	b[2] = (uint8_t)idx, b[3] = (uint8_t)(idx >> 8);
 	b[4] = (uint8_t)len, b[5] = (uint8_t)(len >> 8);
 	memcpy(b + 6, p, len);
 	return lkl_sys_write(mgmt, b, (size_t)len + 6) < 0 ? -1 : 0;
+}
+
+static int mgmt_send(uint16_t op, const void *p, uint16_t len)
+{
+	return mgmt_send_to(bt_idx, op, p, len);
+}
+
+/* asks for the configured and unconfigured index lists (answers below) */
+static void bt_find_index(void)
+{
+	mgmt_send_to(0xffff, 0x0003, NULL, 0);
+	mgmt_send_to(0xffff, 0x0036, NULL, 0);
 }
 
 /* EIR: the name (complete or short) and class of device */
@@ -238,6 +256,7 @@ static void *mgmt_thread(void *u)
 			continue;
 		}
 		uint16_t ev = (uint16_t)(b[0] | b[1] << 8);
+		uint16_t evidx = (uint16_t)(b[2] | b[3] << 8);
 		uint8_t *p = b + 6;
 		if (ev != 0x0012)
 			printf("bt: event %#x (%ld bytes)\n", ev, n);
@@ -261,11 +280,21 @@ static void *mgmt_thread(void *u)
 			break;
 		}
 		case 0x001d: /* unconfigured index added: its patch is loaded, give it an address */
-			printf("bt: controller needs an address\n");
+			bt_idx = evidx;
+			printf("bt: controller hci%u needs an address\n", evidx);
 			bt_set_address();
 			break;
+		case 0x0005: /* index removed */
+		case 0x001e: /* unconfigured index removed */
+			printf("bt: hci%u went away\n", evidx);
+			if (ev == 0x0005 && evidx == bt_idx) {
+				snprintf(bt_state, sizeof bt_state, "starting");
+				bt_report();
+			}
+			break;
 		case 0x0004: /* index added: the controller, now configured */
-			printf("bt: controller configured\n");
+			bt_idx = evidx;
+			printf("bt: controller hci%u configured\n", evidx);
 			bt_settings();
 			snprintf(bt_state, sizeof bt_state, "ready");
 			if (scan_wanted) {
@@ -282,6 +311,27 @@ static void *mgmt_thread(void *u)
 		case 0x0002: { /* command status */
 			uint16_t op = (uint16_t)(p[0] | p[1] << 8);
 			uint8_t st = p[2];
+			if (ev == 0x0001 && !st && (op == 0x0003 || op == 0x0036) && n >= 6 + 5) {
+				/* index list: count, then the indices */
+				int cnt = p[3] | p[4] << 8;
+				if (cnt > 0) {
+					bt_idx = (uint16_t)(p[5] | p[6] << 8);
+					printf("bt: %s controller hci%u\n", op == 0x0003 ? "configured" : "unconfigured", bt_idx);
+					if (op == 0x0036)
+						bt_set_address();
+					else {
+						bt_settings();
+						if (scan_wanted) {
+							uint8_t t = 1;
+							usleep(300000);
+							mgmt_send(0x0023, &t, 1);
+							search_started = now_us();
+							scan_wanted = 0;
+						}
+					}
+				}
+				break;
+			}
 			if (st)
 				printf("bt: management command %#x failed: status %#x\n", op, st);
 			if (st == 0x11 && (op == 0x0023 || op == 0x0005) && now_us() - readdr_at > 3000000) {
@@ -290,6 +340,7 @@ static void *mgmt_thread(void *u)
 				 * it reports configured */
 				if (op == 0x0023)
 					scan_wanted = 1;
+				bt_find_index(); /* maybe it came back as another index */
 				bt_set_address();
 				snprintf(bt_state, sizeof bt_state, "starting");
 				bt_report();
@@ -429,6 +480,8 @@ static int bt_init(void)
 	pthread_t t;
 	pthread_create(&t, NULL, mgmt_thread, NULL);
 	pthread_detach(t);
+	bt_find_index();
+	usleep(300000);
 	bt_set_address();
 	usleep(1500000); /* the controller comes back configured (index added) */
 	bt_settings();
@@ -1454,6 +1507,13 @@ static int gadget_busy(void)
 	return rd(p, st, sizeof st) > 0 && strcmp(st, "not attached") != 0;
 }
 
+/* any hciN (the index changes when a failed setup registers it again) */
+static int bt_present(void)
+{
+	char e[64];
+	return first_entry("/sysfs/class/bluetooth", e, sizeof e) == 0 && !strncmp(e, "hci", 3);
+}
+
 static void *usb_thread(void *u)
 {
 	(void)u;
@@ -1469,7 +1529,7 @@ static void *usb_thread(void *u)
 			files_changed = 0;
 			scan_all();
 		}
-		if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && !lkl_sys_access("/sysfs/class/bluetooth/hci0", 0)) {
+		if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && bt_present()) {
 			bt_init();
 			bt_report();
 		}

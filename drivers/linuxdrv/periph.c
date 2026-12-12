@@ -630,6 +630,76 @@ static int vibrate_cmd(const char *arg, char *out, size_t outsz)
 	return -1;
 }
 
+/* ---- i2c scan: which chips answer on which bus (to find the speaker
+ * amplifier, an NXP TFA98xx at 0x34..0x37, whose revision register 3
+ * reads 0x80 for a TFA9890) ---- */
+
+struct sb_i2c_msg { uint16_t addr, flags, len; uint8_t *buf; };
+struct sb_i2c_rdwr { struct sb_i2c_msg *msgs; uint32_t n; };
+
+static int i2c_xfer(int fd, int addr, uint8_t reg, uint8_t *rx, int rxlen)
+{
+	struct sb_i2c_msg m[2] = { { (uint16_t)addr, 0, 1, &reg }, { (uint16_t)addr, 1 /* I2C_M_RD */, (uint16_t)rxlen, rx } };
+	struct sb_i2c_rdwr x = { m, 2 };
+	return (int)lkl_sys_ioctl(fd, 0x0707 /* I2C_RDWR */, (unsigned long)&x);
+}
+
+static void i2c_scan(char *out, size_t outsz)
+{
+	size_t o = 0;
+	out[0] = 0;
+	for (int bus = 0; bus < 16; bus++) {
+		char path[96], dev[32], link[160] = "";
+		snprintf(path, sizeof path, "/sysfs/class/i2c-dev/i2c-%d/dev", bus);
+		int f = lkl_sys_open(path, LKL_O_RDONLY, 0);
+		if (f < 0)
+			continue;
+		char d[16] = "";
+		long r = lkl_sys_read(f, d, sizeof d - 1);
+		lkl_sys_close(f);
+		if (r <= 0)
+			continue;
+		d[r] = 0;
+		unsigned maj = 0, min = 0;
+		sscanf(d, "%u:%u", &maj, &min);
+		snprintf(dev, sizeof dev, "/dev/i2c-%d", bus);
+		lkl_sys_mknod(dev, LKL_S_IFCHR | 0600, (maj << 8) | min);
+		snprintf(path, sizeof path, "/sysfs/bus/i2c/devices/i2c-%d", bus);
+		long ln = lkl_sys_readlink(path, link, sizeof link - 1);
+		if (ln > 0)
+			link[ln] = 0;
+		const char *at = strrchr(link, '/');
+		/* the controller: .../75b6000.i2c/i2c-N -> 75b6000.i2c */
+		char ctl[48] = "?";
+		if (at) {
+			const char *p = at;
+			while (p > link && p[-1] != '/')
+				p--;
+			const char *q = p - 1;
+			while (q > link && q[-1] != '/')
+				q--;
+			snprintf(ctl, sizeof ctl, "%.*s", (int)(p - 1 - q), q);
+		}
+		int fd = lkl_sys_open(dev, LKL_O_RDWR, 0);
+		if (fd < 0)
+			continue;
+		o += (size_t)snprintf(out + o, outsz - o, "i2c-%d (%s):", bus, ctl);
+		for (int a = 0x08; a < 0x78 && o < outsz - 64; a++) {
+			uint8_t v[2];
+			if (i2c_xfer(fd, a, 0, v, 1) < 0)
+				continue;
+			o += (size_t)snprintf(out + o, outsz - o, " %02x", a);
+			if (a >= 0x34 && a <= 0x37 && i2c_xfer(fd, a, 3, v, 2) >= 0)
+				o += (size_t)snprintf(out + o, outsz - o, "[rev %02x%02x%s]", v[0], v[1],
+						      v[1] == 0x80 ? " TFA9890" : "");
+		}
+		o += (size_t)snprintf(out + o, outsz - o, "\n");
+		lkl_sys_close(fd);
+	}
+	if (!o)
+		snprintf(out, outsz, "i2c: no buses\n");
+}
+
 /* ---- IPC server (/tmp/sbctl.req -> /tmp/sbctl.resp) ---- */
 
 static void *lkl_restart(void *mode)
@@ -658,6 +728,8 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		else if (strcmp(sub, "route") == 0) audio_route(out, outsz);
 		else if (strcmp(sub, "start") == 0) { audio_refresh(1); snprintf(out, outsz, "audio: %s\n", audio_status); }
 		else { audio_refresh(0); snprintf(out, outsz, "audio: %s\n", audio_status); }
+	} else if (strcmp(cmd, "i2c scan") == 0 || strcmp(cmd, "i2c") == 0) {
+		i2c_scan(out, outsz);
 	} else if (strncmp(cmd, "power", 5) == 0) {
 		out[0] = 0;
 		power_refresh(out, outsz);
@@ -695,7 +767,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		reboot(RB_AUTOBOOT);
 	} else {
 		snprintf(out, outsz,
-			 "sbctl commands: wifi | gpu | bt | audio [status|route|beep] | power | brightness [val] | vibrate [ms] | led [val] | media [play N|toggle|next|prev|stop|vol N|list] | bt [scan|connect ADDR|disconnect] | usb [host|device] | devices | reboot [bootloader]\n");
+			 "sbctl commands: wifi | gpu | bt | audio [status|route|beep] | power | brightness [val] | vibrate [ms] | led [val] | media [play N|toggle|next|prev|stop|vol N|list] | bt [scan|connect ADDR|disconnect] | usb [host|device] | i2c scan | devices | reboot [bootloader]\n");
 	}
 }
 
