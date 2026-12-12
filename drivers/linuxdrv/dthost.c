@@ -240,12 +240,11 @@ static struct irqfwd { int efd, irq; pthread_t th; volatile int quit; unsigned l
 static void *irq_thread(void *p)
 {
 	struct irqfwd *f = p;
+	/* a blocking read waits on this eventfd alone (poll would wake this
+	 * thread for every other interrupt and file in the system too) */
 	while (!f->quit) {
-		struct pollfd pf = { f->efd, POLLIN, 0 };
-		if (poll(&pf, 1, 500) != 1)
-			continue;
 		uint64_t n;
-		if (read(f->efd, &n, 8) == 8) {
+		if (read(f->efd, &n, 8) == 8 && !f->quit) {
 			f->count++;
 			lkl_trigger_irq(f->irq);
 		}
@@ -302,6 +301,8 @@ static void dt_irq_release(int hwirq)
 	uint32_t n = (uint32_t)hwirq;
 	ioctl(hw, SBHW_IRQ_FREE, &n);
 	irqs[hwirq].quit = 1;
+	uint64_t one = 1;
+	write(irqs[hwirq].efd, &one, 8); /* wakes its thread's read */
 	pthread_join(irqs[hwirq].th, NULL);
 	close(irqs[hwirq].efd);
 	irqs[hwirq].efd = 0;
@@ -466,7 +467,82 @@ static const struct { const char *part, *fs, *dirs; } fw_parts[] = {
 	{ "system", "ext4", "etc/firmware,etc/firmware/wlan/qca_cld,vendor/firmware,system/etc/firmware,system/vendor/firmware" },
 };
 
-static char fwdirs[1024];
+static char fwdirs[4000];
+
+static void fwdirs_add(const char *dir)
+{
+	size_t l = strlen(dir);
+	for (const char *p = fwdirs; (p = strstr(p, dir)); p += l)
+		if ((p == fwdirs || p[-1] == ',') && (p[l] == ',' || !p[l]))
+			return; /* already listed */
+	if (strlen(fwdirs) + l + 2 >= sizeof fwdirs)
+		return;
+	if (fwdirs[0])
+		strcat(fwdirs, ",");
+	strcat(fwdirs, dir);
+}
+
+/* Where else a ROM keeps firmware: every directory holding firmware-looking
+ * files (any vendor's layout, as Halium-style ports find them), skipping
+ * the trees that hold apps, libraries and media. */
+static int fw_like(const char *n)
+{
+	static const char *ext[] = { ".mdt", ".mbn", ".b00", ".bin", ".fw", ".fw2", ".tlv", ".elf", ".hcd", ".nvm", NULL };
+	const char *dot = strrchr(n, '.');
+	if (!dot)
+		return 0;
+	for (int i = 0; ext[i]; i++)
+		if (!strcasecmp(dot, ext[i]))
+			return 1;
+	return 0;
+}
+
+static void fw_walk(const char *dir, int depth)
+{
+	static const char *skip[] = { "app", "priv-app", "framework", "fonts", "media", "usr", "bin", "xbin", "lib", "lib64",
+				      "overlay", "tts", "lost+found", "res", "preloaded", "data-app", "operator", "cust", "etc/security", NULL };
+	int d = lkl_sys_open(dir, LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (d < 0)
+		return;
+	char buf[4096];
+	long len;
+	int has_fw = 0;
+	char subs[64][64];
+	int nsub = 0;
+	while ((len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len;) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			if (de->d_name[0] == '.')
+				continue;
+			if (de->d_type == 4 /* DT_DIR */) {
+				int sk = 0;
+				for (int i = 0; skip[i]; i++)
+					sk |= !strcmp(de->d_name, skip[i]);
+				/* lib/firmware is the one library directory with firmware */
+				if (!strcmp(de->d_name, "lib")) {
+					char lf[300];
+					snprintf(lf, sizeof lf, "%s/lib/firmware", dir);
+					if (lkl_sys_access(lf, 0) == 0 && depth > 0)
+						fw_walk(lf, depth - 1);
+				}
+				if (!sk && nsub < 64 && strlen(de->d_name) < 64)
+					snprintf(subs[nsub++], 64, "%s", de->d_name);
+			} else if (!has_fw && fw_like(de->d_name)) {
+				has_fw = 1;
+			}
+		}
+	lkl_sys_close(d);
+	if (has_fw)
+		fwdirs_add(dir);
+	if (depth <= 0)
+		return;
+	for (int i = 0; i < nsub; i++) {
+		char sub[300];
+		snprintf(sub, sizeof sub, "%s/%s", dir, subs[i]);
+		fw_walk(sub, depth - 1);
+	}
+}
 
 static int mount_part(const char *dev, int i)
 {
@@ -486,11 +562,8 @@ static int mount_part(const char *dev, int i)
 	while ((d = strsep(&p, ","))) {
 		char full[160];
 		snprintf(full, sizeof full, "%s/%s", dir, d);
-		if (lkl_sys_access(full, 0) == 0 && strlen(fwdirs) + strlen(full) + 2 < sizeof fwdirs) {
-			if (fwdirs[0])
-				strcat(fwdirs, ",");
-			strcat(fwdirs, full);
-		}
+		if (lkl_sys_access(full, 0) == 0)
+			fwdirs_add(full);
 	}
 	return 0;
 }
@@ -534,9 +607,31 @@ static int copy_tree(const char *from, const char *to)
 	return n;
 }
 
+/* UFS clock scaling: Linux's devfreq loop quiesces the disk to switch
+ * gears every few seconds (stalls, and a warning here each time); at the
+ * top gear storage is simply fast. */
+static void ufs_full_speed(void)
+{
+	int d = lkl_sys_open("/sysfs/bus/platform/devices", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	char buf[4096];
+	long len;
+	while (d >= 0 && (len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len;) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			char p[200];
+			snprintf(p, sizeof p, "/sysfs/bus/platform/devices/%s/clkscale_enable", de->d_name);
+			if (de->d_name[0] != '.' && lkl_sys_access(p, 0) == 0)
+				sys_put(p, "0");
+		}
+	if (d >= 0)
+		lkl_sys_close(d);
+}
+
 static void *firmware_thread(void *unused)
 {
 	(void)unused;
+	ufs_full_speed();
 	lkl_sys_mkdir("/lib", 0755);
 	int bundled = copy_tree("/lib/firmware", "/lib/firmware");
 	if (bundled)
@@ -579,9 +674,25 @@ static void *firmware_thread(void *unused)
 		if (!mounted)
 			sleep(1);
 	}
+	/* the usual places first (above), then wherever else this ROM has some */
+	for (unsigned i = 0; i < sizeof fw_parts / sizeof *fw_parts; i++) {
+		char dir[64];
+		snprintf(dir, sizeof dir, "/fw/%s", fw_parts[i].part);
+		if (lkl_sys_access(dir, 0) == 0)
+			fw_walk(dir, 5);
+	}
 	if (fwdirs[0])
 		sys_put("/sysfs/module/firmware_class/parameters/sunbeam_fwdirs", fwdirs);
 	sys_put("/sysfs/module/firmware_class/parameters/sunbeam_fw_ready", "1");
+	if (dthost_verbose)
+		printf("linuxdrv: firmware directories: %s\n", fwdirs);
+	{
+		FILE *f = fopen("/tmp/fwdirs.txt", "w");
+		if (f) {
+			fprintf(f, "%s\n", fwdirs);
+			fclose(f);
+		}
+	}
 	if (mounted)
 		dthost_ui("M firmware: from the phone's partitions (%s)", names);
 	else
@@ -758,7 +869,7 @@ void dthost_report(void)
 		lkl_sys_close(d);
 	}
 	dthost_ui("R end %d %d", bound, total);
-	if (ui_fd < 0 && bound == last_bound && total == last_total) {
+	if (bound == last_bound && total == last_total) {
 		quiet_report = 0;
 		devlist_flush();
 		return;
@@ -909,7 +1020,7 @@ void dthost_watch_input(int seconds)
 		long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
 		if (seconds > 0 && ms >= seconds * 1000L)
 			break;
-		if (ms >= next_irqlog && ms < 300000) {
+		if (dthost_verbose && ms >= next_irqlog && ms < 300000) {
 			log_interrupts(0);
 			log_host_irqs();
 			next_irqlog += 5000;
@@ -929,7 +1040,7 @@ void dthost_watch_input(int seconds)
 				continue;
 			while (lkl_sys_read(fds[i], (void *)&ev, sizeof ev) == sizeof ev) {
 				static int logged[16];
-				if (logged[i] < 6) {
+				if (dthost_verbose && logged[i] < 6) {
 					logged[i]++;
 					printf("linuxdrv: input event%d: type %u code %u value %d\n", i, ev.type, ev.code, ev.value);
 				}

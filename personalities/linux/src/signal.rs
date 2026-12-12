@@ -64,6 +64,7 @@ pub fn send(target: &ProcInfo, sig: u32) {
     *target.pending.lock() |= bit(sig);
     EVENTS.wake_all();
     crate::futex::interrupt();
+    crate::eventfd::interrupt();
     #[cfg(target_pointer_width = "64")]
     crate::binder::interrupt();
     tty::wake();

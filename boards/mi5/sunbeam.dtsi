@@ -111,3 +111,18 @@
 
 /* Disable cellular modem remoteproc until an RMTFS server is present. */
 &mss_pil { status = "disabled"; };
+
+/* The boot loader has already set the backlight up for this panel. Its
+ * over-voltage and short-circuit interrupts fired about 110 times a second
+ * here (the driver's string auto-detection reacting to its own toggling),
+ * which kept a CPU busy for nothing: run the backlight without them. */
+&pmi8994_wled {
+	/delete-property/ interrupts;
+	/delete-property/ interrupt-names;
+};
+
+/* The touch controller (Synaptics S3330) is a fast-mode I2C part: 400 kHz,
+ * as the vendor kernel runs it (the default is 100 kHz). */
+&blsp2_i2c6 {
+	clock-frequency = <400000>;
+};

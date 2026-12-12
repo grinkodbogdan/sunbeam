@@ -428,6 +428,7 @@ impl Thread {
         if group || *self.info.threads.lock() > 1 {
             EVENTS.wake_all();
             futex::interrupt();
+            crate::eventfd::interrupt();
             #[cfg(target_arch = "x86_64")]
             crate::nt::wake_all();
         }

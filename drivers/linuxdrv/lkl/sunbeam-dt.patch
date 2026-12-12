@@ -1019,10 +1019,10 @@ index a11358669..dde66c61f 100644
  	BUG_ON(res != (void *)va);
  }
 diff --git a/drivers/base/firmware_loader/main.c b/drivers/base/firmware_loader/main.c
-index 324a9a3c0..ed9a01a85 100644
+index 324a9a3c0..28a94d9d2 100644
 --- a/drivers/base/firmware_loader/main.c
 +++ b/drivers/base/firmware_loader/main.c
-@@ -593,6 +593,109 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
+@@ -593,6 +593,112 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
  	return rc;
  }
  
@@ -1036,7 +1036,7 @@ index 324a9a3c0..ed9a01a85 100644
 + * Until the host says the partitions are up ("ready"), requests made at
 + * boot by the init thread defer the probe; any other waits.
 + */
-+static char sunbeam_fwdirs[1024];
++static char sunbeam_fwdirs[4000];
 +static bool sunbeam_fw_ready;
 +static DECLARE_WAIT_QUEUE_HEAD(sunbeam_fw_wq);
 +
@@ -1117,6 +1117,9 @@ index 324a9a3c0..ed9a01a85 100644
 +		if (rc && len > 4 && !strcmp(path + len - 4, ".mbn")) {
 +			strcpy(path + len - 4, ".mdt");
 +			rc = sunbeam_fw_read(fw_priv, path);
++		} else if (rc && len > 4 && !strcmp(path + len - 4, ".mdt")) {
++			strcpy(path + len - 4, ".mbn"); /* some ROMs ship split images whole */
++			rc = sunbeam_fw_read(fw_priv, path);
 +		}
 +		if (!rc)
 +			dev_info(device, "firmware %s from %s\n", name, path);
@@ -1132,7 +1135,7 @@ index 324a9a3c0..ed9a01a85 100644
  /* firmware holds the ownership of pages */
  static void firmware_free_data(const struct firmware *fw)
  {
-@@ -929,6 +1032,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
+@@ -929,6 +1035,10 @@ _request_firmware(const struct firmware **firmware_p, const char *name,
  	if (ret == -ENOENT && nondirect)
  		ret = fw_get_filesystem_firmware(device, fw->priv, ".xz",
  						 fw_decompress_xz);
@@ -1225,6 +1228,35 @@ index cfc74a9e2..e1ffd22a8 100644
  
  	return 0;
  }
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 465a4cd14..7db3d1fe8 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -188,7 +188,24 @@ int adreno_zap_shader_load(struct msm_gpu *gpu, u32 pasid)
+ 		return -EPROBE_DEFER;
+ 	}
+ 
++#ifdef CONFIG_LKL
++	{
++		/* The secure world is asked once: a second authentication after
++		 * it refused one has hung TrustZone on this kind of phone. A
++		 * missing file is looked for again (partitions mount later). */
++		static int tz_err;
++		int ret;
++
++		if (tz_err)
++			return tz_err;
++		ret = zap_shader_load_mdt(gpu, adreno_gpu->info->zapfw, pasid);
++		if (ret && ret != -EPROBE_DEFER && ret != -ENOENT)
++			tz_err = ret;
++		return ret;
++	}
++#else
+ 	return zap_shader_load_mdt(gpu, adreno_gpu->info->zapfw, pasid);
++#endif
+ }
+ 
+ struct msm_gem_address_space *
 diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
 index 8c13b0870..d442b5d0e 100644
 --- a/drivers/gpu/drm/msm/msm_drv.c

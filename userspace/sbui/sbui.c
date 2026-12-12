@@ -57,9 +57,38 @@ static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *px)
 
 static int tx = -1, ty = -1, tdown, tmaxx, tmaxy;
 
+/* Every touch sample the driver host sends, in order: LVGL reads its
+ * pointer every few milliseconds, and a quick tap (down and up between two
+ * reads) would otherwise never be seen as a press. */
+static struct { int x, y, down; } tq[64];
+static unsigned tq_head, tq_tail;
+
+static void touch_push(int x, int y, int down)
+{
+	if (tq_tail - tq_head == 64) { /* full: keep the newest */
+		if (!down && !tq[(tq_tail - 1) % 64].down) {
+			tq[(tq_tail - 1) % 64].x = x, tq[(tq_tail - 1) % 64].y = y;
+			return;
+		}
+		tq_head++;
+	}
+	/* consecutive moves collapse into one: no lag behind the finger */
+	if (tq_tail != tq_head && down && tq[(tq_tail - 1) % 64].down && tq_tail - tq_head > 1) {
+		tq[(tq_tail - 1) % 64].x = x, tq[(tq_tail - 1) % 64].y = y;
+		return;
+	}
+	tq[tq_tail % 64].x = x, tq[tq_tail % 64].y = y, tq[tq_tail % 64].down = down;
+	tq_tail++;
+}
+
 static void touch_read(lv_indev_t *i, lv_indev_data_t *d)
 {
 	(void)i;
+	if (tq_head != tq_tail) {
+		tx = tq[tq_head % 64].x, ty = tq[tq_head % 64].y, tdown = tq[tq_head % 64].down;
+		tq_head++;
+		d->continue_reading = tq_head != tq_tail;
+	}
 	if (tx >= 0 && tmaxx > 0) {
 		d->point.x = tx * (W - 1) / tmaxx;
 		d->point.y = ty * (H - 1) / tmaxy;
@@ -95,7 +124,8 @@ static lv_obj_t *key_box[4], *key_last;
 static lv_obj_t *fps_label, *log_label, *last_label, *klog_label;
 static char inputs[512];
 
-#define LOGMAX 24000
+#define LOGMAX 8000
+static int log_dirty;
 static char logbuf[LOGMAX + 1];
 static size_t loglen;
 
@@ -114,8 +144,7 @@ static void log_add(const char *s, size_t n)
 	memcpy(logbuf + loglen, s, n);
 	loglen += n;
 	logbuf[loglen] = 0;
-	if (log_label)
-		lv_label_set_text_static(log_label, logbuf);
+	log_dirty = 1;
 }
 
 static lv_obj_t *card(lv_obj_t *parent, const char *title)
@@ -618,11 +647,15 @@ static void handle(char *l)
 	case 'T': {
 		int x, y, d;
 		if (sscanf(arg, "%d %d %d", &x, &y, &d) == 3) {
-			tx = x;
-			ty = y;
-			tdown = d;
-			if (lv_tabview_get_tab_active(tv) == 2)
+			if (x < 0 || y < 0)
+				break;
+			touch_push(x, y, d);
+			if (lv_tabview_get_tab_active(tv) == 2) {
+				int ox = tx, oy = ty, od = tdown;
+				tx = x, ty = y, tdown = d;
 				touch_dot(d);
+				tx = ox, ty = oy, tdown = od;
+			}
 		}
 		break;
 	}
@@ -646,6 +679,11 @@ static void handle(char *l)
 		} else {
 			int b = 0, tot = 0;
 			sscanf(arg, "end %d %d", &b, &tot);
+			static int last_b = -1, last_tot = -1;
+			if (b == last_b && tot == last_tot && ndev == npending &&
+			    !memcmp(devs, pending, sizeof(struct dev) * (size_t)npending))
+				break; /* unchanged: rebuilding the list costs a hiccup */
+			last_b = b, last_tot = tot;
 			memcpy(devs, pending, sizeof(struct dev) * (size_t)npending);
 			ndev = npending;
 			show_devices(b, tot);
@@ -758,6 +796,7 @@ int main(void)
 	lv_indev_t *in = lv_indev_create();
 	lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
 	lv_indev_set_read_cb(in, touch_read);
+	lv_timer_set_period(lv_indev_get_read_timer(in), 8);
 
 	build_ui();
 	start_host();
@@ -786,6 +825,13 @@ int main(void)
 				sleep(1);
 				start_host();
 			}
+		}
+		static uint32_t last_log;
+		if (log_dirty && log_label && tick_ms() - last_log >= 250 && lv_tabview_get_tab_active(tv) == 5) {
+			/* re-laying out the log costs a frame: only when it is shown */
+			lv_label_set_text_static(log_label, logbuf);
+			log_dirty = 0;
+			last_log = tick_ms();
 		}
 		if (tick_ms() - last_fps >= 1000) {
 			fps = frames;

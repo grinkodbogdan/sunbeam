@@ -58,6 +58,11 @@ pub trait SchedPolicy: Sync {
     fn name(&self) -> &'static str;
     /// `id` became runnable.
     fn enqueue(&self, id: TaskId);
+    /// `id` was blocked and an event woke it (an interrupt, data, a
+    /// lock): it should run soon, ahead of tasks that used their time.
+    fn enqueue_woken(&self, id: TaskId) {
+        self.enqueue(id);
+    }
     /// Choose the next task to run, or `None` to idle.
     fn pick_next(&self) -> Option<TaskId>;
 }
@@ -339,7 +344,7 @@ fn wake(id: TaskId) {
         if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
             t.state = TaskState::Ready;
             if let Some(p) = s.policy {
-                p.enqueue(id);
+                p.enqueue_woken(id);
             }
             trap::request_resched();
         }

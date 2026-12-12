@@ -78,6 +78,25 @@ pub(crate) unsafe fn smc(a: [u64; 8]) -> ([u64; 4], u64) {
     ([r0, r1, r2, r3], r6)
 }
 
+/// The core's clock, estimated: a chain of dependent adds (one cycle each
+/// on every ARMv8 core) timed against the generic counter. Tells whether
+/// the boot loader left the CPU slow; no PMU access (a hypervisor may trap
+/// it).
+pub(crate) fn estimate_mhz() -> u64 {
+    const ITERS: u64 = 250_000; // x 8 adds = 2M cycles
+    let t0 = cycles();
+    // SAFETY: register arithmetic only.
+    unsafe {
+        asm!("1:",
+            "add {a}, {a}, #1", "add {a}, {a}, #1", "add {a}, {a}, #1", "add {a}, {a}, #1",
+            "add {a}, {a}, #1", "add {a}, {a}, #1", "add {a}, {a}, #1", "add {a}, {a}, #1",
+            "subs {n}, {n}, #1", "b.ne 1b",
+            a = inout(reg) 0u64 => _, n = inout(reg) ITERS => _, options(nomem, nostack))
+    };
+    let dt = cycles() - t0;
+    if dt == 0 { 0 } else { ITERS * 8 * counter_hz() / dt / 1_000_000 }
+}
+
 pub(crate) fn halt_forever() -> ! {
     disable_irqs();
     loop {

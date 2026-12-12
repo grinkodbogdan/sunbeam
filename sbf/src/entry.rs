@@ -36,6 +36,8 @@ pub(crate) fn start(boot: BootData, entry_cycles: u64) -> ! {
         mem::frame::stats().managed * profile::FRAME_SIZE / 1024,
         time::cycle_hz() / 1_000_000
     );
+    #[cfg(target_arch = "aarch64")]
+    crate::kprintln!("[sbf] CPU clock about {} MHz", arch::cpu::estimate_mhz());
     // SAFETY: sunbeam-boot defines this symbol with exactly this signature.
     unsafe { sunbeam_kernel_main() }
 }

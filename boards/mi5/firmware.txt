@@ -10,5 +10,8 @@ qcom/a530_pfp.fw
 qcom/a530v3_gpmu.fw2
 qca/rampatch_00130302.bin
 qca/nvm_00130302.bin
+# the Mi 5's Bluetooth (QCA6174 ROME 3.2, SoC version 0x00440302)
+qca/rampatch_00440302.bin
+qca/nvm_00440302.bin
 LICENSES/LICENSE.qcom
 LICENSES/LICENSE.QualcommAtheros-ar3k
