@@ -627,7 +627,7 @@ static int a2dp_open(const uint8_t *addr)
 	a2.sbc.allocation = SBC_AM_LOUDNESS;
 	a2.sbc.endian = SBC_LE;
 	a2.sbc.mode = conf[8] & 0x01 ? SBC_MODE_JOINT_STEREO : SBC_MODE_STEREO;
-	a2.sbc.bitpool = conf[11];
+	a2.sbc.bitpool = conf[11] > 35 ? 35 : conf[11]; /* start mid; raised while the link keeps up */
 	a2.maxbp = conf[11];
 	a2.sig = s, a2.media = m, a2.omtu = omtu, a2.seid = seid;
 	memcpy(a2.a, addr, 6);
@@ -1112,7 +1112,8 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 		*sent += (uint64_t)n;
 		uint64_t due = *t0 + *sent * 1000000u / (uint64_t)a2.rate;
 		uint64_t now = now_us();
-		static uint64_t last_log, stalls, last_adapt;
+		static uint64_t last_log, stalls, last_adapt, stalls_at_adapt, last_cut;
+		static int ceil_bp = 99;
 		if (now > due + 100000)
 			stalls++;
 		/* The link carries less than the stream needs (Bluetooth's UART
@@ -1121,10 +1122,18 @@ static int out_write(int16_t *pcm, int frames, int rate, uint64_t *t0, uint64_t 
 		 * again when there is room. Lower quality instead of gaps. */
 		if (now - last_adapt > 1000000) {
 			pthread_mutex_lock(&a2lock);
-			if (now > due + 200000 && a2.sbc.bitpool > 14)
-				a2.sbc.bitpool = (uint8_t)(a2.sbc.bitpool * 3 / 4);
-			else if (now + 100000 < due && a2.sbc.bitpool < a2.maxbp)
-				a2.sbc.bitpool++;
+			int bp = a2.sbc.bitpool;
+			if (now > due + 200000 && bp > 14) {
+				/* too much: drop, and stay below this level for a while */
+				ceil_bp = bp - 2;
+				a2.sbc.bitpool = (uint8_t)(bp * 3 / 4 < 14 ? 14 : bp * 3 / 4);
+				last_cut = now;
+			} else if (stalls == stalls_at_adapt && now + 100000 < due && bp < a2.maxbp && bp < ceil_bp) {
+				a2.sbc.bitpool++; /* a clean second: a little more quality */
+			}
+			if (now - last_cut > 30000000 && ceil_bp < 99)
+				ceil_bp++, last_cut = now; /* retry higher, slowly */
+			stalls_at_adapt = stalls;
 			pthread_mutex_unlock(&a2lock);
 			last_adapt = now;
 		}

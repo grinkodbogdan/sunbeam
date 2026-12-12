@@ -7,6 +7,17 @@ use alloc::sync::Arc;
 use sbf::sync::SpinLock;
 use sbf::task::WaitQueue;
 
+/// Woken whenever a pipe becomes readable or writable, for a personality's
+/// poll/select sleepers (so they wake at once instead of on their next
+/// periodic check).
+pub static POLL_WAKE: WaitQueue = WaitQueue::new();
+
+#[inline]
+fn poll_wake() {
+    #[cfg(target_arch = "aarch64")]
+    POLL_WAKE.wake_all();
+}
+
 pub const CAPACITY: usize = 4096;
 
 struct State {
@@ -40,10 +51,12 @@ impl Pipe {
     pub fn drop_reader(&self) {
         self.state.lock().readers -= 1;
         self.writable.wake_all();
+        poll_wake();
     }
     pub fn drop_writer(&self) {
         self.state.lock().writers -= 1;
         self.readable.wake_all();
+        poll_wake();
     }
 
     /// Data waiting, or end of file.
@@ -72,6 +85,7 @@ impl Pipe {
                     }
                     drop(s);
                     self.writable.wake_all();
+        poll_wake();
                     return Ok(n);
                 }
                 if s.writers == 0 {
@@ -102,6 +116,7 @@ impl Pipe {
                 }
             }
             self.readable.wake_all();
+        poll_wake();
             if done < data.len() {
                 if nonblock {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };

@@ -32,6 +32,10 @@ mod eventfd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
 mod fd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")))]
+#[cfg(target_arch = "aarch64")]
+mod futex;
+#[cfg(not(target_arch = "aarch64"))]
+#[path = "futex_shared.rs"]
 mod futex;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr", feature = "micro")), target_pointer_width = "64"))]
 mod mm;

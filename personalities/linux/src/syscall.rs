@@ -822,8 +822,24 @@ fn do_poll(t: &mut Thread, fds_ptr: usize, n: usize, timeout_ms: i64) -> R {
         if t.info.killed() {
             return Err(EINTR);
         }
-        task::sleep_ms(10);
-        waited += 10;
+        // until something that can make an fd ready happens (pipes,
+        // eventfds, sockets... wake EVENTS) or 10 ms pass (sources that do
+        // not), instead of always sleeping 10 ms
+        #[cfg(target_arch = "aarch64")]
+        {
+            let t0 = sbf::time::uptime_us();
+            let mut step = 10_000u64;
+            if timeout_ms > 0 {
+                step = step.min(((timeout_ms - waited).max(1) as u64) * 1000);
+            }
+            process::EVENTS.wait_once_deadline(t0 + step);
+            waited += ((sbf::time::uptime_us() - t0) / 1000).max(1) as i64;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            task::sleep_ms(10);
+            waited += 10;
+        }
     }
 }
 
@@ -885,8 +901,16 @@ fn sys_select(t: &mut Thread, nfds: usize, rp: usize, wp: usize, ep: usize, tp: 
         if t.info.killed() {
             return Err(EINTR);
         }
-        let wait = if timeout_ms < 0 { 10 } else { ((deadline - now) / 1000).clamp(1, 10) as u64 };
-        task::sleep_ms(wait);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let wait_us = if timeout_ms < 0 { 10_000 } else { ((deadline - now) as u64).clamp(1000, 10_000) };
+            process::EVENTS.wait_once_deadline(sbf::time::uptime_us() + wait_us);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let wait = if timeout_ms < 0 { 10 } else { ((deadline - now) / 1000).clamp(1, 10) as u64 };
+            task::sleep_ms(wait);
+        }
     }
 }
 

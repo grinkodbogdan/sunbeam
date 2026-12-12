@@ -417,6 +417,52 @@ impl WaitQueue {
         }
     }
 
+    /// Like `wait_until`, but gives up at `deadline_us` (uptime): the task
+    /// sleeps until a wake-up or the deadline, whichever comes first (no
+    /// polling). True if `cond()` held.
+    pub fn wait_until_deadline(&self, mut cond: impl FnMut() -> bool, deadline_us: u64) -> bool {
+        assert_task_context("WaitQueue::wait_until_deadline");
+        loop {
+            let _g = IrqGuard::new();
+            if cond() {
+                return true;
+            }
+            if !self.sleep_queued(deadline_us) {
+                return cond();
+            }
+        }
+    }
+
+    /// Sleeps until this queue is woken or `deadline_us` passes, once (for
+    /// callers that re-check their own conditions, like poll). False when
+    /// the deadline had already passed.
+    pub fn wait_once_deadline(&self, deadline_us: u64) -> bool {
+        assert_task_context("WaitQueue::wait_once_deadline");
+        let _g = IrqGuard::new();
+        self.sleep_queued(deadline_us)
+    }
+
+    /// (interrupts disabled by the caller)
+    fn sleep_queued(&self, deadline_us: u64) -> bool {
+        let now = time::uptime_us();
+        if now >= deadline_us {
+            return false;
+        }
+        let me = current();
+        assert!(me.0 != 0, "idle task cannot block");
+        self.waiters.lock().push(me);
+        {
+            let mut s = SCHED.lock();
+            let cur = s.current;
+            let ticks = ((deadline_us - now) * time::TICK_HZ).div_ceil(1_000_000).max(1);
+            s.tcb(cur).wake_at = time::ticks() + ticks;
+        }
+        reschedule(TaskState::Sleeping);
+        // woken or timed out: our entry may still be queued
+        self.waiters.lock().retain(|&id| id != me);
+        true
+    }
+
     /// Wakes every waiter. Safe to call from interrupt handlers.
     pub fn wake_all(&self) {
         let waiters = core::mem::take(&mut *self.waiters.lock());

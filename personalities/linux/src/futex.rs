@@ -2,16 +2,18 @@
 //! variables, joins and barriers.
 //!
 //! A futex is a 32-bit word in a process's memory, identified by its
-//! address space and address. Waiters sit in one table (sleeping on one
-//! queue); a wake marks matching waiters and wakes the queue. The value
-//! check and the enqueue happen under the table lock, which masks
-//! interrupts, so a wake between them cannot be lost (one CPU).
+//! address space and address. Waiters sit in one table, each sleeping on
+//! its own queue; a wake marks matching waiters and wakes only them (one
+//! shared queue woke every thread in the system on every futex wake: a
+//! driver host has dozens). The value check and the enqueue happen under
+//! the table lock, which masks interrupts, so a wake between them cannot
+//! be lost (one CPU).
 
 use crate::process::Thread;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use sbf::sync::SpinLock;
-use sbf::task::{self, WaitQueue};
+use sbf::task::WaitQueue;
 use sbf::vm::SharedSpace;
 use sunbeam_kernel::vfs::errno::*;
 
@@ -30,11 +32,11 @@ struct Waiter {
     addr: usize,
     bitset: u32,
     woken: bool,
+    q: Arc<WaitQueue>,
 }
 
 static WAITERS: SpinLock<Vec<Waiter>> = SpinLock::new(Vec::new());
 static NEXT_ID: SpinLock<u64> = SpinLock::new(1);
-static QUEUE: WaitQueue = WaitQueue::new();
 
 fn key(space: &SharedSpace) -> usize {
     Arc::as_ptr(space) as usize
@@ -42,26 +44,29 @@ fn key(space: &SharedSpace) -> usize {
 
 /// Wakes every futex waiter so it re-checks for signals and group exit.
 pub fn interrupt() {
-    QUEUE.wake_all();
+    let qs: Vec<Arc<WaitQueue>> = WAITERS.lock().iter().map(|w| w.q.clone()).collect();
+    for q in qs {
+        q.wake_all();
+    }
 }
 
 /// Wakes up to `n` waiters on `addr` whose bitset intersects `bitset`.
 pub fn wake(space: &SharedSpace, addr: usize, n: usize, bitset: u32) -> usize {
     let k = key(space);
-    let mut woken = 0;
+    let mut qs = Vec::new();
     for w in WAITERS.lock().iter_mut() {
-        if woken == n {
+        if qs.len() == n {
             break;
         }
         if !w.woken && w.space == k && w.addr == addr && w.bitset & bitset != 0 {
             w.woken = true;
-            woken += 1;
+            qs.push(w.q.clone());
         }
     }
-    if woken > 0 {
-        QUEUE.wake_all();
+    for q in &qs {
+        q.wake_all();
     }
-    woken
+    qs.len()
 }
 
 fn read_word(t: &mut Thread, addr: usize) -> Result<u32, Errno> {
@@ -82,6 +87,7 @@ fn wait(t: &mut Thread, addr: usize, val: u32, deadline: Option<u64>, bitset: u3
         *n
     };
     let k = key(&t.space);
+    let q = Arc::new(WaitQueue::new());
     {
         let mut ws = WAITERS.lock();
         let mut b = [0u8; 4];
@@ -89,19 +95,15 @@ fn wait(t: &mut Thread, addr: usize, val: u32, deadline: Option<u64>, bitset: u3
         if u32::from_le_bytes(b) != val {
             return Err(EAGAIN);
         }
-        ws.push(Waiter { id, space: k, addr, bitset, woken: false });
+        ws.push(Waiter { id, space: k, addr, bitset, woken: false, q: q.clone() });
     }
     let woken = || WAITERS.lock().iter().any(|w| w.id == id && w.woken);
     let info = t.info.clone();
     match deadline {
-        None => QUEUE.wait_until(|| woken() || info.killed()),
-        Some(d) => loop {
-            let now = sbf::time::uptime_us();
-            if woken() || info.killed() || now >= d {
-                break;
-            }
-            task::sleep_ms((d - now).div_ceil(1000).min(10));
-        },
+        None => q.wait_until(|| woken() || info.killed()),
+        Some(d) => {
+            q.wait_until_deadline(|| woken() || info.killed(), d);
+        }
     }
     let was_woken = {
         let mut ws = WAITERS.lock();

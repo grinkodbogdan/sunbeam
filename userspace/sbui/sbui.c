@@ -443,6 +443,13 @@ static void build_music(lv_obj_t *t)
 	lv_list_add_text(mu_lib, "No songs yet");
 }
 
+/* only touch a label when its text changes (each change redraws it) */
+static void set_text(lv_obj_t *l, const char *t)
+{
+	if (strcmp(lv_label_get_text(l), t))
+		lv_label_set_text(l, t);
+}
+
 static void handle_music(char kind, char *arg)
 {
 	if (kind == 'm') {
@@ -455,13 +462,17 @@ static void handle_music(char kind, char *arg)
 			return;
 		*t1 = 0, *t2 = 0;
 		snprintf(out, sizeof out, "Output: %s", rest);
-		lv_label_set_text(mu_out, out);
-		lv_label_set_text(mu_title, t1[1] ? t1 + 1 : "Nothing playing");
-		lv_label_set_text(mu_artist, t2[1] ? t2 + 1 : "");
-		lv_label_set_text(mu_play_lbl, !strcmp(st, "play") ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-		lv_label_set_text_fmt(mu_time, "%d:%02d / %d:%02d", pos / 60, pos % 60, dur / 60, dur % 60);
-		lv_bar_set_value(mu_bar, dur > 0 ? (pos * 1000 / dur > 1000 ? 1000 : pos * 1000 / dur) : 0, LV_ANIM_OFF);
-		if (!lv_slider_is_dragged(mu_vol))
+		set_text(mu_out, out);
+		set_text(mu_title, t1[1] ? t1 + 1 : "Nothing playing");
+		set_text(mu_artist, t2[1] ? t2 + 1 : "");
+		set_text(mu_play_lbl, !strcmp(st, "play") ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+		char tm[32];
+		snprintf(tm, sizeof tm, "%d:%02d / %d:%02d", pos / 60, pos % 60, dur / 60, dur % 60);
+		set_text(mu_time, tm);
+		int bv = dur > 0 ? (pos * 1000 / dur > 1000 ? 1000 : pos * 1000 / dur) : 0;
+		if (lv_bar_get_value(mu_bar) != bv)
+			lv_bar_set_value(mu_bar, bv, LV_ANIM_OFF);
+		if (!lv_slider_is_dragged(mu_vol) && lv_slider_get_value(mu_vol) != v)
 			lv_slider_set_value(mu_vol, v, LV_ANIM_OFF);
 	} else if (kind == 'l') {
 		if (!strcmp(arg, "begin")) {

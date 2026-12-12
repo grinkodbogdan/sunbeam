@@ -92,7 +92,9 @@ pub fn lookup_tid(tid: u32) -> Option<Arc<ProcInfo>> {
     lookup(pid)
 }
 /// Woken whenever a process exits or a signal arrives.
-pub static EVENTS: WaitQueue = WaitQueue::new();
+/// Process events (exit, signals, stops) and anything that can make an fd
+/// ready: pipes wake it too (one queue, shared with the kernel's pipes).
+pub use sunbeam_kernel::vfs::pipe::POLL_WAKE as EVENTS;
 
 pub fn lookup(pid: u32) -> Option<Arc<ProcInfo>> {
     PROCS.lock().get(&pid).cloned()
