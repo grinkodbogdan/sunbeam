@@ -174,6 +174,8 @@ impl Special for Hw {
                 self.dma.lock().push(b);
                 Ok(0)
             }
+            // firmware calls exist only on aarch64 (SMCCC)
+            #[cfg(target_arch = "aarch64")]
             SBHW_SMC => {
                 let a = t.read_mem(arg, 64)?;
                 let args: [u64; 8] = core::array::from_fn(|i| u64_at(&a, 8 * i));

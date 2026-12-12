@@ -6,6 +6,7 @@
  * LKL's AF_INET stack.
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <lkl.h>
 #include <lkl_host.h>
@@ -672,7 +673,7 @@ static void power_save_off_locked(void)
 }
 
 static int install_keys_locked(const uint8_t bssid[6], const uint8_t tk[16],
-			       int gtk_id, const uint8_t gtk[16], int has_gtk)
+			       int gtk_id, const uint8_t *gtk, int has_gtk, int gtk_len)
 {
 	uint8_t at[192];
 	size_t n = put_u32(at, 0, NL80211_ATTR_IFINDEX, (uint32_t)w_ifindex);
@@ -687,8 +688,8 @@ static int install_keys_locked(const uint8_t bssid[6], const uint8_t tk[16],
 		uint8_t rsc[6] = { 0 };
 		n = put_u32(at, 0, NL80211_ATTR_IFINDEX, (uint32_t)w_ifindex);
 		n = put_u8(at, n, NL80211_ATTR_KEY_IDX, (uint8_t)gtk_id);
-		n = put_attr(at, n, NL80211_ATTR_KEY_DATA, gtk, 16);
-		n = put_u32(at, n, NL80211_ATTR_KEY_CIPHER, CIPHER_CCMP);
+		n = put_attr(at, n, NL80211_ATTR_KEY_DATA, gtk, (size_t)gtk_len);
+		n = put_u32(at, n, NL80211_ATTR_KEY_CIPHER, gtk_len == 32 ? 0x000fac02u /* TKIP */ : CIPHER_CCMP);
 		n = put_attr(at, n, NL80211_ATTR_KEY_SEQ, rsc, 6);
 		n = put_u32(at, n, NL80211_ATTR_KEY_TYPE, 0); /* group */
 		genl_ack(sock, (uint16_t)nl_fam, NL80211_CMD_NEW_KEY, at, n);
@@ -706,9 +707,21 @@ static int install_keys_locked(const uint8_t bssid[6], const uint8_t tk[16],
 static int run_eapol_4way(int pkt, const uint8_t bssid[6], const char *ssid,
 			  const char *psk, const uint8_t *rsn_ie, size_t rsn_len)
 {
-	uint8_t pmk[32], ptk[48], snonce[32], anonce[32], gtk[16];
-	int has_gtk = 0, gtk_id = 1;
-	pbkdf2_sha1(psk, (const uint8_t *)ssid, strlen(ssid), 4096, pmk, 32);
+	uint8_t pmk[32], ptk[48], snonce[32], anonce[32], gtk[32];
+	int has_gtk = 0, gtk_id = 1, gtk_len = 16;
+	/* 64 hex digits are the key itself (as wpa_supplicant takes them) */
+	int hex = strlen(psk) == 64;
+	for (int i = 0; hex && i < 64; i++)
+		hex = isxdigit((unsigned char)psk[i]);
+	if (hex) {
+		for (int i = 0; i < 32; i++) {
+			unsigned v;
+			sscanf(psk + 2 * i, "%2x", &v);
+			pmk[i] = (uint8_t)v;
+		}
+	} else {
+		pbkdf2_sha1(psk, (const uint8_t *)ssid, strlen(ssid), 4096, pmk, 32);
+	}
 	int ur = open("/dev/urandom", O_RDONLY);
 	if (ur >= 0) { read(ur, snonce, 32); close(ur); }
 	else { for (int i = 0; i < 32; i++) snonce[i] = (uint8_t)(i * 37 ^ (int)time(NULL)); }
@@ -784,7 +797,8 @@ static int run_eapol_4way(int pkt, const uint8_t bssid[6], const char *ssid,
 						    plain[i+2] == 0x00 && plain[i+3] == 0x0f &&
 						    plain[i+4] == 0xac && plain[i+5] == 1) {
 							gtk_id = plain[i+6] & 3;
-							memcpy(gtk, plain + i + 8, 16);
+							gtk_len = tl - 6 >= 32 ? 32 : 16; /* TKIP 32, CCMP 16 */
+							memcpy(gtk, plain + i + 8, (size_t)gtk_len);
 							has_gtk = 1;
 						}
 						i += 2 + tl;
@@ -807,7 +821,7 @@ static int run_eapol_4way(int pkt, const uint8_t bssid[6], const char *ssid,
 			lkl_sys_sendto(pkt, e, sizeof e, 0, NULL, 0);
 
 			pthread_mutex_lock(&wlock);
-			int r = install_keys_locked(bssid, ptk + 32, gtk_id, gtk, has_gtk);
+			int r = install_keys_locked(bssid, ptk + 32, gtk_id, gtk, has_gtk, gtk_len);
 			pthread_mutex_unlock(&wlock);
 			return r;
 		}
@@ -1070,8 +1084,17 @@ static int wifi_connect(const char *ssid, const char *psk, char *out, size_t out
 		1, 0, 0x00, 0x0f, 0xac, 4,
 		1, 0, 0x00, 0x0f, 0xac, 2, 0, 0
 	};
-	const uint8_t *rsn = target.rsn_len >= 8 ? target.rsn : default_rsn;
-	size_t rsn_len = target.rsn_len >= 8 ? target.rsn_len : sizeof default_rsn;
+	/* Our own RSN element, not the AP's: the AP's lists every cipher and
+	 * key management it accepts (CCMP+TKIP, PSK+SAE, PMF capable...), and
+	 * a station must name exactly the one pair it uses, in the association
+	 * request and again in message 2; an AP rejects a copy of its own
+	 * list. Group cipher as the AP has it; pairwise CCMP; AKM PSK. */
+	uint8_t own_rsn[22];
+	memcpy(own_rsn, default_rsn, sizeof own_rsn);
+	if (target.rsn_len >= 8)
+		own_rsn[7] = target.rsn[7];
+	const uint8_t *rsn = own_rsn;
+	size_t rsn_len = sizeof own_rsn;
 
 	int pkt = -1;
 	if (use_wpa) {

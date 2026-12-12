@@ -397,6 +397,7 @@ static void dt_smc(unsigned long *in, unsigned long *out)
 /* ---- the UI's channel (fd $SBUI_FD): one line per event ---- */
 
 static int ui_fd = -1;
+static int quiet_report; /* the periodic device report, unchanged: not to the console */
 static pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void dthost_ui(const char *fmt, ...)
@@ -422,7 +423,7 @@ void dthost_ui(const char *fmt, ...)
 	int k, v;
 	if (line[0] == 'S' || line[0] == 'U' || line[0] == 'M')
 		printf("linuxdrv: %s\n", line + 2);
-	else if (ui_fd >= 0)
+	else if (ui_fd >= 0 || quiet_report)
 		return;
 	else if (line[0] == 'D' && sscanf(line + 2, "%127s %127s %127s", a, b, c) == 3 && strcmp(c, "-"))
 		printf("linuxdrv: %s %s: bound to \"%s\"\n", a, b, c);
@@ -712,6 +713,9 @@ void dthost_report(void)
 {
 	static const char *buses[] = { "platform", "amba", "i2c", "spi", "spmi", "slimbus", "rpmsg", "scsi", "usb" };
 	int bound = 0, total = 0;
+	/* without a screen, the list goes to the console only when it changed */
+	static int last_bound = -1, last_total = -1;
+	quiet_report = ui_fd < 0 && last_bound >= 0;
 	dthost_ui("R begin");
 	for (unsigned b = 0; b < sizeof buses / sizeof *buses; b++) {
 		char path[256];
@@ -754,6 +758,14 @@ void dthost_report(void)
 		lkl_sys_close(d);
 	}
 	dthost_ui("R end %d %d", bound, total);
+	if (ui_fd < 0 && bound == last_bound && total == last_total) {
+		quiet_report = 0;
+		devlist_flush();
+		return;
+	}
+	quiet_report = 0;
+	last_bound = bound;
+	last_total = total;
 	devlist_flush();
 	printf("linuxdrv: %d of %d devices have a Linux driver\n", bound, total);
 }

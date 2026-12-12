@@ -487,7 +487,7 @@ static int vibrate_cmd(const char *arg, char *out, size_t outsz)
 		memset(eff, 0, sizeof eff);
 		*(uint16_t *)(eff + 0) = SB_FF_RUMBLE;
 		*(int16_t  *)(eff + 2) = -1;
-		*(uint16_t *)(eff + 8) = (uint16_t)ms; /* replay.length */
+		*(uint16_t *)(eff + 10) = (uint16_t)ms; /* replay.length (type, id, direction, trigger come first) */
 		*(uint16_t *)(eff + 16) = 0xc000u;     /* rumble.strong_magnitude */
 		*(uint16_t *)(eff + 18) = 0x8000u;     /* rumble.weak_magnitude */
 		if (lkl_sys_ioctl(fd, SB_EVIOCSFF, (unsigned long)eff) == 0) {
@@ -495,10 +495,10 @@ static int vibrate_cmd(const char *arg, char *out, size_t outsz)
 			struct { int64_t s, us; uint16_t type, code; int32_t value; } ev = {
 				0, 0, SB_EV_FF, (uint16_t)id, 1
 			};
-			lkl_sys_write(fd, &ev, sizeof ev);
+			lkl_sys_write(fd, (const char *)&ev, sizeof ev);
 			usleep((useconds_t)ms * 1000u);
 			ev.value = 0;
-			lkl_sys_write(fd, &ev, sizeof ev);
+			lkl_sys_write(fd, (const char *)&ev, sizeof ev);
 			lkl_sys_close(fd);
 			snprintf(out, outsz, "vibrate: %s (%s) %d ms OK\n", de->d_name, nm, ms);
 			return 0;
@@ -510,6 +510,12 @@ static int vibrate_cmd(const char *arg, char *out, size_t outsz)
 }
 
 /* ---- IPC server (/tmp/sbctl.req -> /tmp/sbctl.resp) ---- */
+
+static void *lkl_restart(void *mode)
+{
+	lkl_sys_reboot(0xfee1dead, 672274793, 0xa1b2c3d4u, mode);
+	return NULL;
+}
 
 static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 {
@@ -547,9 +553,18 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		snprintf(out, outsz, "rebooting%s%s...\n", *mode ? " to " : "", mode);
 		write_file_atomic("/tmp/sbctl.resp", out);
 		usleep(200000);
-		if (*mode)
-			lkl_sys_reboot(0xfee1dead, 672274793, 0xa1b2c3d4u, (void *)mode);
 		sync();
+		if (*mode) {
+			/* Linux's restart path writes the boot mode (qcom-pon's
+			 * reboot-mode) and then stops this library kernel, which
+			 * never returns: run it on its own thread and restart the
+			 * machine from here once it has had time. */
+			static char m[32];
+			snprintf(m, sizeof m, "%s", mode);
+			pthread_t t;
+			if (pthread_create(&t, NULL, lkl_restart, m) == 0)
+				sleep(2);
+		}
 		reboot(RB_AUTOBOOT);
 	} else {
 		snprintf(out, outsz,
