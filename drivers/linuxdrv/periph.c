@@ -254,10 +254,107 @@ static void pcm_interval(uint8_t *hp, int param, uint32_t min, uint32_t max)
 	*(uint32_t *)(iv + 8) = 1u << 2; /* integer */
 }
 
+/* ---- ALSA controls by name (what UCM's "cset" does) ---- */
+
+#define CTL_ELEM_INFO	0xc1105511u	/* _IOWR('U', 0x11, struct snd_ctl_elem_info): 272 bytes */
+#define CTL_ELEM_WRITE	0xc4c85513u	/* _IOWR('U', 0x13, struct snd_ctl_elem_value): 1224 bytes */
+
+static int snd_open(const char *node, int flags)
+{
+	char devp[96], sp[128], mm[32];
+	snprintf(devp, sizeof devp, "/devtmpfs/snd/%s", node);
+	int fd = lkl_sys_open(devp, flags, 0);
+	if (fd >= 0)
+		return fd;
+	snprintf(sp, sizeof sp, "/sysfs/class/sound/%s/dev", node);
+	unsigned maj = 0, min = 0;
+	if (lkl_rd(sp, mm, sizeof mm) > 0 && sscanf(mm, "%u:%u", &maj, &min) == 2) {
+		lkl_sys_mkdir("/devtmpfs/snd", 0755);
+		lkl_sys_mknod(devp, LKL_S_IFCHR | 0600, (maj << 8) | min);
+		fd = lkl_sys_open(devp, flags, 0);
+	}
+	return fd;
+}
+
+/* Sets control `name` on card 0 to `val`: a number, or an enumerated
+ * item's name; every channel of the control the same. */
+static int ctl_set(int cfd, const char *name, const char *val)
+{
+	static uint8_t info[272], v[1224];
+	memset(info, 0, sizeof info);
+	*(uint32_t *)(info + 4) = 2; /* SNDRV_CTL_ELEM_IFACE_MIXER */
+	snprintf((char *)info + 16, 44, "%s", name);
+	if (lkl_sys_ioctl(cfd, CTL_ELEM_INFO, (unsigned long)info) < 0)
+		return -1;
+	uint32_t type = *(uint32_t *)(info + 64), count = *(uint32_t *)(info + 72);
+	if (count > 128)
+		count = 128;
+	long num = 0;
+	if (type == 3) { /* ENUMERATED: find the item by name */
+		uint32_t items = *(uint32_t *)(info + 80);
+		int found = -1;
+		for (uint32_t i = 0; i < items && found < 0; i++) {
+			*(uint32_t *)(info + 84) = i;
+			if (lkl_sys_ioctl(cfd, CTL_ELEM_INFO, (unsigned long)info) == 0 && !strcmp((char *)info + 88, val))
+				found = (int)i;
+		}
+		if (found < 0)
+			return -1;
+		num = found;
+	} else {
+		num = atol(val);
+	}
+	memset(v, 0, sizeof v);
+	memcpy(v, info, 64); /* the id, numid filled in by INFO */
+	for (uint32_t c = 0; c < count; c++) {
+		if (type == 3)
+			*(uint32_t *)(v + 72 + 4 * c) = (uint32_t)num;
+		else
+			*(long *)(v + 72 + 8 * c) = num;
+	}
+	return lkl_sys_ioctl(cfd, CTL_ELEM_WRITE, (unsigned long)v) < 0 ? -1 : 0;
+}
+
+/* The Mi 5's codec (WCD9335) path to the headphone jack, as the APQ8096
+ * (DB820c) UCM profile sets it up: MultiMedia2 -> SLIMbus 6 RX -> codec
+ * RX5/RX6 -> HPH. Plays on PCM device 1. */
+static const char *const route_headphones[][2] = {
+	{ "SLIM RX0 MUX", "ZERO" }, { "SLIM RX1 MUX", "ZERO" }, { "SLIM RX2 MUX", "ZERO" },
+	{ "SLIM RX3 MUX", "ZERO" }, { "SLIM RX4 MUX", "ZERO" }, { "SLIM RX5 MUX", "AIF4_PB" },
+	{ "SLIM RX6 MUX", "AIF4_PB" }, { "SLIM RX7 MUX", "ZERO" },
+	{ "RX INT1_2 MUX", "RX5" }, { "RX INT2_2 MUX", "RX6" },
+	{ "RX5 Digital Volume", "68" }, { "RX6 Digital Volume", "68" }, /* 0 dB */
+	{ "SLIMBUS_6_RX Audio Mixer MultiMedia2", "1" },
+	{ "RX INT1 DEM MUX", "CLSH_DSM_OUT" }, { "RX INT2 DEM MUX", "CLSH_DSM_OUT" },
+	{ "HPHL Volume", "20" }, { "HPHR Volume", "20" },
+	/* microphone (MultiMedia3, PCM device 2) */
+	{ "MultiMedia3 Mixer SLIMBUS_0_TX", "1" }, { "AIF1_CAP Mixer SLIM TX0", "1" },
+	{ "SLIM TX0 MUX", "DEC0" }, { "ADC2 Volume", "12" }, { "ADC MUX0", "AMIC" }, { "AMIC MUX0", "ADC2" },
+};
+
+static int audio_route(char *out, size_t outsz)
+{
+	int cfd = snd_open("controlC0", LKL_O_RDWR);
+	if (cfd < 0) {
+		snprintf(out, outsz, "audio: no sound card (the codec or the DSP's audio services are not up)\n");
+		return -1;
+	}
+	int ok = 0, n = (int)(sizeof route_headphones / sizeof *route_headphones);
+	for (int i = 0; i < n; i++)
+		ok += ctl_set(cfd, route_headphones[i][0], route_headphones[i][1]) == 0;
+	lkl_sys_close(cfd);
+	snprintf(out, outsz, "audio: headphone route: %d of %d controls set\n", ok, n);
+	return ok ? 0 : -1;
+}
+
 static int audio_beep(char *out, size_t outsz)
 {
-	/* Locate first playback PCM node */
+	char rr[128];
+	audio_route(rr, sizeof rr);
+	/* MultiMedia2 (device 1) is the routed one; else the first playback PCM */
 	char pcm[64] = "";
+	if (lkl_sys_access("/sysfs/class/sound/pcmC0D1p", 0) == 0)
+		snprintf(pcm, sizeof pcm, "pcmC0D1p");
 	int d = lkl_sys_open("/sysfs/class/sound", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
 	if (d >= 0) {
 		char db[2048];
@@ -275,20 +372,9 @@ static int audio_beep(char *out, size_t outsz)
 		}
 		lkl_sys_close(d);
 	}
-	if (!pcm[0]) { snprintf(out, outsz, "audio: no playback PCM device found\n"); return -1; }
-	char devp[128], sp[128], mm[32];
-	snprintf(devp, sizeof devp, "/devtmpfs/snd/%s", pcm);
-	int fd = lkl_sys_open(devp, LKL_O_WRONLY, 0);
-	if (fd < 0) {
-		snprintf(sp, sizeof sp, "/sysfs/class/sound/%s/dev", pcm);
-		unsigned maj = 0, min = 0;
-		if (lkl_rd(sp, mm, sizeof mm) > 0 && sscanf(mm, "%u:%u", &maj, &min) == 2) {
-			lkl_sys_mkdir("/devtmpfs/snd", 0755);
-			lkl_sys_mknod(devp, LKL_S_IFCHR | 0600, (maj << 8) | min);
-			fd = lkl_sys_open(devp, LKL_O_WRONLY, 0);
-		}
-	}
-	if (fd < 0) { snprintf(out, outsz, "audio: cannot open %s (%d)\n", devp, fd); return -1; }
+	if (!pcm[0]) { snprintf(out, outsz, "audio: no playback PCM device found\n%s", rr); return -1; }
+	int fd = snd_open(pcm, LKL_O_WRONLY);
+	if (fd < 0) { snprintf(out, outsz, "audio: cannot open %s (%d)\n", pcm, fd); return -1; }
 
 	static uint8_t hp[608];
 	memset(hp, 0, sizeof hp);
@@ -305,19 +391,23 @@ static int audio_beep(char *out, size_t outsz)
 	if (r < 0) { lkl_sys_close(fd); snprintf(out, outsz, "audio: hw_params failed (%ld)\n", r); return -1; }
 	lkl_sys_ioctl(fd, PCM_PREPARE, 0);
 
-	static int16_t tone[2 * 4800]; /* 100 ms @ 48 kHz stereo */
-	for (int i = 0; i < 4800; i++) {
-		/* Triangle wave ~440 Hz (no libm needed) */
-		int ph = (i * 440) % 48000;
-		int16_t s = (int16_t)(ph < 24000 ? -8000 + (ph * 16000) / 24000 : 8000 - ((ph - 24000) * 16000) / 24000);
+	static int16_t tone[2 * 48000]; /* 1 s @ 48 kHz stereo */
+	for (int i = 0; i < 48000; i++) {
+		/* 440 Hz, a parabolic sine (no libm): s = 4x(1-|x|) over a period */
+		int ph = (int)(((long)i * 440) % 48000); /* 0..47999 */
+		long x = (long)ph * 2 * 32768 / 48000 - 32768; /* -32768..32767 */
+		long ax = x < 0 ? -x : x;
+		long sv = 4 * x * (32768 - ax) / 32768; /* +-32768 */
+		int16_t s = (int16_t)(-sv * 12000 / 32768); /* about -9 dBFS */
 		tone[2*i] = s;
 		tone[2*i+1] = s;
 	}
-	struct { long result; void *buf; unsigned long frames; } x = { 0, tone, 4800 };
+	struct { long result; void *buf; unsigned long frames; } x = { 0, tone, 48000 };
 	lkl_sys_ioctl(fd, PCM_WRITEI, (unsigned long)&x);
+	usleep(1100000); /* let it play out before stopping */
 	lkl_sys_ioctl(fd, PCM_DROP, 0);
 	lkl_sys_close(fd);
-	snprintf(out, outsz, "audio: played 440Hz tone on %s (%ld frames)\n", pcm, x.result);
+	snprintf(out, outsz, "audio: played 440Hz tone on %s (%ld frames)\n%s", pcm, x.result, rr);
 	return 0;
 }
 
@@ -441,8 +531,23 @@ static int led_cmd(const char *arg, char *out, size_t outsz)
 		struct lkl_linux_dirent64 *de = (void *)(db + off);
 		off += de->d_reclen;
 		if (de->d_name[0] == '.') continue;
-		char bp[160], cur[24] = "";
+		char bp[160], cur[24] = "", mp[160], idx[64] = "";
 		snprintf(bp, sizeof bp, "/sysfs/class/leds/%s/brightness", de->d_name);
+		/* a multicolour LED (the RGB notification light) shows nothing
+		 * until its colours have an intensity: all of them, as asked */
+		snprintf(mp, sizeof mp, "/sysfs/class/leds/%s/multi_index", de->d_name);
+		if (*arg && lkl_rd(mp, idx, sizeof idx) > 0) {
+			int ncol = 0;
+			for (char *t = idx; *t; t++)
+				if (*t != ' ' && (t == idx || t[-1] == ' '))
+					ncol++;
+			char iv[64] = "";
+			int a = atoi(arg) > 0 ? 255 : 0;
+			for (int c = 0; c < ncol && strlen(iv) + 6 < sizeof iv; c++)
+				snprintf(iv + strlen(iv), sizeof iv - strlen(iv), "%s%d", c ? " " : "", a);
+			snprintf(mp, sizeof mp, "/sysfs/class/leds/%s/multi_intensity", de->d_name);
+			lkl_wr(mp, iv);
+		}
 		if (*arg) lkl_wr(bp, arg);
 		lkl_rd(bp, cur, sizeof cur);
 		if (o + 64 < outsz)
@@ -530,6 +635,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		const char *sub = cmd + 5;
 		while (*sub == ' ') sub++;
 		if (strcmp(sub, "beep") == 0) audio_beep(out, outsz);
+		else if (strcmp(sub, "route") == 0) audio_route(out, outsz);
 		else if (strcmp(sub, "start") == 0) { audio_refresh(1); snprintf(out, outsz, "audio: %s\n", audio_status); }
 		else { audio_refresh(0); snprintf(out, outsz, "audio: %s\n", audio_status); }
 	} else if (strncmp(cmd, "power", 5) == 0) {
@@ -569,7 +675,7 @@ static void dispatch_cmd(const char *cmd, char *out, size_t outsz)
 		reboot(RB_AUTOBOOT);
 	} else {
 		snprintf(out, outsz,
-			 "sbctl commands: wifi | gpu | bt | audio [status|start|beep] | power | brightness [val] | vibrate [ms] | led [val] | devices | reboot [bootloader]\n");
+			 "sbctl commands: wifi | gpu | bt | audio [status|route|beep] | power | brightness [val] | vibrate [ms] | led [val] | devices | reboot [bootloader]\n");
 	}
 }
 

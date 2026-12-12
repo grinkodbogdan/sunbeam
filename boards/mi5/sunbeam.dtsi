@@ -126,3 +126,17 @@
 &blsp2_i2c6 {
 	clock-frequency = <400000>;
 };
+
+/* The two button-backlight channels of the LP5562: mainline's tree gives
+ * both channel 0 and no colour, which Linux 6.12 refuses (-EINVAL). */
+&blsp2_i2c3 {
+	lp5562@30 {
+		led@0 {
+			color = <0>; /* LED_COLOR_ID_WHITE */
+		};
+		led@1 {
+			reg = <1>;
+			color = <0>;
+		};
+	};
+};

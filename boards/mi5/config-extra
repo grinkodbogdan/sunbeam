@@ -61,3 +61,11 @@ CONFIG_HW_RANDOM_MSM=y
 CONFIG_NFC_NCI=y
 CONFIG_NFC_NXP_NCI=y
 CONFIG_NFC_NXP_NCI_I2C=y
+# Audio needs the DSP's service plumbing: Qualcomm IPC router (QRTR over
+# SMD) and the protection-domain mapper the ADSP's audio services and the
+# SLIMbus controller look up
+CONFIG_NET=y
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y
+CONFIG_QCOM_PD_MAPPER=y
+CONFIG_QCOM_SYSMON=y
