@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -673,6 +674,17 @@ void dthost_watch_input(int seconds)
 	pthread_detach(t);
 	adbd_start();
 	wifi_start();
+	if (getenv("SBHW_FORKTEST")) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			execl("/bin/sh", "sh", "-c", "echo fork-ok; cat /proc/uptime", (char *)NULL);
+			_exit(127);
+		}
+		int st = -1;
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		printf("linuxdrv: forktest pid %d errno %d status %#x\n", pid, pid < 0 ? errno : 0, st);
+	}
 	int fds[16];
 	for (int i = 0; i < 16; i++)
 		fds[i] = -1;

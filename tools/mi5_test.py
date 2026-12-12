@@ -154,6 +154,14 @@ for ch in "uname -m; echo $((6*7))\r":
     time.sleep(0.003)
 out = wait_for(PROMPT, 30)
 check("aarch64" in out and "42" in out, "BusyBox shell runs programs from the ramdisk", out)
+for ch in "cat /proc/sbflog | wc -c; cat /proc/sbflog > /tmp/l; wc -c < /tmp/l\r":
+    p.stdin.write(ch.encode())
+    p.stdin.flush()
+    time.sleep(0.003)
+out2 = wait_for(PROMPT, 30)
+out += out2
+nums = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", out2, re.M)]
+check(len(nums) == 2 and min(nums) > 1000, f"the kernel log reads back from /proc/sbflog (pipe and file: {nums})", out2)
 
 # Read the framebuffer back and decode the text with the console font.
 s = socket.socket(socket.AF_UNIX)

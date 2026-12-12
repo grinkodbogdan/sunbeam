@@ -100,6 +100,8 @@ static long read_exact(void *buf, size_t n)
 	return 0;
 }
 
+static char *const shell_env[] = { "PS1=sunbeam:\\w# ", "HOME=/root", "PATH=/bin:/sbin", "TERM=xterm", NULL };
+
 /* ---- a terminal for interactive shells ----
  * There are no pseudo-terminals: the shell reads a pipe. The PC's adb (or
  * serial terminal) is in raw mode, so this does what a tty's line
@@ -187,6 +189,8 @@ struct stream {
 	 * stream's own (replies wait for the host's acknowledgements, which
 	 * the protocol thread reads) */
 	int sync;
+	unsigned long sent;
+	int failed;
 	int tty; /* interactive shell: a terminal is emulated */
 	struct term term;
 	int echo[2]; /* echo of typed input, sent by the reader thread */
@@ -227,8 +231,11 @@ static int stream_write(struct stream *s, const void *data, size_t len)
 		}
 		s->acked = 0;
 		pthread_mutex_unlock(&s->m);
-		if (send_msg(A_WRTE, s->local, s->remote, p, (uint32_t)n) < 0)
+		if (send_msg(A_WRTE, s->local, s->remote, p, (uint32_t)n) < 0) {
+			s->failed = 1;
 			return -1;
+		}
+		s->sent += n;
 		p += n;
 		len -= n;
 	}
@@ -292,8 +299,11 @@ static void *shell_reader(void *p)
 		close(s->echo[0]);
 		close(s->echo[1]);
 	}
+	int st = -1;
 	if (s->pid > 0)
-		waitpid(s->pid, NULL, 0);
+		waitpid(s->pid, &st, 0);
+	printf("adb: stream %u: %lu bytes out, shell exit %d%s\n", s->local, s->sent, WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+	       s->failed ? " (USB write failed)" : "");
 	s->pid = 0;
 	stream_close(s, 1);
 	pthread_mutex_lock(&st_lock);
@@ -315,18 +325,17 @@ static int start_shell(struct stream *s, const char *cmd)
 		dup2(out[1], 2);
 		for (int fd = 3; fd < 256; fd++)
 			close(fd);
-		setenv("PS1", "sunbeam:\\w# ", 1);
-		setenv("HOME", "/root", 1);
-		setenv("PATH", "/bin:/sbin", 1);
+		/* (no setenv or malloc here: other threads may hold their locks) */
 		if (cmd && *cmd)
-			execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+			execle("/bin/sh", "sh", "-c", cmd, (char *)NULL, shell_env);
 		else
-			execl("/bin/sh", "sh", "-i", (char *)NULL);
+			execle("/bin/sh", "sh", "-i", (char *)NULL, shell_env);
 		_exit(127);
 	}
 	close(in[0]);
 	close(out[1]);
 	if (pid < 0) {
+		printf("adb: fork failed: %s\n", strerror(errno));
 		close(in[1]);
 		close(out[0]);
 		return -1;
@@ -816,8 +825,7 @@ static void *acm_thread(void *unused)
 				dup2(out[1], 2);
 				for (int fd = 3; fd < 256; fd++)
 					close(fd);
-				setenv("PS1", "sunbeam:\\w# ", 1);
-				execl("/bin/sh", "sh", "-i", (char *)NULL);
+				execle("/bin/sh", "sh", "-i", (char *)NULL, shell_env);
 				_exit(127);
 			}
 			close(in[0]);
