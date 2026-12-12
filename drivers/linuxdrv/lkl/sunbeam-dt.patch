@@ -1202,6 +1202,71 @@ index d02451f95..eb5dd429b 100644
  	if (core->ops->set_parent && !core->ops->get_parent) {
  		pr_err("%s: %s must implement .get_parent & .set_parent\n",
  		       __func__, core->name);
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 2e4260ba5..1becf3680 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -245,8 +245,12 @@ static enum qcom_scm_convention __get_convention(void)
+ 	 * convention can only be used when the client is 64-bit, otherwise
+ 	 * system will encounter the undefined behaviour.
+ 	 */
+-#if IS_ENABLED(CONFIG_ARM64)
++#if IS_ENABLED(CONFIG_ARM64) || (IS_ENABLED(CONFIG_LKL) && defined(__aarch64__))
+ 	/*
++	 * (A Sunbeam driver host on an arm64 phone is a 64-bit client too: its
++	 * SMCs reach the firmware from the 64-bit kernel unchanged. With the
++	 * 32-bit convention the PIL calls failed and the next one hung.)
++	 *
+ 	 * Device isn't required as there is only one argument - no device
+ 	 * needed to dma_map_single to secure world
+ 	 */
+@@ -572,6 +576,10 @@ static void qcom_scm_set_download_mode(u32 dload_mode)
+  * track the metadata allocation, this needs to be released by invoking
+  * qcom_scm_pas_metadata_release() by the caller.
+  */
++#ifdef CONFIG_LKL
++static bool sunbeam_pas_refused;
++#endif
++
+ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+ 			    struct qcom_scm_pas_metadata *ctx)
+ {
+@@ -585,7 +593,7 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+ 		.args[0] = peripheral,
+ 		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+-	struct qcom_scm_res res;
++	struct qcom_scm_res res = {};
+ 
+ 	/*
+ 	 * During the scm call memory protection will be enabled for the meta
+@@ -599,6 +607,12 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+ 	 * If we pass a buffer that is already part of an SHM Bridge to this
+ 	 * call, it will fail.
+ 	 */
++#ifdef CONFIG_LKL
++	/* After the secure world refused one image, asking it again has
++	 * hung the whole phone: fail fast instead. */
++	if (sunbeam_pas_refused)
++		return -EIO;
++#endif
+ 	mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
+ 				       GFP_KERNEL);
+ 	if (!mdata_buf)
+@@ -631,6 +645,13 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+ 		ctx->size = size;
+ 	}
+ 
++#ifdef CONFIG_LKL
++	if (ret || res.result[0]) {
++		sunbeam_pas_refused = true;
++		dev_err(__scm->dev, "secure world refused image %u (%d/%llu): no more image loads this boot\n",
++			peripheral, ret, (unsigned long long)res.result[0]);
++	}
++#endif
+ 	return ret ? : res.result[0];
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image);
 diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
 index cfc74a9e2..e1ffd22a8 100644
 --- a/drivers/gpu/drm/msm/adreno/adreno_device.c
