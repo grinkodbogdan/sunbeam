@@ -383,11 +383,28 @@ static int sync_fail(struct stream *s, const char *why)
 	return sync_reply(s, "FAIL", (uint32_t)strlen(why), why, (uint32_t)strlen(why));
 }
 
+/* /data is the phone's own userdata partition, mounted inside Linux (the
+ * media player keeps its music in /data/music): adb push/pull/ls there
+ * go through Linux's file system calls instead of Sunbeam's. */
+static int in_lkl(const char *path)
+{
+	return !strncmp(path, "/data/", 6) || !strcmp(path, "/data");
+}
+
+void media_files_changed(void); /* media.c */
+
 static void sync_stat(struct stream *s, const char *path)
 {
 	struct stat st;
 	uint8_t r[12] = { 0 };
-	if (stat(path, &st) == 0) {
+	if (in_lkl(path)) {
+		struct lkl_stat ls;
+		if (lkl_sys_newfstatat(LKL_AT_FDCWD, path, &ls, 0) == 0) {
+			put32(r, ls.st_mode);
+			put32(r + 4, (uint32_t)ls.st_size);
+			put32(r + 8, (uint32_t)ls.lkl_st_mtime);
+		}
+	} else if (stat(path, &st) == 0) {
 		put32(r, st.st_mode);
 		put32(r + 4, (uint32_t)st.st_size);
 		put32(r + 8, (uint32_t)st.st_mtime);
@@ -400,6 +417,35 @@ static void sync_stat(struct stream *s, const char *path)
 
 static void sync_list(struct stream *s, const char *path)
 {
+	if (in_lkl(path)) {
+		int d = lkl_sys_open(path, LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+		char buf[4096];
+		long len;
+		while (d >= 0 && (len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+			for (long o = 0; o < len;) {
+				struct lkl_linux_dirent64 *de = (void *)(buf + o);
+				o += de->d_reclen;
+				char full[1024];
+				struct lkl_stat ls;
+				snprintf(full, sizeof full, "%s/%s", path, de->d_name);
+				if (lkl_sys_newfstatat(LKL_AT_FDCWD, full, &ls, LKL_AT_SYMLINK_NOFOLLOW))
+					continue;
+				size_t nl = strlen(de->d_name);
+				uint8_t b[20 + 256];
+				memcpy(b, "DENT", 4);
+				put32(b + 4, ls.st_mode);
+				put32(b + 8, (uint32_t)ls.st_size);
+				put32(b + 12, (uint32_t)ls.lkl_st_mtime);
+				put32(b + 16, (uint32_t)nl);
+				memcpy(b + 20, de->d_name, nl);
+				stream_write(s, b, 20 + nl);
+			}
+		if (d >= 0)
+			lkl_sys_close(d);
+		uint8_t done[20] = { 'D', 'O', 'N', 'E' };
+		stream_write(s, done, 20);
+		return;
+	}
 	DIR *d = opendir(path);
 	struct dirent *e;
 	while (d && (e = readdir(d))) {
@@ -426,21 +472,25 @@ static void sync_list(struct stream *s, const char *path)
 
 static void sync_recv(struct stream *s, const char *path)
 {
-	int fd = open(path, O_RDONLY);
+	int lk = in_lkl(path);
+	int fd = lk ? lkl_sys_open(path, LKL_O_RDONLY, 0) : open(path, O_RDONLY);
 	if (fd < 0) {
-		sync_fail(s, strerror(errno));
+		sync_fail(s, lk ? lkl_strerror(fd) : strerror(errno));
 		return;
 	}
 	static uint8_t b[8 + 65536];
 	ssize_t n;
 	/* DATA chunks are at most 64 KiB (the protocol's limit) */
-	while ((n = read(fd, b + 8, 65536)) > 0) {
+	while ((n = lk ? lkl_sys_read(fd, (char *)b + 8, 65536) : read(fd, b + 8, 65536)) > 0) {
 		memcpy(b, "DATA", 4);
 		put32(b + 4, (uint32_t)n);
 		if (stream_write(s, b, 8 + (size_t)n) < 0)
 			break;
 	}
-	close(fd);
+	if (lk)
+		lkl_sys_close(fd);
+	else
+		close(fd);
 	sync_reply(s, "DONE", 0, NULL, 0);
 }
 
@@ -451,9 +501,21 @@ static void mkdirs_for(const char *path)
 	for (char *c = p + 1; *c; c++)
 		if (*c == '/') {
 			*c = 0;
-			mkdir(p, 0755);
+			if (in_lkl(p))
+				lkl_sys_mkdir(p, 0755);
+			else
+				mkdir(p, 0755);
 			*c = '/';
 		}
+}
+
+static void f_close(struct stream *s)
+{
+	if (in_lkl(s->path))
+		lkl_sys_close(s->fd);
+	else
+		close(s->fd);
+	s->fd = -1;
 }
 
 /* Consumes whole requests from the stream's buffer. */
@@ -471,16 +533,17 @@ static void sync_feed(struct stream *s)
 			if (s->wlen < need)
 				return;
 			if (!strcmp(id, "DATA")) {
-				if (s->fd >= 0 && write(s->fd, s->wbuf + 8, n) != (ssize_t)n) {
-					close(s->fd);
-					s->fd = -1;
-				}
+				if (s->fd >= 0 &&
+				    (in_lkl(s->path) ? lkl_sys_write(s->fd, (char *)s->wbuf + 8, n) : write(s->fd, s->wbuf + 8, n)) != (ssize_t)n)
+					f_close(s);
 			} else {
 				int ok = s->fd >= 0;
 				if (s->fd >= 0) {
-					close(s->fd);
-					s->fd = -1;
-					chmod(s->path, s->mode & 0777);
+					f_close(s);
+					if (in_lkl(s->path))
+						media_files_changed();
+					else
+						chmod(s->path, s->mode & 0777);
 				}
 				if (ok)
 					sync_reply(s, "OKAY", 0, NULL, 0);
@@ -514,7 +577,10 @@ static void sync_feed(struct stream *s)
 				*comma = 0;
 			snprintf(s->path, sizeof s->path, "%s", arg);
 			mkdirs_for(s->path);
-			s->fd = open(s->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			s->fd = in_lkl(s->path) ? lkl_sys_open(s->path, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644)
+						: open(s->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (s->fd < 0)
+				s->fd = -1;
 		} else if (!strcmp(id, "QUIT")) {
 			stream_close(s, 1);
 			s->used = 0;
@@ -553,7 +619,7 @@ static void *sync_thread(void *p)
 			return NULL;
 	}
 	if (s->fd >= 0)
-		close(s->fd), s->fd = -1;
+		f_close(s);
 	pthread_mutex_lock(&st_lock);
 	s->used = 0;
 	pthread_mutex_unlock(&st_lock);

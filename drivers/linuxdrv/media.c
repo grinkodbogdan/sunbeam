@@ -792,6 +792,10 @@ static void jack_close(void)
 	jack_fd = -1;
 }
 
+static pthread_mutex_t pl = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t plc = PTHREAD_COND_INITIALIZER;
+static int cur = -1, want = -1, paused, stop_req, vol = 70;
+
 /* ================= library (the USB drive) ================= */
 
 #define MAXTRK 2000
@@ -909,10 +913,23 @@ static void scan_dir(const char *dir, int depth)
 			snprintf(t->path, sizeof t->path, "%s", p);
 			read_tags(t);
 			if (!t->title[0]) {
-				snprintf(t->title, sizeof t->title, "%.*s", (int)(l - 4), de->d_name);
+				/* "01_do_Betlejem.mp3" -> "Do Betlejem" */
+				const char *n0 = de->d_name;
+				int k = (int)(l - 4);
+				while (k > 0 && *n0 >= '0' && *n0 <= '9')
+					n0++, k--;
+				while (k > 0 && (*n0 == '_' || *n0 == '-' || *n0 == ' ' || *n0 == '.'))
+					n0++, k--;
+				if (k <= 0)
+					n0 = de->d_name, k = (int)(l - 4);
+				snprintf(t->title, sizeof t->title, "%.*s", k, n0);
 				for (char *q = t->title; *q; q++)
 					if (*q == '|')
 						*q = '/';
+					else if (*q == '_')
+						*q = ' ';
+				if (t->title[0] >= 'a' && t->title[0] <= 'z')
+					t->title[0] = (char)(t->title[0] - 32);
 			}
 		}
 	lkl_sys_close(d);
@@ -921,15 +938,101 @@ static void scan_dir(const char *dir, int depth)
 static int cmp_track(const void *a, const void *b)
 {
 	const struct track *x = a, *y = b;
-	int c = strcasecmp(x->artist, y->artist);
-	return c ? c : strcasecmp(x->path, y->path);
+	return strcasecmp(x->path, y->path); /* folder, then file name (01_, 02_ ...) */
+}
+
+/* ---- the phone's own storage: userdata, music in /data/music ---- */
+
+static int data_mounted, usb_mounted, files_changed;
+static char data_state[160] = "phone storage: not mounted";
+
+void media_files_changed(void)
+{
+	files_changed = 1;
+}
+
+static int find_part(const char *want, char *dev, size_t n)
+{
+	int d = lkl_sys_open("/sysfs/class/block", LKL_O_RDONLY | LKL_O_DIRECTORY, 0);
+	if (d < 0)
+		return -1;
+	char buf[4096];
+	long len;
+	int found = -1;
+	while (found && (len = lkl_sys_getdents64(d, (void *)buf, sizeof buf)) > 0)
+		for (long o = 0; o < len && found; ) {
+			struct lkl_linux_dirent64 *de = (void *)(buf + o);
+			o += de->d_reclen;
+			char p[160], ue[512];
+			snprintf(p, sizeof p, "/sysfs/class/block/%s/uevent", de->d_name);
+			if (de->d_name[0] == '.' || rd(p, ue, sizeof ue) <= 0)
+				continue;
+			char *pn = strstr(ue, "PARTNAME=");
+			if (!pn)
+				continue;
+			pn += 9;
+			char *e = strchr(pn, '\n');
+			if (e)
+				*e = 0;
+			if (!strcmp(pn, want)) {
+				snprintf(dev, n, "%s", de->d_name);
+				found = 0;
+			}
+		}
+	lkl_sys_close(d);
+	return found;
+}
+
+static void mount_data(void)
+{
+	char dev[32], node[64], mm[32], p[128];
+	if (data_mounted || find_part("userdata", dev, sizeof dev))
+		return;
+	snprintf(node, sizeof node, "/devtmpfs/%s", dev);
+	if (lkl_sys_access(node, 0)) {
+		unsigned ma, mi;
+		snprintf(p, sizeof p, "/sysfs/class/block/%s/dev", dev);
+		if (rd(p, mm, sizeof mm) > 0 && sscanf(mm, "%u:%u", &ma, &mi) == 2)
+			lkl_sys_mknod(node, LKL_S_IFBLK | 0600, (ma << 8) | mi);
+	}
+	lkl_sys_mkdir("/data", 0755);
+	long r = lkl_sys_mount(node, "/data", "ext4", 0, "");
+	if (r < 0)
+		r = lkl_sys_mount(node, "/data", "f2fs", 0, "");
+	if (r < 0) {
+		snprintf(data_state, sizeof data_state, "phone storage: cannot mount userdata (%s; encrypted?)", lkl_strerror(r));
+		printf("media: %s\n", data_state);
+		return;
+	}
+	lkl_sys_mkdir("/data/music", 0777);
+	data_mounted = 1;
+	snprintf(data_state, sizeof data_state, "phone storage: /data/music");
+}
+
+/* everything playable: the phone's /data/music, then the USB drive */
+static void scan_all(void)
+{
+	pthread_mutex_lock(&pl);
+	int busy = cur >= 0;
+	pthread_mutex_unlock(&pl);
+	if (busy) /* (the list stays as it is while a song plays from it) */
+		return;
+	ntrk = 0;
+	if (data_mounted)
+		scan_dir("/data/music", 0);
+	int nd = ntrk;
+	if (usb_mounted)
+		scan_dir("/media", 0);
+	qsort(trk, (size_t)nd, sizeof *trk, cmp_track);
+	qsort(trk + nd, (size_t)(ntrk - nd), sizeof *trk, cmp_track);
+	lib_report();
+	dthost_ui("h %s, %d song%s%s", data_state, nd, nd == 1 ? "" : "s",
+		  usb_mounted ? "; USB drive mounted" : "");
 }
 
 /* ================= the player ================= */
 
-static pthread_mutex_t pl = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t plc = PTHREAD_COND_INITIALIZER;
-static int cur = -1, want = -1, paused, stop_req, vol = 70;
+
 static int pos_s, dur_s;
 static char out_name[80] = "";
 
@@ -1143,8 +1246,6 @@ static void drive_off(void)
 	pthread_mutex_unlock(&pl);
 	usleep(300000);
 	lkl_sys_umount("/media", 0);
-	ntrk = 0;
-	lib_report();
 }
 
 static void usb_mode(int host)
@@ -1250,6 +1351,15 @@ static void *usb_thread(void *u)
 	int mounted = 0, idle = 0, was_ext = 0;
 	for (int tick = 0;; tick++) {
 		sleep(1);
+		if (!data_mounted && tick >= 3 && tick % 5 == 3) {
+			mount_data();
+			if (data_mounted)
+				scan_all();
+		}
+		if (files_changed && ++files_changed > 3) { /* 2 s after the last pushed file */
+			files_changed = 0;
+			scan_all();
+		}
 		if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && !lkl_sys_access("/sysfs/class/bluetooth/hci0", 0)) {
 			bt_init();
 			bt_report();
@@ -1278,18 +1388,18 @@ static void *usb_thread(void *u)
 			find_usb_disk(dev, sizeof dev);
 			if (mount_drive(dev) == 0) {
 				mounted = 1;
-				ntrk = 0;
-				scan_dir("/media", 0);
-				qsort(trk, (size_t)ntrk, sizeof *trk, cmp_track);
-				snprintf(drive_state, sizeof drive_state, "USB drive: %d song%s", ntrk, ntrk == 1 ? "" : "s");
-				lib_report();
+				usb_mounted = 1;
+				scan_all();
+				snprintf(drive_state, sizeof drive_state, "USB drive: %d song%s in the list", ntrk, ntrk == 1 ? "" : "s");
 			} else {
 				snprintf(drive_state, sizeof drive_state, "USB drive %s: not FAT, exFAT or ext4", dev);
 			}
 			dthost_ui("h %s", drive_state);
 		} else if (!have && mounted) {
 			mounted = 0;
+			usb_mounted = 0;
 			drive_off();
+			scan_all();
 			snprintf(drive_state, sizeof drive_state, "USB drive removed");
 			dthost_ui("h %s", drive_state);
 			if (!ext)
@@ -1351,8 +1461,8 @@ int media_cmd(const char *cmd, char *out, size_t n)
 			vol = v < 0 ? 0 : v > 100 ? 100 : v;
 		} else if (!strcmp(a, "jack on") || !strcmp(a, "jack off")) {
 			jack_ok = a[6] == 'n';
-		} else if (!strcmp(a, "list")) {
-			lib_report();
+		} else if (!strcmp(a, "list") || !strcmp(a, "rescan")) {
+			scan_all();
 		}
 		player_report();
 		snprintf(out, n, "media: %s, %d songs, %s, volume %d\n", cur < 0 ? "stopped" : paused ? "paused" : "playing",
