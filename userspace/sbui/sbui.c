@@ -703,8 +703,7 @@ static void drain(int fd, int is_ui)
 		ssize_t n;
 		while ((n = read(fd, lbuf, sizeof lbuf)) > 0) {
 			log_add(lbuf, (size_t)n);
-			if (kmsg >= 0)
-				write(kmsg, lbuf, (size_t)n);
+			/* (the driver host writes its own lines to the kernel log) */
 		}
 		return;
 	}

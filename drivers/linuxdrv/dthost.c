@@ -639,7 +639,7 @@ int dthost_init(struct lkl_host_operations *ops)
  * and no DMA yet. */
 const char *dthost_cmdline(void)
 {
-	return "clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive";
+	return "initcall_debug clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink=permissive";
 }
 
 /* The last report as a file, for `adb pull /tmp/devices.txt`. */

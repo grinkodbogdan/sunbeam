@@ -313,6 +313,7 @@ static void *smmu_thread(void *unused)
 				if (!s->r)
 					continue;
 				s->ready = 1;
+				printf("linuxdrv: smmu %#llx: configuring\n", (unsigned long long)s->pa);
 				changed += init_smmu(s);
 			}
 			changed += fix(s);

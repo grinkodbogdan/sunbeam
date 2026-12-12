@@ -196,13 +196,19 @@ fn ramlog_init(b: &BootData) {
         // /proc/last_kmsg before this boot overwrites it.
         let hdr = va as *const u32;
         if hdr.read_volatile() == PRZ_SIG {
+            // a ring (pstore's layout): `start` is the next write, `size`
+            // how much is valid; the newest LAST_MAX bytes, oldest first
+            let start = (hdr.add(1).read_volatile() as usize).min(PRZ_DATA_MAX);
             let size = (hdr.add(2).read_volatile() as usize).min(PRZ_DATA_MAX);
             let keep = size.min(LAST_MAX);
-            let src = (va + 12 + size - keep) as *const u8;
-            let dst = crate::mem::phys_to_virt(LAST_AT as usize);
-            core::ptr::copy_nonoverlapping(src, dst as *mut u8, keep);
+            let data = (va + 12) as *const u8;
+            let dst = crate::mem::phys_to_virt(LAST_AT as usize) as *mut u8;
+            let first = (start + PRZ_DATA_MAX - keep) % PRZ_DATA_MAX;
+            for i in 0..keep {
+                dst.add(i).write(data.add((first + i) % PRZ_DATA_MAX).read_volatile());
+            }
             LAST_LEN.store(keep, Ordering::Release);
-            LAST.store(dst, Ordering::Release);
+            LAST.store(dst as usize, Ordering::Release);
         }
         (va as *mut u32).add(1).write_volatile(0);
         (va as *mut u32).add(2).write_volatile(0);
@@ -220,23 +226,34 @@ pub(crate) fn ramlog(bytes: &[u8]) {
     if va == 0 {
         return;
     }
+    // A ring, as pstore's: once full, the oldest text goes, so the end
+    // of a boot that hung is what survives the reset.
     // SAFETY: see ramlog_init; writes stay inside the 512 KiB zone.
     unsafe {
         let hdr = va as *mut u32;
-        let mut pos = hdr.add(1).read_volatile() as usize;
-        let from = pos;
+        let mut pos = (hdr.add(1).read_volatile() as usize).min(PRZ_DATA_MAX - 1);
+        let mut size = (hdr.add(2).read_volatile() as usize).min(PRZ_DATA_MAX);
         let data = (va + 12) as *mut u8;
+        let from = pos;
+        let mut wrapped = false;
         for &c in bytes {
-            if pos >= PRZ_DATA_MAX {
-                break;
-            }
             data.add(pos).write_volatile(c);
             pos += 1;
+            if pos == PRZ_DATA_MAX {
+                pos = 0;
+                wrapped = true;
+            }
+            size = (size + 1).min(PRZ_DATA_MAX);
         }
         hdr.add(1).write_volatile(pos as u32);
-        hdr.add(2).write_volatile(pos as u32);
+        hdr.add(2).write_volatile(size as u32);
         super::cpu::clean_dcache(va, 12);
-        super::cpu::clean_dcache(va + 12 + from, pos - from);
+        if wrapped || pos < from {
+            super::cpu::clean_dcache(va + 12 + from, PRZ_DATA_MAX - from);
+            super::cpu::clean_dcache(va + 12, pos);
+        } else {
+            super::cpu::clean_dcache(va + 12 + from, pos - from);
+        }
     }
 }
 
@@ -248,7 +265,15 @@ pub fn current_log() -> alloc::vec::Vec<u8> {
     }
     // SAFETY: see ramlog_init; reads stay inside the zone.
     unsafe {
-        let n = ((va as *const u32).add(1).read_volatile() as usize).min(PRZ_DATA_MAX);
-        core::slice::from_raw_parts((va + 12) as *const u8, n).to_vec()
+        let start = ((va as *const u32).add(1).read_volatile() as usize).min(PRZ_DATA_MAX);
+        let size = ((va as *const u32).add(2).read_volatile() as usize).min(PRZ_DATA_MAX);
+        let data = core::slice::from_raw_parts((va + 12) as *const u8, PRZ_DATA_MAX);
+        if size < PRZ_DATA_MAX {
+            data[..start.min(size)].to_vec()
+        } else {
+            let mut v = data[start..].to_vec();
+            v.extend_from_slice(&data[..start]);
+            v
+        }
     }
 }

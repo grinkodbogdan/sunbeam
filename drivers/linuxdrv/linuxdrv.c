@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,6 +131,33 @@ static int dt_mode; /* --dt: the board's devices */
 static char line[512];
 static size_t line_len;
 
+/* What the driver host says goes to the kernel's RAM log as it is said,
+ * not through whoever reads its stdout: after a hang, the last lines
+ * before it are what survive the reset (/proc/last_kmsg). */
+static int tee_kmsg = -1, tee_out = -1;
+
+static ssize_t tee_write(void *c, const char *buf, size_t n)
+{
+	(void)c;
+	if (tee_kmsg >= 0)
+		write(tee_kmsg, buf, n);
+	return write(tee_out, buf, n);
+}
+
+static void tee_stdout_to_kmsg(void)
+{
+	tee_kmsg = open("/dev/kmsg", O_WRONLY);
+	if (tee_kmsg < 0)
+		return;
+	tee_out = dup(1);
+	cookie_io_functions_t io = { .write = tee_write };
+	FILE *f = fopencookie(NULL, "w", io);
+	if (f) {
+		setvbuf(f, NULL, _IOLBF, 0);
+		stdout = f;
+	}
+}
+
 static void h_print(const char *s, int len)
 {
 	for (int i = 0; i < len; i++) {
@@ -151,8 +179,21 @@ static void h_print(const char *s, int len)
 		    strstr(line, "probe") || strstr(line, "error") || strstr(line, "BUG") || strstr(line, "lkl_vfio") ||
 		    strstr(line, "hostirq") || strstr(line, "input:") || strstr(line, "rtc") || strcasestr(line, "fail") || strstr(line, "pcie") || strstr(line, "ath10k") ||
 		    strstr(line, "wlan") || strcasestr(line, "unable") || strcasestr(line, "missing") ||
-		    strstr(line, "0000:00:00.0:") /* what any driver says about its device */)
+		    strstr(line, "0000:00:00.0:") /* what any driver says about its device */) {
 			printf("linux: %s\n", line);
+		} else if (dt_mode) {
+			/* the rest to the kernel's RAM log only (it survives a
+			 * reset: the end of a boot that hung) */
+			static int kmsg = -2;
+			if (kmsg == -2)
+				kmsg = open("/dev/kmsg", O_WRONLY);
+			if (kmsg >= 0) {
+				char b[600];
+				int n = snprintf(b, sizeof b, "linux: %s\n", line);
+				if (n > 0)
+					write(kmsg, b, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1));
+			}
+		}
 		line_len = 0;
 	}
 }
@@ -220,6 +261,7 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "--dt")) {
 			dt = dt_mode = 1;
+			tee_stdout_to_kmsg();
 			continue;
 		}
 		if (!strcmp(argv[i], "--reboot") && i + 1 < argc)
