@@ -49,6 +49,9 @@ lv_obj_t *ui_pill(lv_obj_t *parent, const char *text, lv_event_cb_t cb, void *ud
 lv_obj_t *ui_slider(lv_obj_t *parent, const char *ic, int min, int max, int val);
 /* a section caption */
 lv_obj_t *ui_caption(lv_obj_t *parent, const char *text);
+/* a keyboard for `ta`: newline 1 gives a new-line key and a hide key,
+ * 0 a done key (LV_EVENT_READY) */
+lv_obj_t *ui_keyboard(lv_obj_t *parent, lv_obj_t *ta, int newline);
 /* sets a label's text only when it changed (every change redraws it) */
 void ui_set(lv_obj_t *l, const char *t);
 void ui_setf(lv_obj_t *l, const char *fmt, ...);

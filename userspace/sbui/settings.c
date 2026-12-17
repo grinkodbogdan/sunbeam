@@ -153,13 +153,8 @@ static void build_wifi(lv_obj_t *scr)
 	lv_obj_set_style_bg_color(w_pass, col(C_SURFACE), 0);
 	lv_obj_set_style_border_width(w_pass, 0, 0);
 	lv_obj_set_style_pad_all(w_pass, 34, 0);
-	w_kb = lv_keyboard_create(w_sheet);
-	lv_obj_set_size(w_kb, LV_PCT(100), 760);
-	lv_keyboard_set_textarea(w_kb, w_pass);
-	lv_obj_set_style_bg_color(w_kb, col(C_BG), 0);
-	lv_obj_set_style_text_font(w_kb, f_body, 0);
-	lv_obj_set_style_bg_color(w_kb, col(C_SURFACE), LV_PART_ITEMS);
-	lv_obj_set_style_radius(w_kb, 24, LV_PART_ITEMS);
+	w_kb = ui_keyboard(w_sheet, w_pass, 0);
+	lv_obj_set_flex_grow(w_kb, 0);
 	lv_obj_add_event_cb(w_kb, on_wifi_kb, LV_EVENT_READY, NULL);
 	lv_obj_add_event_cb(w_kb, on_wifi_kb, LV_EVENT_CANCEL, NULL);
 	lv_obj_add_flag(w_sheet, LV_OBJ_FLAG_HIDDEN);

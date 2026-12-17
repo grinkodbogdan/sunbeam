@@ -255,3 +255,118 @@ lv_obj_t *ui_caption(lv_obj_t *parent, const char *text)
 	lv_obj_set_style_pad_top(l, 18, 0);
 	return l;
 }
+
+/* ---- the keyboard: phone-sized keys, a one-shot shift, Polish letters ---- */
+
+#define K(w) (lv_buttonmatrix_ctrl_t)(w)
+#define KP(w) (lv_buttonmatrix_ctrl_t)((w) | LV_BUTTONMATRIX_CTRL_POPOVER)
+#define KH(w) (lv_buttonmatrix_ctrl_t)((w) | LV_BUTTONMATRIX_CTRL_HIDDEN)
+#define KC(w) (lv_buttonmatrix_ctrl_t)((w) | LV_BUTTONMATRIX_CTRL_CHECKED)
+#define KR(w) (lv_buttonmatrix_ctrl_t)((w) | LV_BUTTONMATRIX_CTRL_CHECKED | LV_BUTTONMATRIX_CTRL_NO_REPEAT)
+
+static const char *const map_lower_ok[] = {
+	"q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+	" ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
+	"ABC", "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, "\n",
+	"1#", ",", " ", ".", LV_SYMBOL_OK, "" };
+static const char *const map_upper_ok[] = {
+	"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+	" ", "A", "S", "D", "F", "G", "H", "J", "K", "L", " ", "\n",
+	"abc", "Z", "X", "C", "V", "B", "N", "M", LV_SYMBOL_BACKSPACE, "\n",
+	"1#", ",", " ", ".", LV_SYMBOL_OK, "" };
+static const char *const map_special_ok[] = {
+	"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+	"\xc4\x85", "\xc4\x87", "\xc4\x99", "\xc5\x82", "\xc5\x84", "\xc3\xb3", "\xc5\x9b", "\xc5\xba", "\xc5\xbc", "\n",
+	"@", "#", "&", "-", "_", "+", "=", "/", "(", ")", "\n",
+	"*", "\"", "'", ":", ";", "!", "?", "%", LV_SYMBOL_BACKSPACE, "\n",
+	"abc", ",", " ", ".", LV_SYMBOL_OK, "" };
+/* the same with a new-line key and a key that hides the keyboard */
+static const char *const map_lower_nl[] = {
+	"q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+	" ", "a", "s", "d", "f", "g", "h", "j", "k", "l", " ", "\n",
+	"ABC", "z", "x", "c", "v", "b", "n", "m", LV_SYMBOL_BACKSPACE, "\n",
+	"1#", LV_SYMBOL_KEYBOARD, ",", " ", ".", LV_SYMBOL_NEW_LINE, "" };
+static const char *const map_upper_nl[] = {
+	"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+	" ", "A", "S", "D", "F", "G", "H", "J", "K", "L", " ", "\n",
+	"abc", "Z", "X", "C", "V", "B", "N", "M", LV_SYMBOL_BACKSPACE, "\n",
+	"1#", LV_SYMBOL_KEYBOARD, ",", " ", ".", LV_SYMBOL_NEW_LINE, "" };
+static const char *const map_special_nl[] = {
+	"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+	"\xc4\x85", "\xc4\x87", "\xc4\x99", "\xc5\x82", "\xc5\x84", "\xc3\xb3", "\xc5\x9b", "\xc5\xba", "\xc5\xbc", "\n",
+	"@", "#", "&", "-", "_", "+", "=", "/", "(", ")", "\n",
+	"*", "\"", "'", ":", ";", "!", "?", "%", LV_SYMBOL_BACKSPACE, "\n",
+	"abc", LV_SYMBOL_KEYBOARD, ",", " ", ".", LV_SYMBOL_NEW_LINE, "" };
+
+static const lv_buttonmatrix_ctrl_t ctl_text_ok[] = {
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KH(1), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KH(1),
+	KC(3), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KC(3),
+	KC(3), K(2), K(8), K(2), KR(4) };
+static const lv_buttonmatrix_ctrl_t ctl_special_ok[] = {
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KC(3),
+	KC(3), K(2), K(8), K(2), KR(4) };
+static const lv_buttonmatrix_ctrl_t ctl_text_nl[] = {
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KH(1), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KH(1),
+	KC(3), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KC(3),
+	KC(3), KC(2), K(2), K(7), K(2), KR(3) };
+static const lv_buttonmatrix_ctrl_t ctl_special_nl[] = {
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2),
+	KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KP(2), KC(3),
+	KC(3), KC(2), K(2), K(7), K(2), KR(3) };
+
+/* shift for one letter, like a phone's */
+static void on_kb_key(lv_event_t *e)
+{
+	lv_obj_t *kb = lv_event_get_target(e);
+	if (lv_keyboard_get_mode(kb) != LV_KEYBOARD_MODE_TEXT_UPPER)
+		return;
+	const char *t = lv_buttonmatrix_get_button_text(kb, lv_buttonmatrix_get_selected_button(kb));
+	if (t && t[0] >= 'A' && t[0] <= 'Z' && !t[1])
+		lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+}
+
+lv_obj_t *ui_keyboard(lv_obj_t *parent, lv_obj_t *ta, int newline)
+{
+	lv_obj_t *kb = lv_keyboard_create(parent);
+	lv_obj_set_size(kb, LV_PCT(100), 860);
+	if (newline) {
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, map_lower_nl, ctl_text_nl);
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, map_upper_nl, ctl_text_nl);
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, map_special_nl, ctl_special_nl);
+	} else {
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, map_lower_ok, ctl_text_ok);
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, map_upper_ok, ctl_text_ok);
+		lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, map_special_ok, ctl_special_ok);
+	}
+	lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
+	lv_keyboard_set_popovers(kb, true);
+	lv_keyboard_set_textarea(kb, ta);
+	lv_obj_set_style_bg_color(kb, col(0x0c0c0c), 0);
+	lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, 0);
+	lv_obj_set_style_radius(kb, 0, 0);
+	lv_obj_set_style_border_width(kb, 0, 0);
+	lv_obj_set_style_pad_all(kb, 14, 0);
+	lv_obj_set_style_pad_row(kb, 18, 0);
+	lv_obj_set_style_pad_column(kb, 12, 0);
+	lv_obj_set_style_text_font(kb, f_item, 0);
+	lv_obj_set_style_text_font(kb, f_item, LV_PART_ITEMS);
+	lv_obj_set_style_text_color(kb, col(C_TEXT), LV_PART_ITEMS);
+	lv_obj_set_style_bg_color(kb, col(0x2e2e2e), LV_PART_ITEMS);
+	lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
+	lv_obj_set_style_radius(kb, 22, LV_PART_ITEMS);
+	lv_obj_set_style_border_width(kb, 0, LV_PART_ITEMS);
+	lv_obj_set_style_shadow_width(kb, 0, LV_PART_ITEMS);
+	lv_obj_set_style_bg_color(kb, col(0x1a1a1a), LV_PART_ITEMS | LV_STATE_CHECKED);
+	lv_obj_set_style_text_color(kb, col(C_TEXT), LV_PART_ITEMS | LV_STATE_CHECKED);
+	lv_obj_set_style_bg_color(kb, col(C_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
+	lv_obj_set_style_text_color(kb, col(C_ON_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
+	lv_obj_add_event_cb(kb, on_kb_key, LV_EVENT_VALUE_CHANGED, NULL);
+	return kb;
+}

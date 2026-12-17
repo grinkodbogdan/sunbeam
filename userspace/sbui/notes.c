@@ -66,13 +66,7 @@ static void build(lv_obj_t *scr)
 	}
 	lv_obj_add_event_cb(ta, on_change, LV_EVENT_VALUE_CHANGED, NULL);
 	lv_obj_add_event_cb(ta, on_focus, LV_EVENT_FOCUSED, NULL);
-	kb = lv_keyboard_create(p);
-	lv_obj_set_size(kb, LV_PCT(100), 700);
-	lv_keyboard_set_textarea(kb, ta);
-	lv_obj_set_style_bg_color(kb, col(C_BG), 0);
-	lv_obj_set_style_text_font(kb, f_body, 0);
-	lv_obj_set_style_bg_color(kb, col(C_SURFACE), LV_PART_ITEMS);
-	lv_obj_set_style_radius(kb, 24, LV_PART_ITEMS);
+	kb = ui_keyboard(p, ta, 1);
 	lv_obj_add_event_cb(kb, on_kb, LV_EVENT_READY, NULL);
 	lv_obj_add_event_cb(kb, on_kb, LV_EVENT_CANCEL, NULL);
 	lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
