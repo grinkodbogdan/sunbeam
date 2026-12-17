@@ -126,6 +126,14 @@ int hostlog_dirty;
 
 static void log_add(const char *s, size_t n)
 {
+	/* also in a file: adb shell cat /tmp/linuxdrv.log */
+	static FILE *lf;
+	if (!lf && !sim)
+		lf = fopen("/tmp/linuxdrv.log", "a");
+	if (lf) {
+		fwrite(s, 1, n, lf);
+		fflush(lf);
+	}
 	if (n > LOGMAX)
 		s += n - LOGMAX, n = LOGMAX;
 	if (hostlog_len + n > LOGMAX) {
@@ -172,6 +180,7 @@ static void handle(char *l)
 		if (!gpu_tried && strstr(arg, "2D:OK")) {
 			gpu_tried = 1;
 			comp_try_gpu();
+			fprintf(stderr, "sbui: drawing: %s\n", comp_describe());
 			system_line('C', (char *)comp_describe());
 		} else if (!gpu_tried && (strstr(arg, "FAIL") || strstr(arg, "no DRM"))) {
 			gpu_tried = 1;
@@ -188,6 +197,9 @@ static void handle(char *l)
 		break;
 	case 'T': {
 		int x, y, d;
+		static int seen;
+		if (!seen++)
+			fprintf(stderr, "sbui: first touch: %s (touch range %dx%d)\n", arg, tmaxx, tmaxy);
 		if (sscanf(arg, "%d %d %d", &x, &y, &d) == 3 && x >= 0 && y >= 0) {
 			if (tmaxx > 0)
 				x = x * (W - 1) / tmaxx, y = y * (H - 1) / tmaxy;

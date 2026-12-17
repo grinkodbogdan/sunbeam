@@ -634,6 +634,7 @@ void comp_use_cpu(const char *why)
 		gpu = 0;
 	}
 	snprintf(desc, sizeof desc, "CPU (%s)", why);
+	fprintf(stderr, "sbui: drawing: %s\n", desc);
 }
 
 int comp_gpu_scales(void)

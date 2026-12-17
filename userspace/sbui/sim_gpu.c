@@ -129,6 +129,8 @@ static void *vsync(void *u)
 	for (;;) {
 		usleep(1000);
 		regs[(ctl + 0x18) / 4] = 0;
+		if (!getenv("SBUI_SIM_STUCK")) /* SBUI_SIM_STUCK: a display that never takes a flip */
+			regs[(pipe + 0xa4) / 4] = regs[(pipe + 0x14) / 4]; /* fetching from it now */
 		uint64_t a = regs[(pipe + 0x14) / 4];
 		uint32_t stride = regs[(pipe + 0x24) / 4] & 0xffff;
 		/* (the boot loader's buffer is the simulator's screen itself) */
@@ -151,6 +153,7 @@ int sim_gpu_start(uint8_t *fb, int w, int h, int stride, int *req, int *resp)
 	/* the boot loader's picture: RGB0 scanning out of the splash buffer */
 	const uint32_t pp = 0x1000 + 0x14000, ctl = 0x1000 + 0x01000;
 	regs[(pp + 0x14) / 4] = (uint32_t)SPLASH;
+	regs[(pp + 0xa4) / 4] = (uint32_t)SPLASH;
 	regs[(pp + 0x24) / 4] = (uint32_t)(w * 3);
 	regs[(pp + 0x30) / 4] = 2u << 9 | 0x3f; /* 3 bytes a pixel, 8 bits a component */
 	regs[(ctl + 0x00) / 4] = 1u << 9;          /* RGB0 on stage 1 */

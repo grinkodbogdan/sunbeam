@@ -74,7 +74,7 @@ static int find_pipe(uint64_t fb, char *why, size_t wn)
 	for (int base = 0x1000; base >= 0; base -= 0x1000) {
 		for (size_t i = 0; i < sizeof pipes / sizeof pipes[0]; i++) {
 			uint32_t o = (uint32_t)base + pipes[i].off;
-			if (rd32(o + 0x14) != (uint32_t)fb)
+			if (rd32(o + 0x14) != (uint32_t)fb && rd32(o + 0xa4) != (uint32_t)fb)
 				continue;
 			pipe_off = o;
 			flush_bit = 1u << pipes[i].flush;
@@ -99,8 +99,9 @@ static int find_pipe(uint64_t fb, char *why, size_t wn)
 			orig_addr = rd32(o + 0x14);
 			orig_stride = rd32(o + 0x24);
 			uint32_t fmt = rd32(o + 0x30);
-			printf("linuxdrv: display: pipe %#x (format %#x, stride %u), control %#x%s\n", o, fmt,
-			       orig_stride & 0xffff, ctl_off, cmd_mode ? ", command mode" : "");
+			printf("linuxdrv: display: pipe %#x (address %#x, fetching %#x, format %#x, stride %u), control %#x "
+			       "(flush %#x)%s\n", o, orig_addr, rd32(o + 0xa4), fmt, orig_stride & 0xffff, ctl_off,
+			       rd32(ctl_off + 0x18), cmd_mode ? ", command mode" : "");
 			if (((fmt >> 9) & 3) != 2) {
 				snprintf(why, wn, "the display shows %u bytes a pixel, not 3", ((fmt >> 9) & 3) + 1);
 				return -1;
@@ -112,20 +113,30 @@ static int find_pipe(uint64_t fb, char *why, size_t wn)
 	return -1;
 }
 
+/* 0 once the display fetches from addr; -1 if it did not within ~80 ms
+ * (then the boot loader's buffer is put back: the CPU draws again).
+ * No CTL_START, ever: the screen refreshes by itself (the boot loader's
+ * panel setup keeps it doing so: the CPU path relies on that too), and a
+ * manual kick-off would fight that refresh. */
 static int flip_to(uint64_t addr, uint32_t stride)
 {
 	wr32(pipe_off + 0x14, (uint32_t)addr);
 	wr32(pipe_off + 0x24, (orig_stride & 0xffff0000u) | (stride & 0xffff));
 	wr32(ctl_off + 0x18, flush_bit);
-	if (cmd_mode)
-		wr32(ctl_off + 0x1c, 1); /* CTL_START: push the frame to the panel */
-	/* taken at the next frame: the flush bit clears */
-	for (int i = 0; i < 50; i++) {
-		if (!(rd32(ctl_off + 0x18) & flush_bit))
+	for (int i = 0; i < 80; i++) {
+		/* the address the pipe fetches from now */
+		if (!(rd32(ctl_off + 0x18) & flush_bit) && rd32(pipe_off + 0xa4) == (uint32_t)addr)
 			return 0;
 		usleep(1000);
 	}
-	return 1; /* still pending: the frame after */
+	return -1;
+}
+
+static void put_back(void)
+{
+	wr32(pipe_off + 0x14, orig_addr);
+	wr32(pipe_off + 0x24, orig_stride);
+	wr32(ctl_off + 0x18, flush_bit);
 }
 
 /* ---- requests ---- */
@@ -269,16 +280,24 @@ static void *comp_thread(void *u)
 			int32_t ok = -EINVAL;
 			uint32_t i = h.len >= 4 ? *(uint32_t *)buf : 9;
 			if (scan_ok && i < 2) {
-				flip_to(bufs[i], new_stride);
-				ok = 0;
+				if (flip_to(bufs[i], new_stride) == 0) {
+					ok = 0;
+				} else {
+					printf("linuxdrv: display: the flip to %#llx was not taken (fetching %#x, flush %#x): "
+					       "back to the boot loader's buffer\n", (unsigned long long)bufs[i],
+					       rd32(pipe_off + 0xa4), rd32(ctl_off + 0x18));
+					put_back();
+					scan_ok = 0;
+					ok = -ETIMEDOUT;
+				}
 			}
 			reply(h.op, &ok, sizeof ok);
 			break;
 		}
 		case COMP_RESTORE: {
 			int32_t ok = -EINVAL;
-			if (scan_ok) {
-				flip_to(orig_addr, orig_stride & 0xffff);
+			if (pipe_off && ctl_off) {
+				put_back();
 				ok = 0;
 			}
 			reply(h.op, &ok, sizeof ok);
