@@ -1529,7 +1529,13 @@ static void *usb_thread(void *u)
 			files_changed = 0;
 			scan_all();
 		}
-		if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && bt_present()) {
+		/* the time, from the phone's real-time clock (the shell's clock) */
+		if (tick % 60 == 5) {
+			char e[32] = "";
+			if (rd("/sysfs/class/rtc/rtc0/since_epoch", e, sizeof e) > 0 && atol(e) > 1600000000)
+				dthost_ui("Z %ld", atol(e));
+		}
+				if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && bt_present()) {
 			bt_init();
 			bt_report();
 		}

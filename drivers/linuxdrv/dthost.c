@@ -1045,6 +1045,7 @@ void dthost_watch_input(int seconds)
 	wifi_start();
 	smmu_start();
 	gpu_start();
+	comp_start();
 	periph_start();
 	media_start();
 	if (getenv("SBHW_FORKTEST")) {

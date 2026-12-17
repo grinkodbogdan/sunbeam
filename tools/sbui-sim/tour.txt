@@ -1,0 +1,110 @@
+# A walk through the shell: what the phone shows, with made-up driver
+# host lines (songs, Bluetooth, Wi-Fi) standing in for the real ones.
+wait 300
+line N Wi-Fi: wlan0 up, scanning
+line l begin
+line l 0|Cicha noc|Koledy
+line l 1|Bog sie rodzi|Koledy
+line l 2|Lulajze Jezuniu|Koledy
+line l 3|Wsrod nocnej ciszy|Koledy
+line l 4|Przybiezeli do Betlejem|Koledy
+line l end 5
+line h phone storage: 1834 MB free of 2000 MB, 5 songs
+line P Power: 78% Discharging 3990mV | cpu 41C
+wait 300
+shot 01-lock
+swipe 540 1500 540 600 180
+wait 400
+shot 02-home
+line N Wi-Fi: Casa (192.168.1.23)
+line b begin
+line b 00:1A:7D:DA:71:13 connected 1|JBL Flip 5
+line b 11:22:33:44:55:66 new 1|WH-1000XM4
+line b end ready
+line m play 72 187 70 Bluetooth: JBL Flip 5|Cicha noc|Koledy
+wait 300
+shot 03-home-playing
+tap 260 1725
+wait 120
+shot 04-opening-music
+wait 400
+shot 05-music
+tap 540 1690
+wait 300
+shot 06-player
+# home: a flick up from the bar
+swipe 540 1890 540 1300 90
+wait 450
+shot 07-home-again
+# open Settings, then Bluetooth
+tap 120 1725
+wait 450
+tap 540 440
+wait 300
+shot 08-settings-bt
+# up from the bar and hold: the switcher
+drag 540 1890 560 1200 300
+shot 09-pulling
+hold 120
+up 560 1200
+wait 400
+shot 10-switcher
+# scroll the cards sideways
+swipe 300 900 900 900 250
+wait 450
+shot 11-switcher-scrolled
+# close a card: up
+swipe 540 1000 540 300 150
+wait 450
+shot 12-switcher-closed-one
+# open the card in the middle
+tap 540 1000
+wait 450
+shot 13-opened-from-switcher
+# quick settings
+swipe 540 40 540 1300 200
+wait 400
+shot 14-quick-settings
+swipe 540 1800 540 600 150
+wait 400
+# calculator
+swipe 540 1890 540 1300 90
+wait 450
+tap 540 1725
+wait 450
+tap 172 1468
+tap 432 1468
+tap 948 988
+tap 688 1468
+tap 948 1708
+wait 200
+shot 15-calculator
+# sideways on the bar: the previous app
+swipe 200 1890 900 1890 200
+wait 400
+shot 16-quick-switch
+swipe 540 1890 540 1300 90
+wait 450
+tap 820 1725
+wait 450
+swipe 200 600 800 900 300
+swipe 300 1200 700 700 300
+wait 200
+shot 17-sketch
+swipe 540 1890 540 1300 90
+wait 450
+tap 400 1725
+wait 450
+shot 18-clock
+swipe 540 1890 540 1300 90
+wait 450
+tap 960 1725
+wait 450
+shot 19-system
+swipe 540 1890 540 1300 90
+wait 450
+tap 680 1725
+wait 450
+tap 540 700
+wait 300
+shot 20-notes

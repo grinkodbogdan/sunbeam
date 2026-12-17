@@ -223,6 +223,122 @@ static uint32_t *emit_blit(uint32_t *cp, const struct bv *v,
 	return cp;
 }
 
+/* ---- blits for the shell's compositor (comp.c) ---- */
+
+#define MSM_INFO_SUNBEAM_MAP_PHYS 0x5101u
+
+/* One 2D-engine operation: a copy (scaled when the rectangles differ in
+ * size) or a solid fill, rectangles inclusive. */
+static uint32_t *emit_op(uint32_t *cp, const struct gpu_blit *b)
+{
+#define OUT(x) (*cp++ = (uint32_t)(x))
+#define REG1(r, val) do { OUT(pkt4((r), 1)); OUT(val); } while (0)
+	int fill = b->op == GPU_FILL;
+	OUT(pkt7(CP_EVENT_WRITE, 1)); OUT(EV_LRZ_FLUSH);
+	OUT(pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1)); OUT(0);
+	OUT(pkt7(CP_SKIP_IB2_ENABLE_LOCAL, 1)); OUT(0);
+	OUT(pkt7(CP_EVENT_WRITE, 1)); OUT(EV_PC_CCU_INVALIDATE_COLOR);
+	REG1(0xe3b0, 3);
+	REG1(0xe4f0, 3);
+	OUT(pkt7(CP_WAIT_FOR_IDLE, 0));
+	REG1(0x0cc7, 0x10000000);
+	REG1(0xe141, 0x00000008);
+	uint32_t cntl = fill ? 0u : 0x86000000u;
+	REG1(0x2100, cntl);
+	REG1(0x2180, cntl);
+	REG1(0x2184, fill ? (b->variant == 2 ? g_bv.r2184 : 1u) : g_bv.r2184);
+	if (fill) {
+		uint32_t c = b->color;
+		OUT(pkt4(0x2101, 4));
+		if (b->variant == 1) {
+			/* one float per component, in memory order */
+			float f[4] = { (float)(c & 0xff) / 255.0f, (float)((c >> 8) & 0xff) / 255.0f,
+				       (float)((c >> 16) & 0xff) / 255.0f, 1.0f };
+			uint32_t u[4];
+			memcpy(u, f, sizeof u);
+			OUT(u[0]); OUT(u[1]); OUT(u[2]); OUT(u[3]);
+		} else {
+			OUT(c | 0xff000000u); OUT(c | 0xff000000u); OUT(c | 0xff000000u); OUT(c | 0xff000000u);
+		}
+	}
+	REG1(0xe140, 1u << 17);
+	REG1(0x0cc6, 0x00000004);
+	REG1(0x0ec2, 0x0000000c);
+	REG1(0x0f02, 0x00000344);
+	REG1(0x0e06, 0x00000002);
+	REG1(0xe000, 0x00000181);
+	OUT(pkt7(CP_SET_RENDER_MODE, g_bv.rmlen)); OUT(g_bv.mode);
+	for (int i = 1; i < g_bv.rmlen; i++) OUT(0);
+	uint64_t src = fill ? b->dst : b->src;
+	uint32_t sfmt = fill ? b->dfmt : b->sfmt, spitch = fill ? b->dpitch : b->spitch;
+	OUT(pkt4(0x2107, 9));
+	OUT(sfmt); OUT((uint32_t)src); OUT((uint32_t)(src >> 32)); OUT(spitch >> 6);
+	OUT(0); OUT(0); OUT(0); OUT(0); OUT(0);
+	OUT(pkt4(0x2110, 9));
+	OUT(b->dfmt); OUT((uint32_t)b->dst); OUT((uint32_t)(b->dst >> 32)); OUT(b->dpitch >> 6);
+	OUT(0); OUT(0); OUT(0); OUT(0); OUT(0);
+	OUT(pkt4(0x2181, 2)); OUT(sfmt); OUT(b->dfmt);
+
+	OUT(pkt7(CP_BLIT, 5));
+	OUT(fill ? 0u : g_bv.op);
+	OUT((uint32_t)b->sx1 | ((uint32_t)b->sy1 << 16));
+	OUT((uint32_t)b->sx2 | ((uint32_t)b->sy2 << 16));
+	OUT((uint32_t)b->dx1 | ((uint32_t)b->dy1 << 16));
+	OUT((uint32_t)b->dx2 | ((uint32_t)b->dy2 << 16));
+
+	OUT(pkt7(CP_SET_RENDER_MODE, g_bv.rmlen)); OUT(RM_END2D);
+	for (int i = 1; i < g_bv.rmlen; i++) OUT(0);
+	OUT(pkt7(CP_WAIT_FOR_IDLE, 0));
+#undef OUT
+#undef REG1
+	return cp;
+}
+
+int gpu_2d_ready(char *name, size_t n)
+{
+	if (name)
+		snprintf(name, n, "Adreno %llu", (unsigned long long)g_id);
+	return g_blit_ok && gfd >= 0;
+}
+
+int gpu_map_phys(uint64_t pa, uint64_t len, uint64_t *iova)
+{
+	pthread_mutex_lock(&glock);
+	long r = -1;
+	if (gfd >= 0 && g_scr.handle) {
+		uint64_t v = pa;
+		r = msm_info(gfd, g_scr.handle, MSM_INFO_SUNBEAM_MAP_PHYS, &v, (uint32_t)len);
+		if (r == 0)
+			*iova = v;
+	}
+	pthread_mutex_unlock(&glock);
+	return r == 0 ? 0 : -1;
+}
+
+int gpu_blits(const struct gpu_blit *b, int n, uint32_t timeout_ms, uint32_t *us)
+{
+	pthread_mutex_lock(&glock);
+	if (!g_blit_ok || gfd < 0) {
+		pthread_mutex_unlock(&glock);
+		return -1;
+	}
+	uint32_t *cp = g_cmd.cpu, *end = g_cmd.cpu + g_cmd.size / 4 - 256;
+	for (int i = 0; i < n && cp < end; i++)
+		cp = emit_op(cp, &b[i]);
+#define OUT(x) (*cp++ = (uint32_t)(x))
+	OUT(pkt7(CP_EVENT_WRITE, 4)); OUT(EV_PC_CCU_FLUSH_COLOR_TS);
+	OUT((uint32_t)(g_scr.iova + 64)); OUT((uint32_t)((g_scr.iova + 64) >> 32)); OUT(0);
+	OUT(pkt7(CP_EVENT_WRITE, 4)); OUT(EV_CACHE_FLUSH_TS);
+	OUT((uint32_t)(g_scr.iova + 64)); OUT((uint32_t)((g_scr.iova + 64) >> 32)); OUT(0);
+#undef OUT
+	uint64_t t0 = now_us();
+	long r = gpu_submit_wait((uint32_t)((uint8_t *)cp - (uint8_t *)g_cmd.cpu), NULL, NULL, timeout_ms);
+	if (us)
+		*us = (uint32_t)(now_us() - t0);
+	pthread_mutex_unlock(&glock);
+	return r == 0 ? 0 : -1;
+}
+
 static void write_gpu_file(const char *extra)
 {
 	FILE *f = fopen("/tmp/gpu.txt.tmp", "w");
