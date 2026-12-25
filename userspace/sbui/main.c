@@ -37,6 +37,12 @@ static int sim;
 static FILE *sim_script;
 static const char *sim_out = ".";
 
+static int fb_flip(uint64_t phys, int pitch)
+{
+	struct { uint64_t phys; uint32_t pitch, zero; } a = { phys, (uint32_t)pitch, 0 };
+	return ioctl(fbfd, 0x40105301 /* FBIO_SUNBEAM_FLIP */, &a) < 0 ? -1 : 0;
+}
+
 static uint32_t tick_cb(void)
 {
 	return now_ms();
@@ -417,9 +423,14 @@ int main(void)
 	lv_tick_set_cb(tick_cb);
 	ui_fonts();
 	comp_init(fb, W, H, BPP, STRIDE, fb_phys);
+	if (!sim)
+		comp_set_flip(fb_flip);
 #ifdef SBUI_SIM_BUILD
-	if (comp_sim_gpu)
+	int sim_flip(uint64_t phys, int pitch);
+	if (comp_sim_gpu) {
+		comp_set_flip(sim_flip);
 		comp_set_host(sreq, sresp);
+	}
 #endif
 	shell_init(W, H);
 

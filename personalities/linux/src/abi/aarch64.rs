@@ -89,6 +89,10 @@ pub fn setup_frame(t: &mut Thread, sig: u32, act: &SigAction, handler: usize, sa
     let base = (old_sp - FRAME) & !15;
     let mut o = Out::new(FRAME);
     o.u32(INFO, sig).u64(UC + 40, saved_mask);
+    if matches!(sig, 4 | 5 | 7 | 8 | 11) {
+        // si_code (SEGV_MAPERR and the like), si_addr
+        o.u32(INFO + 8, 1).u64(INFO + 16, *t.info.fault_addr.lock() as u64);
+    }
     let g: Vec<u64> = t.ctx.gprs().to_vec();
     for (i, v) in g.iter().enumerate().take(31) {
         o.u64(SC + 8 + 8 * i, *v);

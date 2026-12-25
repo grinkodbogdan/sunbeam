@@ -8,7 +8,7 @@ use sunbeam_kernel::vfs::errno::*;
 use sunbeam_kernel::vfs::pipe::Pipe;
 use sunbeam_kernel::vfs::Inode;
 
-pub const MAX_FDS: usize = 256;
+pub const MAX_FDS: usize = if cfg!(target_pointer_width = "64") { 1024 } else { 256 };
 
 pub const O_ACCMODE: u32 = 3;
 pub const O_WRONLY: u32 = 1;
@@ -59,10 +59,32 @@ pub trait Special: Send + Sync {
     fn ready(&self) -> i16 {
         0
     }
+    /// write() on an open file; `nonblock` as its O_NONBLOCK says.
+    fn send(&self, t: &crate::process::Thread, data: &[u8], _nonblock: bool) -> Result<usize, Errno> {
+        self.write(t, data)
+    }
+    /// Counts that change whenever data arrives, and whenever room
+    /// appears: edge-triggered epoll compares them.
+    fn edges(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    /// The object behind the file, for calls that work on one kind only.
+    #[cfg(target_pointer_width = "64")]
+    fn obj(&self) -> Obj {
+        Obj::Other
+    }
     /// The counter, if this is an eventfd.
     fn eventfd(&self) -> Option<Arc<crate::eventfd::EventFd>> {
         None
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+pub enum Obj {
+    Other,
+    Timer(Arc<crate::timers::TimerFd>),
+    Epoll(Arc<crate::epoll::Epoll>),
+    Socket(Arc<crate::sock::Socket>),
 }
 
 /// What an mmap of a special file maps.
@@ -121,6 +143,42 @@ impl OpenFile {
 
     pub fn writable(&self) -> bool {
         *self.flags.lock() & O_ACCMODE != 0
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    pub fn obj(&self) -> Obj {
+        match &self.kind {
+            Kind::Special(s) => s.obj(),
+            _ => Obj::Other,
+        }
+    }
+
+    /// What the file is ready for (POLLIN, POLLOUT, POLLERR, POLLHUP).
+    pub fn ready(&self) -> i16 {
+        const POLLERR: i16 = 8;
+        const POLLHUP: i16 = 0x10;
+        match &self.kind {
+            Kind::PipeRead(p) => {
+                (if p.read_ready() { POLLIN } else { 0 }) | if p.ends().1 == 0 { POLLHUP } else { 0 }
+            }
+            Kind::PipeWrite(p) => {
+                (if p.write_ready() { POLLOUT } else { 0 }) | if p.ends().0 == 0 { POLLERR } else { 0 }
+            }
+            Kind::Special(s) => s.ready(),
+            Kind::Node(n) if n.dev() == Some(sunbeam_kernel::vfs::Dev::Console) => {
+                POLLOUT | if crate::tty::readable() { POLLIN } else { 0 }
+            }
+            Kind::Node(_) => POLLIN | POLLOUT,
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    pub fn edges(&self) -> (u32, u32) {
+        match &self.kind {
+            Kind::PipeRead(p) | Kind::PipeWrite(p) => p.edges(),
+            Kind::Special(s) => s.edges(),
+            Kind::Node(_) => (crate::tty::arrivals(), 0),
+        }
     }
 
     pub fn nonblock(&self) -> bool {

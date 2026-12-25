@@ -48,6 +48,14 @@ const PRZ_SIG: u32 = 0x4347_4244; // "DBGC"
 
 static CMD_MODE: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// The source pipe on screen (its registers; 0: none found), its flush
+/// bit, and the console's framebuffer in it.
+static PIPE: AtomicUsize = AtomicUsize::new(0);
+static PIPE_FLUSH: AtomicUsize = AtomicUsize::new(0);
+static HOME: AtomicUsize = AtomicUsize::new(0);
+static HOME_STRIDE: AtomicUsize = AtomicUsize::new(0);
+/// The pipe shows another buffer than the console's (see `flip`).
+static AWAY: AtomicBool = AtomicBool::new(false);
 static RAMLOG: AtomicUsize = AtomicUsize::new(0);
 
 fn rd(pa: u64) -> u32 {
@@ -132,13 +140,20 @@ fn probe_display(b: &mut BootData) {
             base = new;
         }
     }
+    PIPE_FLUSH.store((flush | FLUSH_LM0 | FLUSH_CTL) as usize, Ordering::Relaxed);
+    HOME.store(base as usize, Ordering::Relaxed);
+    HOME_STRIDE.store(rd(pipe + SSPP_SRC_YSTRIDE) as usize, Ordering::Relaxed);
+    PIPE.store(pipe as usize, Ordering::Release);
     b.fb = Some(crate::fbcon::FbDesc { base, size: len, width: w, height: h, stride, bpp: bytes });
 }
 
 /// Sends the framebuffer to a command-mode panel. A transfer waits for the
 /// panel's tearing signal (up to ~32 ms) and must not overlap the next
 /// one, so wait for "ping-pong done", bounded in case it never comes.
+///
+/// Spins: for the console and panics. Programs use `present` and `flip`.
 pub(crate) fn refresh() {
+    go_home();
     if !CMD_MODE.load(Ordering::Relaxed) {
         return;
     }
@@ -157,7 +172,88 @@ pub(crate) fn refresh() {
     IN_FLIGHT.store(rd(MDP_INTR_STATUS) & PP0_DONE == 0, Ordering::Relaxed);
 }
 
+/// Points the pipe at `[addr, addr + stride * height)`; taken with the
+/// next frame.
+fn point(addr: u32, stride: u32) {
+    let pipe = PIPE.load(Ordering::Acquire) as u64;
+    if pipe != 0 {
+        wr(pipe + SSPP_SRC0_ADDR, addr);
+        wr(pipe + SSPP_SRC_YSTRIDE, stride);
+        dsb();
+        wr(CTL0_FLUSH, PIPE_FLUSH.load(Ordering::Relaxed) as u32);
+        dsb();
+    }
+}
+
+/// Back to the console's framebuffer, if a program flipped away from it.
+fn go_home() {
+    if AWAY.swap(false, Ordering::Relaxed) {
+        point(HOME.load(Ordering::Relaxed) as u32, HOME_STRIDE.load(Ordering::Relaxed) as u32);
+    }
+}
+
+/// Sleeps until the display has finished the frame it is on. False if it
+/// did not within 100 ms (then it is stuck, and the next start may free it).
+fn settle() -> bool {
+    let cmd = CMD_MODE.load(Ordering::Relaxed);
+    if cmd && !IN_FLIGHT.load(Ordering::Relaxed) {
+        return true;
+    }
+    let busy = || if cmd { rd(MDP_INTR_STATUS) & PP0_DONE == 0 } else { rd(CTL0_FLUSH) & PIPE_FLUSH.load(Ordering::Relaxed) as u32 != 0 };
+    let limit = crate::time::uptime_us() + 100_000;
+    while busy() {
+        if crate::time::uptime_us() > limit {
+            return false;
+        }
+        crate::task::sleep_us(500);
+    }
+    IN_FLIGHT.store(false, Ordering::Relaxed);
+    true
+}
+
+/// Starts sending a frame to a command-mode panel (others refresh by
+/// themselves).
+fn start() {
+    if CMD_MODE.load(Ordering::Relaxed) {
+        wr(MDP_INTR_CLEAR, PP0_DONE);
+        dsb();
+        IN_FLIGHT.store(true, Ordering::Relaxed);
+        wr(CTL0_START, 1);
+    }
+}
+
+/// Shows what a program drew in the framebuffer and returns when it is on
+/// the panel. The caller sleeps meanwhile: other tasks have the CPU.
+pub(crate) fn present() -> bool {
+    let ok = settle();
+    go_home();
+    start();
+    settle() && ok
+}
+
+/// Shows another buffer from the splash reservation, `stride` bytes a
+/// line. Returns once the frame before it is done and this one has been
+/// started: the buffer shown before is then free to draw in.
+pub(crate) fn flip(addr: u64, stride: u32, height: u32) -> bool {
+    let len = stride as u64 * height as u64;
+    let inside = addr >= SPLASH.0 && addr.checked_add(len).is_some_and(|e| e <= SPLASH.0 + SPLASH.1);
+    if !inside || addr % 64 != 0 || stride > 0xFFFF || PIPE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if !settle() {
+        return false;
+    }
+    let high = HOME_STRIDE.load(Ordering::Relaxed) as u32 & 0xFFFF_0000;
+    AWAY.store(true, Ordering::Relaxed);
+    point(addr as u32, high | stride);
+    start();
+    // A command-mode transfer takes the address when it starts; a video
+    // panel at its next frame.
+    CMD_MODE.load(Ordering::Relaxed) || settle()
+}
+
 fn release_display() {
+    PIPE.store(0, Ordering::Release);
     CMD_MODE.store(false, Ordering::Relaxed);
     crate::fbcon::detach();
     crate::kprintln!("[sbf] display handed to a driver host; console on the RAM log only");

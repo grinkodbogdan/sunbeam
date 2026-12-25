@@ -297,16 +297,25 @@ pub fn exit() -> ! {
 }
 
 pub fn sleep_ms(ms: u64) {
-    assert_task_context("sleep_ms");
+    sleep_us(ms.saturating_mul(1000));
+}
+
+/// Sleeps at least `us` microseconds (at least until the next timer tick
+/// on microcontrollers).
+pub fn sleep_us(us: u64) {
+    assert_task_context("sleep_us");
     let _g = IrqGuard::new();
-    {
-        let mut s = SCHED.lock();
-        let cur = s.current;
-        assert!(cur != IDLE, "idle task cannot sleep");
-        let ticks = (ms * time::TICK_HZ).div_ceil(1000).max(1);
-        s.tcb(cur).wake_at = time::ticks() + ticks;
-    }
+    set_alarm(time::uptime_us().saturating_add(us.max(1)));
     reschedule(TaskState::Sleeping);
+}
+
+/// The current task, about to sleep, is to wake at uptime `at`.
+fn set_alarm(at: u64) {
+    let mut s = SCHED.lock();
+    let cur = s.current;
+    assert!(cur != IDLE, "idle task cannot sleep");
+    s.tcb(cur).wake_at = at;
+    time::wake_by(at);
 }
 
 pub fn current() -> TaskId {
@@ -351,15 +360,25 @@ fn wake(id: TaskId) {
     }
 }
 
-pub(crate) fn on_tick(now: u64) {
+/// Wakes the tasks that sleep until `now` or earlier. Returns whether
+/// there were any, and when the next one is due.
+pub(crate) fn expire(now: u64) -> (bool, u64) {
+    let (mut woke, mut next) = (false, u64::MAX);
     let mut s = SCHED.lock();
-    let Some(p) = s.policy else { return };
+    let Some(p) = s.policy else { return (woke, next) };
     for t in s.slots.iter_mut().flatten() {
-        if t.state == TaskState::Sleeping && t.wake_at <= now {
+        if t.state != TaskState::Sleeping {
+            continue;
+        }
+        if t.wake_at <= now {
             t.state = TaskState::Ready;
-            p.enqueue(t.id);
+            p.enqueue_woken(t.id);
+            woke = true;
+        } else {
+            next = next.min(t.wake_at);
         }
     }
+    (woke, next)
 }
 
 /// The boot context becomes the idle task. Never returns.
@@ -451,12 +470,7 @@ impl WaitQueue {
         let me = current();
         assert!(me.0 != 0, "idle task cannot block");
         self.waiters.lock().push(me);
-        {
-            let mut s = SCHED.lock();
-            let cur = s.current;
-            let ticks = ((deadline_us - now) * time::TICK_HZ).div_ceil(1_000_000).max(1);
-            s.tcb(cur).wake_at = time::ticks() + ticks;
-        }
+        set_alarm(deadline_us);
         reschedule(TaskState::Sleeping);
         // woken or timed out: our entry may still be queued
         self.waiters.lock().retain(|&id| id != me);

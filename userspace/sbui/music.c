@@ -219,7 +219,7 @@ void music_update(void)
 	int bv = sys.dur > 0 ? (sys.pos * 1000 / sys.dur > 1000 ? 1000 : sys.pos * 1000 / sys.dur) : 0;
 	if (lv_bar_get_value(pl_bar) != bv)
 		lv_bar_set_value(pl_bar, bv, LV_ANIM_OFF);
-	ui_setf(pl_out, "%s  %s", sys.bt_connected ? IC_BLUETOOTH_CONNECTED : IC_SPEAKER, sys.output[0] ? sys.output : "No output");
+	ui_set(pl_out, sys.output[0] ? sys.output : "No output");
 	lv_obj_set_style_text_font(pl_out, f_small, 0);
 	if (!lv_slider_is_dragged(pl_vol) && lv_slider_get_value(pl_vol) != sys.volume)
 		lv_slider_set_value(pl_vol, sys.volume, LV_ANIM_OFF);

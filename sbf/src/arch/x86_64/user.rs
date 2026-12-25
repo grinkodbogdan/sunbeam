@@ -42,6 +42,7 @@ const MSR_GS_BASE: u32 = 0xC000_0101;
 
 pub(crate) const REASON_SYSCALL: u64 = 1;
 pub(crate) const REASON_EXCEPTION: u64 = 2;
+pub(crate) const REASON_INTERRUPTED: u64 = 3;
 
 unsafe extern "C" {
     fn sbf_user_enter(regs: *mut UserRegs) -> u64;
@@ -207,8 +208,8 @@ pub(crate) unsafe fn enter(r: &mut UserRegs) -> u64 {
 }
 
 /// An exception in ring 3: copy the trap frame into the user context and
-/// return from `enter` with REASON_EXCEPTION.
-pub(crate) fn exception(f: &TrapFrame) -> ! {
+/// return from `enter` with `reason`.
+pub(crate) fn exception(f: &TrapFrame, reason: u64) -> ! {
     // SAFETY: sbf_user_ctx points to the UserRegs of the context that was
     // running (set by sbf_user_enter, restored after preemption); the
     // caller of `enter` holds it borrowed mutably and is suspended.
@@ -218,7 +219,7 @@ pub(crate) fn exception(f: &TrapFrame) -> ! {
         r.fault_vector = f.vector;
         r.fault_error = f.error;
         r.fault_addr = cpu::read_cr2();
-        sbf_user_return(REASON_EXCEPTION)
+        sbf_user_return(reason)
     }
 }
 

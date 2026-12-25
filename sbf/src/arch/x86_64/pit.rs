@@ -1,4 +1,4 @@
-//! 8254 PIT: TSC calibration and the periodic tick (TRUSTED).
+//! 8254 PIT: TSC calibration and the one-shot timer (TRUSTED).
 
 use super::cpu::{cycles as rdtsc, inb, outb};
 
@@ -28,12 +28,13 @@ pub(crate) fn calibrate_tsc() -> u64 {
     if hz == 0 { 1_000_000_000 } else { hz }
 }
 
-pub(crate) fn start_periodic(hz: u64) {
-    let div = (PIT_HZ / hz) as u16;
+/// One interrupt `us` from now (at most ~54 ms: a 16-bit count).
+pub(crate) fn arm(us: u64) {
+    let n = (us * PIT_HZ).div_ceil(1_000_000).clamp(2, 0xFFFF) as u16;
     // SAFETY: SBF owns the PIT.
     unsafe {
-        outb(0x43, 0x36); // ch0, lo/hi, mode 3
-        outb(0x40, div as u8);
-        outb(0x40, (div >> 8) as u8);
+        outb(0x43, 0x30); // ch0, lo/hi, mode 0: interrupt on terminal count
+        outb(0x40, n as u8);
+        outb(0x40, (n >> 8) as u8);
     }
 }

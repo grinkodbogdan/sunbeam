@@ -114,3 +114,9 @@ impl<T: core::fmt::Display> core::fmt::Display for SpinLockGuard<'_, T> {
         (**self).fmt(f)
     }
 }
+
+impl<T: Default> Default for SpinLock<T> {
+    fn default() -> Self {
+        SpinLock::new(T::default())
+    }
+}

@@ -60,6 +60,9 @@ extern "C" fn sbf_trap(f: &mut TrapFrame) {
             }
             trap::exit();
             if from_user {
+                if trap::leave_user() {
+                    user::exception(f, user::REASON_INTERRUPTED);
+                }
                 user::preempt_from_user();
             } else {
                 trap::preempt_point(); // may switch tasks; we resume here later
@@ -69,7 +72,7 @@ extern "C" fn sbf_trap(f: &mut TrapFrame) {
         v if from_user && v != 2 => {
             // Exception in user mode: hand it to the personality.
             trap::exit();
-            user::exception(f)
+            user::exception(f, user::REASON_EXCEPTION)
         }
         3 => crate::kprintln!("[sbf] breakpoint at rip={:#x}, resuming", f.rip),
         2 => crate::kprintln!("[sbf] NMI at rip={:#x}", f.rip),

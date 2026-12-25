@@ -21,7 +21,8 @@
 
 use crate::fd::{KernelFilled, WeakFdTable, Mapping, OpenFile, Special, POLLIN, POLLOUT};
 use crate::process::Thread;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
+use sunbeam_kernel::map::Map;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use sbf::sync::SpinLock;
@@ -139,13 +140,13 @@ struct Proc {
     /// The receive area: (address space, base, size).
     area: Option<(Weak<SpinLock<VmSpace>>, usize, usize)>,
     allocs: Vec<(usize, usize)>,
-    nodes: BTreeMap<u64, NodeId>,
-    refs: BTreeMap<u32, NodeId>,
+    nodes: Map<u64, NodeId>,
+    refs: Map<u32, NodeId>,
     next_handle: u32,
     todo: VecDeque<Work>,
-    thread_todo: BTreeMap<u32, VecDeque<Work>>,
+    thread_todo: Map<u32, VecDeque<Work>>,
     /// For each thread: the callers it owes replies to (innermost last).
-    stacks: BTreeMap<u32, Vec<Caller>>,
+    stacks: Map<u32, Vec<Caller>>,
     /// Transactions queued on `todo` whose senders wait for a reply.
     waiting: Vec<Caller>,
 }
@@ -181,19 +182,19 @@ impl Proc {
     }
 
     fn thread_q(&mut self, tid: u32) -> &mut VecDeque<Work> {
-        self.thread_todo.entry(tid).or_default()
+        self.thread_todo.get_or_insert_with(tid, Default::default)
     }
 }
 
 struct Binder {
-    procs: BTreeMap<ProcId, Proc>,
-    nodes: BTreeMap<NodeId, Node>,
+    procs: Map<ProcId, Proc>,
+    nodes: Map<NodeId, Node>,
     /// The context manager (handle 0) of each device.
-    ctx: BTreeMap<&'static str, NodeId>,
+    ctx: Map<&'static str, NodeId>,
     next_id: u64,
 }
 
-static BINDER: SpinLock<Binder> = SpinLock::new(Binder { procs: BTreeMap::new(), nodes: BTreeMap::new(), ctx: BTreeMap::new(), next_id: 1 });
+static BINDER: SpinLock<Binder> = SpinLock::new(Binder { procs: Map::new(), nodes: Map::new(), ctx: Map::new(), next_id: 1 });
 static EVENTS: WaitQueue = WaitQueue::new();
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
@@ -288,6 +289,7 @@ impl Drop for BinderFile {
     fn drop(&mut self) {
         BINDER.lock().remove(self.id);
         EVENTS.wake_all();
+        crate::process::EVENTS.wake_all(); // poll
     }
 }
 
@@ -303,12 +305,12 @@ pub fn open(t: &Thread, minor: u16) -> Result<Arc<dyn Special>, Errno> {
             fds: t.fds.downgrade(),
             area: None,
             allocs: Vec::new(),
-            nodes: BTreeMap::new(),
-            refs: BTreeMap::new(),
+            nodes: Map::new(),
+            refs: Map::new(),
             next_handle: 1,
             todo: VecDeque::new(),
-            thread_todo: BTreeMap::new(),
-            stacks: BTreeMap::new(),
+            thread_todo: Map::new(),
+            stacks: Map::new(),
             waiting: Vec::new(),
         },
     );
@@ -403,6 +405,7 @@ impl BinderFile {
             wcons += off as u64;
             t.write_u64(arg + 8, wcons)?;
             EVENTS.wake_all();
+        crate::process::EVENTS.wake_all(); // poll
         }
         if rsize == 0 || rcons >= rsize {
             return Ok(0);
@@ -441,7 +444,7 @@ impl BinderFile {
                             out.extend_from_slice(&tr.to_bytes());
                             if let Some(rt) = reply_to {
                                 bp.waiting.retain(|w| *w != rt);
-                                bp.stacks.entry(tid).or_default().push(rt);
+                                bp.stacks.get_or_insert_with(tid, Default::default).push(rt);
                             }
                             break; // one transaction per read, like the driver
                         }
@@ -706,6 +709,7 @@ impl BinderFile {
         }
         drop(b);
         EVENTS.wake_all();
+        crate::process::EVENTS.wake_all(); // poll
         Ok(())
     }
 }

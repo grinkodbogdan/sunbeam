@@ -128,6 +128,11 @@ out = sh("hello")
 check("malloc+memset 1 MiB: ok" in out and "exited with 7" in out, "static C program: malloc, fork, waitpid", out)
 out = sh("hello | head -1")
 check(out.strip().startswith("hello from Linux userspace"), "pipe into head (SIGPIPE on early close)", out)
+out = sh("linux-compat; echo status=$?", timeout=120)
+for l in re.findall(r"^compat: .*us.*$", out, re.M):
+    print("      " + l.strip())
+check("compat: all ok" in out and "status=0" in out, "Linux behaviour: sleeps and wake-ups on time, a fair CPU, epoll, timerfd, itimers, mremap, "
+      "shared memory, SIGSEGV handlers, Unix and loopback sockets, file locks, clocks", out)
 out = sh("threads; echo status=$?", 30)
 check("counter 80000 (expect 80000)" in out and "tls and tids ok" in out, "pthreads: 4 threads, mutex, TLS, join (futex)", out)
 check("sum 20100 (expect 20100)" in out and "detached thread ran" in out, "pthreads: condition variable queue, detached thread", out)

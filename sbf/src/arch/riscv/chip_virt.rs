@@ -62,6 +62,7 @@ pub(crate) fn init_cpu() {
 pub(crate) fn interrupt(code: usize) {
     match code {
         m::CAUSE_TIMER => {
+            #[cfg(target_arch = "riscv32")]
             timer::rearm();
             crate::trap::tick();
         }
@@ -90,26 +91,42 @@ pub(crate) mod intc {
 pub(crate) mod timer {
     use super::*;
 
+    #[cfg(target_arch = "riscv32")]
     static INTERVAL: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(target_arch = "riscv64")]
+    static HZ: AtomicUsize = AtomicUsize::new(0);
     #[cfg(target_arch = "riscv32")]
     static CLINT: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn init(tick_hz: u64) -> u64 {
         let hz = crate::platform::with(|b| b.timebase_hz).max(1);
+        #[cfg(target_arch = "riscv32")]
         INTERVAL.store((hz / tick_hz) as usize, Ordering::Relaxed);
+        #[cfg(target_arch = "riscv64")]
+        HZ.store(hz as usize, Ordering::Relaxed);
         #[cfg(target_arch = "riscv32")]
         {
             let base = crate::platform::with(|b| b.timer_base);
             assert!(base != 0, "no CLINT in the device tree");
             CLINT.store(base as usize, Ordering::Relaxed);
         }
-        rearm();
+        set_deadline(cycles() + hz / tick_hz);
         cpu::set_ie(m::IE_TIMER);
         hz
     }
 
+    #[cfg(target_arch = "riscv32")]
     pub(crate) fn rearm() {
-        let next = cycles() + INTERVAL.load(Ordering::Relaxed) as u64;
+        set_deadline(cycles() + INTERVAL.load(Ordering::Relaxed) as u64);
+    }
+
+    /// The next timer interrupt, `us` from now.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn arm(us: u64) {
+        set_deadline(cycles() + (us * HZ.load(Ordering::Relaxed) as u64).div_ceil(1_000_000));
+    }
+
+    fn set_deadline(next: u64) {
         #[cfg(target_arch = "riscv64")]
         super::power::sbi_call(0x5449_4D45, 0, next as usize, 0);
         #[cfg(target_arch = "riscv32")]

@@ -104,7 +104,13 @@ impl SharedFrames {
 
 enum Backing {
     Owned(Segment),
+    /// A frame other address spaces may map too: after fork() until
+    /// someone writes (copy-on-write, mapped read-only meanwhile), or
+    /// shared for good (MAP_SHARED memory).
+    Counted { seg: Arc<Segment>, cow: bool },
     Shared(Arc<SharedFrames>, usize),
+    /// Only while a page changes from one of the above to another.
+    Changing,
     /// A page of a device's register window; the claim lives as long as
     /// any mapping of it.
     Device(DeviceOwner, usize),
@@ -121,6 +127,7 @@ fn page_flags(b: &Backing, perm: Perm) -> u64 {
         #[cfg(target_arch = "aarch64")]
         Backing::Device(DeviceOwner::Fb(_), _) => paging::uncached_flags(f),
         Backing::Device(..) => paging::device_flags(paging::leaf_flags(perm.write, false)),
+        Backing::Counted { cow: true, .. } => paging::leaf_flags(false, perm.exec),
         _ => f,
     }
 }
@@ -155,8 +162,10 @@ impl Page {
     fn phys(&self) -> usize {
         match &self.backing {
             Backing::Owned(s) => s.start(),
+            Backing::Counted { seg, .. } => seg.start(),
             Backing::Shared(sf, i) => sf.frames[*i].start(),
             Backing::Device(_, pa) => *pa,
+            Backing::Changing => unreachable!("page used while changing"),
         }
     }
 }
@@ -197,7 +206,14 @@ impl VmSpace {
     }
 
     fn install(&mut self, va: usize, page: Page) -> Result<(), VmError> {
-        let tables = &mut self.tables;
+        Self::enter(&self.root, &mut self.tables, va, &page)?;
+        self.pages.insert(va, page);
+        Ok(())
+    }
+
+    /// The page-table entry for `page` at `va`. The caller keeps `page` in
+    /// the space for as long as the entry exists.
+    fn enter(root: &Segment, tables: &mut Vec<Segment>, va: usize, page: &Page) -> Result<(), VmError> {
         let mut alloc = || {
             let s = frame::alloc_segment(1, Purpose::Other)?;
             let pa = s.start();
@@ -207,11 +223,96 @@ impl VmSpace {
         let flags = page_flags(&page.backing, page.perm);
         // SAFETY: the root and every table come from this VmSpace and live as
         // long as it; the frame is owned by `page` (or a device window its
-        // claim keeps reserved), which we store below.
-        if !unsafe { paging::map(self.root.start(), va, page.phys(), flags, &mut alloc) } {
+        // claim keeps reserved), which the caller stores in the space.
+        if !unsafe { paging::map(root.start(), va, page.phys(), flags, &mut alloc) } {
             return Err(VmError::OutOfMemory);
         }
-        self.pages.insert(va, page);
+        Ok(())
+    }
+
+    /// Zeroed pages that stay shared with the children of fork()
+    /// (MAP_SHARED | MAP_ANONYMOUS).
+    pub fn map_zeroed_shared(&mut self, va: usize, len: usize, perm: Perm) -> Result<(), VmError> {
+        check_range(va, len)?;
+        if self.pages.range(va..va + len).next().is_some() {
+            return Err(VmError::AlreadyMapped);
+        }
+        for p in (va..va + len).step_by(PAGE_SIZE) {
+            let seg = Arc::new(frame::alloc_segment(1, Purpose::Other).ok_or(VmError::OutOfMemory)?);
+            self.install(p, Page { backing: Backing::Counted { seg, cow: false }, perm })?;
+        }
+        Ok(())
+    }
+
+    /// The same number for the same shared page in every space that maps
+    /// it (futexes between processes), or None for private memory.
+    pub fn shared_id(&self, va: usize) -> Option<usize> {
+        match &self.pages.get(&(va & !(PAGE_SIZE - 1)))?.backing {
+            Backing::Counted { seg, cow: false } => Some(seg.start()),
+            _ => None,
+        }
+    }
+
+    /// Makes a copy-on-write page this space's own, copying it if another
+    /// space still uses it. True if the page changed. `force`: also a page
+    /// the process itself may not write.
+    pub fn own(&mut self, va: usize, force: bool) -> Result<bool, VmError> {
+        let va = va & !(PAGE_SIZE - 1);
+        let Some(p) = self.pages.get_mut(&va) else { return Ok(false) };
+        if !matches!(p.backing, Backing::Counted { cow: true, .. }) || !(p.perm.write || force) {
+            return Ok(false);
+        }
+        let Backing::Counted { seg, .. } = core::mem::replace(&mut p.backing, Backing::Changing) else { unreachable!() };
+        match Arc::try_unwrap(seg) {
+            Ok(seg) => {
+                p.backing = Backing::Owned(seg);
+                let flags = page_flags(&p.backing, p.perm);
+                // SAFETY: va is mapped in this space, to this frame.
+                unsafe { paging::set_flags(self.root.start(), va, flags) };
+            }
+            Err(old) => {
+                let Some(new) = frame::alloc_segment(1, Purpose::Other) else {
+                    p.backing = Backing::Counted { seg: old, cow: true };
+                    return Err(VmError::OutOfMemory);
+                };
+                // SAFETY: copying one page between two frames we hold.
+                unsafe { core::ptr::copy_nonoverlapping(old.kaddr() as *const u8, new.kaddr() as *mut u8, PAGE_SIZE) };
+                let perm = p.perm;
+                // SAFETY: the entry goes before our reference to the old
+                // frame does (`old` lives to the end of this block).
+                unsafe { paging::unmap(self.root.start(), va) };
+                self.pages.remove(&va);
+                self.install(va, Page { backing: Backing::Owned(new), perm })?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Moves the pages of `[from, from + len)` to `to` (mremap); nothing
+    /// is copied. The target must be free. On failure nothing has moved.
+    pub fn move_pages(&mut self, from: usize, to: usize, len: usize) -> Result<(), VmError> {
+        check_range(from, len)?;
+        check_range(to, len)?;
+        if from < to + len && to < from + len || self.pages.range(to..to + len).next().is_some() {
+            return Err(VmError::AlreadyMapped);
+        }
+        let keys: Vec<usize> = self.pages.range(from..from + len).map(|(k, _)| *k).collect();
+        for (i, k) in keys.iter().enumerate() {
+            if let Err(e) = Self::enter(&self.root, &mut self.tables, k - from + to, &self.pages[k]) {
+                for k in &keys[..i] {
+                    // SAFETY: entered just above; the frames stay ours.
+                    unsafe { paging::unmap(self.root.start(), k - from + to) };
+                }
+                return Err(e);
+            }
+        }
+        for k in keys {
+            // SAFETY: k is mapped here; its frame lives on at the new place.
+            unsafe { paging::unmap(self.root.start(), k) };
+            if let Some(p) = self.pages.remove(&k) {
+                self.pages.insert(k - from + to, p);
+            }
+        }
         Ok(())
     }
 
@@ -376,8 +477,9 @@ impl VmSpace {
                 self.install(k, Page { backing: Backing::Owned(seg), perm })?;
             } else if let Some(p) = self.pages.get_mut(&k) {
                 p.perm = perm;
+                let flags = page_flags(&p.backing, perm);
                 // SAFETY: k is mapped in this space.
-                unsafe { paging::set_flags(self.root.start(), k, paging::leaf_flags(perm.write, perm.exec)) };
+                unsafe { paging::set_flags(self.root.start(), k, flags) };
             }
         }
         Ok(())
@@ -412,14 +514,18 @@ impl VmSpace {
         while done < data.len() {
             let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
             let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
+            self.own(page, false)?;
             let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
-            let Backing::Owned(seg) = &p.backing else { return Err(VmError::PermissionDenied) };
+            let (Backing::Owned(_) | Backing::Counted { cow: false, .. }) = &p.backing else {
+                return Err(VmError::PermissionDenied);
+            };
             if !p.perm.write {
                 return Err(VmError::PermissionDenied);
             }
             let k = (PAGE_SIZE - off).min(data.len() - done);
-            // SAFETY: an owned, writable frame of this space; off + k <= PAGE_SIZE.
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), (seg.kaddr() + off) as *mut u8, k) };
+            // SAFETY: a writable frame of this space, its own or shared for
+            // writing; off + k <= PAGE_SIZE.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), (phys_to_virt(p.phys()) + off) as *mut u8, k) };
             done += k;
         }
         Ok(())
@@ -433,6 +539,7 @@ impl VmSpace {
         while done < data.len() {
             let a = va.checked_add(done).ok_or(VmError::BadAddress)?;
             let (page, off) = (a & !(PAGE_SIZE - 1), a % PAGE_SIZE);
+            self.own(page, true)?;
             let p = self.pages.get(&page).ok_or(VmError::NotMapped)?;
             let Backing::Owned(seg) = &p.backing else { return Err(VmError::PermissionDenied) };
             let k = (PAGE_SIZE - off).min(data.len() - done);
@@ -443,17 +550,25 @@ impl VmSpace {
         Ok(())
     }
 
-    /// A copy for fork(): private pages are copied, shared pages shared.
-    pub fn fork(&self) -> Result<VmSpace, VmError> {
+    /// A copy for fork(): private pages become copy-on-write in both,
+    /// shared pages stay shared.
+    pub fn fork(&mut self) -> Result<VmSpace, VmError> {
         let mut child = VmSpace::new()?;
-        for (&va, p) in &self.pages {
-            let backing = match &p.backing {
-                Backing::Owned(s) => {
-                    let n = frame::alloc_segment(1, Purpose::Other).ok_or(VmError::OutOfMemory)?;
-                    // SAFETY: copying one page between frames we hold.
-                    unsafe { core::ptr::copy_nonoverlapping(s.kaddr() as *const u8, n.kaddr() as *mut u8, PAGE_SIZE) };
-                    Backing::Owned(n)
+        for (&va, p) in &mut self.pages {
+            p.backing = match core::mem::replace(&mut p.backing, Backing::Changing) {
+                Backing::Owned(seg) => {
+                    let b = Backing::Counted { seg: Arc::new(seg), cow: true };
+                    if p.perm.write {
+                        // SAFETY: va is mapped in this space, to this frame.
+                        unsafe { paging::set_flags(self.root.start(), va, page_flags(&b, p.perm)) };
+                    }
+                    b
                 }
+                b => b,
+            };
+            let backing = match &p.backing {
+                Backing::Counted { seg, cow } => Backing::Counted { seg: seg.clone(), cow: *cow },
+                Backing::Owned(_) | Backing::Changing => unreachable!(),
                 Backing::Shared(sf, i) => Backing::Shared(sf.clone(), *i),
                 Backing::Device(c, pa) => Backing::Device(c.clone(), *pa),
             };
@@ -464,7 +579,7 @@ impl VmSpace {
 
     /// (private pages, shared pages)
     pub fn resident(&self) -> (usize, usize) {
-        let own = self.pages.values().filter(|p| matches!(p.backing, Backing::Owned(_))).count();
+        let own = self.pages.values().filter(|p| matches!(p.backing, Backing::Owned(_) | Backing::Counted { .. })).count();
         let shared = self.pages.values().filter(|p| matches!(p.backing, Backing::Shared(..))).count();
         (own, shared)
     }

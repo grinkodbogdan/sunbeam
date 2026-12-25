@@ -1532,8 +1532,13 @@ static void *usb_thread(void *u)
 		/* the time, from the phone's real-time clock (the shell's clock) */
 		if (tick % 60 == 5) {
 			char e[32] = "";
-			if (rd("/sysfs/class/rtc/rtc0/since_epoch", e, sizeof e) > 0 && atol(e) > 1600000000)
+			if (rd("/sysfs/class/rtc/rtc0/since_epoch", e, sizeof e) > 0 && atol(e) > 1600000000) {
+				/* for every program, not only the shell */
+				struct timespec now = { atol(e), 0 };
+				if (clock_settime(CLOCK_REALTIME, &now))
+					perror("linuxdrv: setting the clock");
 				dthost_ui("Z %ld", atol(e));
+			}
 		}
 				if (mgmt < 0 && tick >= 30 && tick % 10 == 0 && bt_present()) {
 			bt_init();

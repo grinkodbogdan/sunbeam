@@ -6,7 +6,7 @@ use crate::mm::page_down;
 use crate::mm::Mm;
 use crate::signal::{self, SigAction, SIGCHLD};
 use crate::{abi, elf, futex, syscall, tty};
-use alloc::collections::BTreeMap;
+use sunbeam_kernel::map::Map;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -50,7 +50,8 @@ pub struct ProcInfo {
     /// (virtual size, resident) in KiB, refreshed by the process itself.
     pub mem_kb: SpinLock<(usize, usize)>,
     pub pending: SpinLock<u64>,
-    pub blocked: SpinLock<u64>,
+    /// Signal masks and directed signals, per thread.
+    pub sigs: SpinLock<Vec<ThreadSig>>,
     pub actions: SpinLock<[SigAction; NSIG]>,
     /// False while this process is a vfork child that has not yet exec'd
     /// or exited: its parent sleeps until then.
@@ -59,25 +60,68 @@ pub struct ProcInfo {
     pub threads: SpinLock<u32>,
     /// exit_group() or a fatal signal: every thread leaves with this status.
     pub group_exit: SpinLock<Option<i32>>,
+    /// Woken when a signal arrives or the process ends: sleepers wait here.
+    pub interrupted: WaitQueue,
+    /// alarm() and setitimer(ITIMER_REAL).
+    #[cfg(target_pointer_width = "64")]
+    pub alarm: SpinLock<Option<Arc<crate::timers::Alarm>>>,
+    /// Address of the fault a SIGSEGV or SIGBUS is about (si_addr).
+    pub fault_addr: SpinLock<usize>,
+}
+
+/// One thread's signal state.
+pub struct ThreadSig {
+    task: u32,
+    pub tid: u32,
+    pub blocked: u64,
+    /// Sent to this thread alone (tgkill, pthread_kill, raise).
+    pub pending: u64,
 }
 
 impl ProcInfo {
+    /// The calling thread's own signal state.
+    fn my_sigs<T>(&self, f: impl FnOnce(&mut ThreadSig) -> T) -> Option<T> {
+        let me = task::current().as_u32();
+        self.sigs.lock().iter_mut().find(|s| s.task == me).map(f)
+    }
+    pub fn blocked(&self) -> u64 {
+        self.my_sigs(|s| s.blocked).unwrap_or(0)
+    }
+    /// Sets the calling thread's mask; returns the old one.
+    pub fn set_blocked(&self, mask: u64) -> u64 {
+        self.my_sigs(|s| core::mem::replace(&mut s.blocked, mask)).unwrap_or(0)
+    }
+    /// Signals the calling thread could take, blocked or not.
+    pub fn waiting(&self) -> u64 {
+        *self.pending.lock() | self.my_sigs(|s| s.pending).unwrap_or(0)
+    }
+    /// The calling thread takes a signal.
+    pub fn take_signal(&self, bit: u64) {
+        let mine = self.my_sigs(|s| {
+            let had = s.pending & bit != 0;
+            s.pending &= !bit;
+            had
+        });
+        if mine != Some(true) {
+            *self.pending.lock() &= !bit;
+        }
+    }
     /// A signal is waiting to be delivered: blocking calls return EINTR.
     pub fn killed(&self) -> bool {
         signal::deliverable(self) != 0 || self.group_exit.lock().is_some()
     }
 }
 
-static PROCS: SpinLock<BTreeMap<u32, Arc<ProcInfo>>> = SpinLock::new(BTreeMap::new());
+static PROCS: SpinLock<Map<u32, Arc<ProcInfo>>> = SpinLock::new(Map::new());
 /// Kernel task -> Linux pid, for /proc/self.
-static TASK_PID: SpinLock<BTreeMap<u32, u32>> = SpinLock::new(BTreeMap::new());
+static TASK_PID: SpinLock<Map<u32, u32>> = SpinLock::new(Map::new());
 
 pub fn current_pid() -> Option<u32> {
     TASK_PID.lock().get(&task::current().as_u32()).copied()
 }
 static NEXT_PID: SpinLock<u32> = SpinLock::new(1);
 /// Thread id -> process id, for every thread but the first (tid == pid).
-static TIDS: SpinLock<BTreeMap<u32, u32>> = SpinLock::new(BTreeMap::new());
+static TIDS: SpinLock<Map<u32, u32>> = SpinLock::new(Map::new());
 
 fn alloc_id() -> u32 {
     let mut n = NEXT_PID.lock();
@@ -104,7 +148,7 @@ pub fn all() -> Vec<Arc<ProcInfo>> {
     PROCS.lock().values().cloned().collect()
 }
 
-fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAction; NSIG], blocked: u64) -> Arc<ProcInfo> {
+fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAction; NSIG]) -> Arc<ProcInfo> {
     let pid = alloc_id();
     let info = Arc::new(ProcInfo {
         pid,
@@ -118,11 +162,15 @@ fn new_info(ppid: u32, pgid: Option<u32>, sid: u32, name: &str, actions: [SigAct
         exe: SpinLock::new(String::new()),
         mem_kb: SpinLock::new((0, 0)),
         pending: SpinLock::new(0),
-        blocked: SpinLock::new(blocked),
+        sigs: SpinLock::new(Vec::new()),
         actions: SpinLock::new(actions),
         vfork_done: SpinLock::new(true),
         threads: SpinLock::new(1),
         group_exit: SpinLock::new(None),
+        interrupted: WaitQueue::new(),
+        #[cfg(target_pointer_width = "64")]
+        alarm: SpinLock::new(None),
+        fault_addr: SpinLock::new(0),
     });
     PROCS.lock().insert(pid, info.clone());
     info
@@ -160,6 +208,8 @@ pub struct Thread {
     pub clear_child_tid: usize,
     /// CLONE_CHILD_SETTID: the thread writes its tid here when it starts.
     pub set_child_tid: usize,
+    /// Signal mask it starts with (its creator's).
+    pub start_mask: u64,
     /// Mask to restore after a handler interrupted rt_sigsuspend.
     pub restore_mask: Option<u64>,
     /// An NT process (a PE program): its services and objects.
@@ -324,6 +374,8 @@ impl Thread {
             let us = sbf::time::uptime_us();
             kprintln!("[linux] kernel entry to first user instruction: {}.{:03} ms (budget 500 ms)", us / 1000, us % 1000);
         }
+        let sig = ThreadSig { task: task::current().as_u32(), tid: self.tid, blocked: self.start_mask, pending: 0 };
+        self.info.sigs.lock().push(sig);
         let mut calls: u32 = 0;
         loop {
             calls = calls.wrapping_add(1);
@@ -360,9 +412,14 @@ impl Thread {
                     Action::ExitThread(status) => return self.exit(status, false),
                     }
                 }
+                // (a signal or the end of the process is seen above)
+                Exit::Interrupted => task::yield_now(),
                 Exit::PageFault { addr, write, .. } => {
                     let ok = self.mm.lock().fault(&mut self.space.lock(), addr, write);
                     if !ok {
+                        if self.caught(SIGSEGV, addr) {
+                            continue;
+                        }
                         self.report("segmentation fault", addr);
                         #[cfg(target_arch = "x86_64")]
                         if self.nt.is_some() {
@@ -380,11 +437,30 @@ impl Thread {
                         ExceptionKind::Alignment => ("alignment fault", SIGBUS),
                         ExceptionKind::Other(_) => ("general protection fault", SIGSEGV),
                     };
+                    if self.caught(sig, pc) {
+                        continue;
+                    }
                     self.report(what, pc);
                     return self.exit(sig as i32, true);
                 }
             }
         }
+    }
+
+    /// A fault the program handles itself (JITs, garbage collectors, crash
+    /// handlers): its signal is delivered next.
+    fn caught(&self, sig: u32, addr: usize) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.nt.is_some() {
+            return false;
+        }
+        let bit = 1u64 << (sig - 1);
+        if self.info.actions.lock()[sig as usize].handler <= 1 || self.info.blocked() & bit != 0 {
+            return false;
+        }
+        *self.info.fault_addr.lock() = addr;
+        self.info.my_sigs(|s| s.pending |= bit);
+        true
     }
 
     /// A vfork child that execs or exits lets its parent run again.
@@ -429,6 +505,7 @@ impl Thread {
         }
         if group || *self.info.threads.lock() > 1 {
             EVENTS.wake_all();
+            self.info.interrupted.wake_all();
             futex::interrupt();
             crate::eventfd::interrupt();
             #[cfg(target_arch = "x86_64")]
@@ -446,6 +523,8 @@ impl Thread {
             *n == 0
         };
         TIDS.lock().remove(&self.tid);
+        let me = task::current().as_u32();
+        self.info.sigs.lock().retain(|s| s.task != me);
         if !last {
             TASK_PID.lock().remove(&task::current().as_u32());
             return; // dropping self releases this thread's references
@@ -459,13 +538,18 @@ impl Thread {
         }
         let mut me = self;
         me.release_vfork_parent();
-        *me.info.status.lock() = Some(status);
         let info = me.info.clone();
-        let parent = *info.ppid.lock();
         TASK_PID.lock().remove(&task::current().as_u32());
         drop(me); // closes files, frees the address space
-        if let Some(p) = lookup(parent) {
-            signal::send(&p, SIGCHLD);
+        {
+            // At once: a parent that finds the child must have had its
+            // SIGCHLD (or it would interrupt whatever it does next).
+            let _g = sbf::sync::IrqGuard::new();
+            *info.status.lock() = Some(status);
+            let parent = *info.ppid.lock();
+            if let Some(p) = lookup(parent) {
+                signal::send(&p, SIGCHLD);
+            }
         }
         EVENTS.wake_all();
         if pid == 1 {
@@ -488,7 +572,7 @@ fn start_thread(t: Thread) -> Result<u32, Errno> {
 
 pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u32, Errno> {
     let image = elf::load(path, &argv, &envp, 0)?;
-    let info = new_info(0, None, 0, &image.name, [SigAction::default(); NSIG], 0);
+    let info = new_info(0, None, 0, &image.name, [SigAction::default(); NSIG]);
     *info.cmdline.lock() = argv.join("\0");
     *info.exe.lock() = sunbeam_kernel::vfs::realpath(&image.exe).unwrap_or(image.exe);
     tty::set_foreground(info.pid);
@@ -510,6 +594,7 @@ pub fn spawn_init(path: &str, argv: Vec<String>, envp: Vec<String>) -> Result<u3
         umask: 0o022,
         clear_child_tid: 0,
         set_child_tid: 0,
+        start_mask: 0,
         restore_mask: None,
         #[cfg(target_arch = "x86_64")]
         nt: None,
@@ -546,9 +631,8 @@ pub fn fork(t: &mut Thread, child_tid_ptr: Option<usize>, vfork: bool) -> Result
 
 fn new_child(t: &Thread, space: SharedSpace, mm: Arc<SpinLock<Mm>>, vfork_done: bool) -> Thread {
     let actions = *t.info.actions.lock();
-    let blocked = *t.info.blocked.lock();
     let name = t.info.name.lock().clone();
-    let info = new_info(t.info.pid, Some(*t.info.pgid.lock()), *t.info.sid.lock(), &name, actions, blocked);
+    let info = new_info(t.info.pid, Some(*t.info.pgid.lock()), *t.info.sid.lock(), &name, actions);
     *info.cmdline.lock() = t.info.cmdline.lock().clone();
     *info.exe.lock() = t.info.exe.lock().clone();
     *info.vfork_done.lock() = vfork_done;
@@ -565,6 +649,7 @@ fn new_child(t: &Thread, space: SharedSpace, mm: Arc<SpinLock<Mm>>, vfork_done: 
         umask: t.umask,
         clear_child_tid: 0,
         set_child_tid: 0,
+        start_mask: t.info.blocked(),
         restore_mask: None,
         #[cfg(target_arch = "x86_64")]
         nt: None,
@@ -621,6 +706,7 @@ pub fn spawn_thread(t: &mut Thread, spec: ThreadSpec) -> Result<u32, Errno> {
         umask: t.umask,
         clear_child_tid: spec.clear_child_tid,
         set_child_tid: spec.set_child_tid,
+        start_mask: t.info.blocked(),
         restore_mask: None,
         #[cfg(target_arch = "x86_64")]
         nt: t.nt.clone(),

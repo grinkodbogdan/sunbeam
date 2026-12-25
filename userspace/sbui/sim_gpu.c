@@ -6,9 +6,7 @@
  * (drivers/linuxdrv/comp.c) runs here unchanged, against:
  *  - "physical memory": an arena with addresses like the phone's;
  *  - a 2D engine done in software (copies, scaled copies, fills);
- *  - display registers with one pipe scanning out of the splash buffer,
- *    whose flush bit clears a millisecond later, like at a frame.
- * What the pipe shows is copied to the simulator's screen.
+ *  - a display that takes one buffer after the other.
  */
 #ifdef SBUI_SIM_BUILD
 #include <pthread.h>
@@ -27,7 +25,6 @@
 
 static uint8_t *arena;
 static uint64_t arena_top = 0x86000000ull; /* above the splash buffers */
-static uint32_t *regs;
 static uint8_t *screen;
 static int sw, sh, sstride;
 
@@ -114,51 +111,27 @@ int gpu_blits(const struct gpu_blit *b, int n, uint32_t timeout_ms, uint32_t *us
 	return 0;
 }
 
-void *dthost_map(uint64_t pa, int size)
+/* the display: takes a flip in about a frame. SBUI_SIM_STUCK=n: from the
+ * nth flip on it takes none */
+int sim_flip(uint64_t phys, int pitch)
 {
-	(void)pa;
-	(void)size;
-	return regs;
-}
-
-/* the display: flush bits clear, and the pipe's buffer is shown */
-static void *vsync(void *u)
-{
-	(void)u;
-	const uint32_t pipe = 0x1000 + 0x14000, ctl = 0x1000 + 0x01000;
-	for (;;) {
-		usleep(1000);
-		regs[(ctl + 0x18) / 4] = 0;
-		if (!getenv("SBUI_SIM_STUCK")) /* SBUI_SIM_STUCK: a display that never takes a flip */
-			regs[(pipe + 0xa4) / 4] = regs[(pipe + 0x14) / 4]; /* fetching from it now */
-		uint64_t a = regs[(pipe + 0x14) / 4];
-		uint32_t stride = regs[(pipe + 0x24) / 4] & 0xffff;
-		/* (the boot loader's buffer is the simulator's screen itself) */
-		if (!stride || (a == SPLASH && stride == (uint32_t)sw * 3))
-			continue;
-		for (int y = 0; y < sh; y++)
-			memcpy(screen + (size_t)y * (size_t)sstride, sim_phys(a) + (size_t)y * stride, (size_t)sw * 3);
-	}
-	return NULL;
+	static int n;
+	const char *stuck = getenv("SBUI_SIM_STUCK");
+	if (stuck && ++n >= atoi(stuck))
+		return -1;
+	usleep(8000);
+	for (int y = 0; y < sh; y++)
+		memcpy(screen + (size_t)y * (size_t)sstride, sim_phys(phys) + (size_t)y * (size_t)pitch, (size_t)sw * 3);
+	return 0;
 }
 
 /* -> the fds sbui talks to (request, response) */
 int sim_gpu_start(uint8_t *fb, int w, int h, int stride, int *req, int *resp)
 {
 	arena = calloc(1, ARENA_LEN);
-	regs = calloc(1, 0x91000);
-	if (!arena || !regs)
+	if (!arena)
 		return -1;
 	screen = fb, sw = w, sh = h, sstride = stride;
-	/* the boot loader's picture: RGB0 scanning out of the splash buffer */
-	const uint32_t pp = 0x1000 + 0x14000, ctl = 0x1000 + 0x01000;
-	regs[(pp + 0x14) / 4] = (uint32_t)SPLASH;
-	regs[(pp + 0xa4) / 4] = (uint32_t)SPLASH;
-	regs[(pp + 0x24) / 4] = (uint32_t)(w * 3);
-	regs[(pp + 0x30) / 4] = 2u << 9 | 0x3f; /* 3 bytes a pixel, 8 bits a component */
-	regs[(ctl + 0x00) / 4] = 1u << 9;          /* RGB0 on stage 1 */
-	regs[(ctl + 0x14) / 4] = 1u << 4;          /* to interface 1 */
-	memcpy(sim_phys(SPLASH), fb, (size_t)stride * (size_t)h);
 	int a[2], b[2];
 	if (pipe(a) || pipe(b))
 		return -1;
@@ -166,8 +139,6 @@ int sim_gpu_start(uint8_t *fb, int w, int h, int stride, int *req, int *resp)
 	snprintf(e, sizeof e, "%d,%d", a[0], b[1]);
 	setenv("SBCOMP_FD", e, 1);
 	comp_start();
-	pthread_t t;
-	pthread_create(&t, NULL, vsync, NULL);
 	*req = a[1], *resp = b[0];
 	return 0;
 }

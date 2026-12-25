@@ -33,7 +33,7 @@ Mem:           7672        3044        4628
 | Runs a minimal Linux userspace | BusyBox `sh` with pipes, redirection, jobs, Ctrl-C, `ps`, `free`; musl and glibc programs, including POSIX threads |
 | Fast boot on QEMU | **20–22 ms** from kernel entry to the first user instruction on all three, initramfs unpack included |
 
-`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 25
+`tools/linux_test.py --arch x86_64|aarch64|riscv64` runs the same 30
 checks on each, including a pthreads program (musl on x86-64, glibc on
 AArch64 and RV64), a dynamically linked program with its own shared
 library and `dlopen` (musl's ld.so), and no memory growth over 50
@@ -61,17 +61,20 @@ What the personality provides (`personalities/linux`, ~3,200 lines, no
   child tid, gettid, tkill/tgkill. Futexes (wait, wake, bitsets,
   requeue, timeouts) carry pthread mutexes, condition variables, joins
   and barriers. exit() ends one thread, exit_group() and fatal signals
-  end them all, even ones blocked in a futex. Signal state is per
-  process for now (one mask; whichever thread looks first handles a
-  signal).
+  end them all, even ones blocked in a futex or computing. Each thread
+  has its own signal mask and directed signals; other signals go to a
+  thread that takes them.
 * **Memory:** program text is shared read-only from the RAM file system's
   frames, so every BusyBox process shares one copy of its 2 MB. Data is
-  private. Stack, heap (brk) and mmap are demand-paged.
+  private, copy-on-write after fork. Stack, heap (brk) and mmap are
+  demand-paged; anonymous MAP_SHARED memory is shared with children.
 * **Signals:** real delivery with rt_sigframe and rt_sigreturn, masks,
   sigsuspend, SA_RESTART, and SIGCHLD/SIGPIPE/SIGINT behaving as on Linux.
-* **Files:** about 110 syscalls in total, covering files and directories,
-  pipes, a tty with termios (canonical and raw), poll, and `/proc` (`ps`,
-  `free`, `/proc/self`).
+* **Files:** files and directories, pipes, a tty with termios (canonical
+  and raw), poll, select, epoll, eventfd, timerfd, Unix and loopback
+  sockets, file locks, and `/proc` (`ps`, `free`, `/proc/self`). About
+  180 syscalls in total. Nothing polls: whatever makes a file ready
+  wakes its waiters.
 * **Per-architecture ABI** (`src/abi/`): AArch64 and RISC-V share the
   asm-generic syscall table (`abi/generic.rs`), translated to one
   internal numbering; each architecture supplies its `struct stat`,
@@ -175,7 +178,10 @@ The same source runs everywhere; only the arch backend differs:
 * **Preemptive scheduling.** Every interrupt ends with a preemption
   point. On MMU-class CPUs the switch happens on the interrupted task's
   own stack; on Cortex-M it goes through PendSV. The scheduling policy
-  (round-robin) is a safe-Rust service.
+  is a safe-Rust service: fair shares of the CPU on 64-bit systems (as
+  Linux's), round robin on microcontrollers. 64-bit systems program the
+  timer for the next thing due, so sleeps end on time (about 0.2 ms late
+  in QEMU) instead of at the next 10 ms tick.
 * **Device capabilities.** Services claim devices from the platform
   description and get a bounds-checked register window (MMIO, or port
   I/O on x86) plus an `IrqLine`. One safe console service drives the
@@ -212,7 +218,7 @@ userspace/micro/         micro personality: test /init (own tiny C runtime), mus
                          program, BusyBox config; userspace/musl: riscv32 vfork for musl
 services/kernel/         SAFE RUST ONLY - #![forbid(unsafe_code)]
   drivers/console.rs     console service; drivers/uart.rs: 16550, PL011, CMSDK
-  sched.rs, shell.rs     round-robin policy, kernel shell
+  sched.rs, shell.rs     fair and round-robin policies, kernel shell
 boot/                    link crate (one function)
 linker/<arch>.ld         image layout per target
 tools/check_tcb.py       build gate: no unsafe outside SBF, every unsafe justified, size budget
@@ -292,6 +298,20 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
 
 ## Known limitations
 
+Where Linux programs will notice they are not on Linux
+(`userspace/linux-compat.c` tests what does work, on Linux too):
+
+* No network interfaces: sockets are Unix domain and loopback TCP/UDP.
+  Wi-Fi works inside the driver host only.
+* `MAP_SHARED` of files gives a private copy (anonymous shared memory is
+  shared). File times and link counts are not kept. No inotify,
+  signalfd, FIFOs, ptrace, namespaces, cgroups, io_uring or kernel
+  modules; `fcntl` record locks always succeed.
+* Everything runs as root; files are in memory.
+* Drivers are Linux's, but only those built into the driver host and
+  bound to devices the board describes; each needs its firmware and
+  testing on the hardware.
+
 * One CPU per system. SMP needs per-CPU run queues; `reschedule` relies
   on a single CPU.
 * The kernel's own memory has no W^X or guard pages yet (on RV64 the
@@ -308,7 +328,7 @@ Xtensa binutils and QEMU on first use (`tools/get-xtensa-tools.sh`).
    storage, USB, Wi-Fi); device-tree devices for the driver host.
 2. NT: SEH, the CRT DLLs, then Wine's PE DLLs over Sunbeam's ntdll.
    Android's memfd/dma-buf heaps, then ART.
-3. Per-thread signal masks and delivery, execve from a multithreaded
+3. A network path from the driver host's stack to programs; execve from a multithreaded
    process, and more of /proc and /dev.
 4. Machine-checked proofs: the frame allocator and page tables first.
 5. Sunbeam-M: ESP32-S3 on real hardware, then its second core and PSRAM;

@@ -112,6 +112,8 @@ x86_64)
 esac
 $DYNCC -static -O2 -s -o "$STAGE/bin/hello" "$ROOT/userspace/hello.c"
 $CC -pthread -o "$STAGE/bin/threads" "$ROOT/userspace/threads.c"
+# (not next to droid: the Android test machines have 8 MB)
+[ -n "${ANDROID:-}" ] || $CC -pthread -o "$STAGE/bin/linux-compat" "$ROOT/userspace/linux-compat.c"
 # The UAPI test programs (VFIO, Binder) are small musl programs; musl-gcc
 # does not search the kernel's UAPI headers, so point it at the host's
 # (x86-64) or the cross compiler's.
@@ -126,6 +128,9 @@ $DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/vfio-test" "$ROOT/usersp
 $DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/binder-test" "$ROOT/userspace/binder-test.c"
 $DYNCC -static -O2 -s -idirafter "$KINC" -o "$STAGE/bin/hw-test" "$ROOT/userspace/hw-test.c"
 rm -rf "$KINC"
+# (On RV64 QEMU puts the device tree 3.5 MB past the ramdisk's start:
+# the Android image has to stay below that, without the hardware tests.)
+[ -z "${ANDROID:-}" ] || rm -f "$STAGE/bin/vfio-test" "$STAGE/bin/hw-test"
 # Dynamic linking: musl's ld.so (which is also its libc.so), a shared
 # library of our own, and a program using both (and dlopen).
 mkdir -p "$STAGE/lib"

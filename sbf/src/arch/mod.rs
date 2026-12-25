@@ -9,7 +9,8 @@
 //!       halt_forever, cycles, breakpoint, name}
 //! console::{early_write, panic_write, retire_early}
 //! intc::{claimable, enable, disable}  interrupt controller, by platform IRQ number
-//! timer::init(tick_hz) -> cycle_hz    start the periodic tick, return counter rate
+//! timer::init(tick_hz) -> cycle_hz    start the timer, return the counter rate
+//! timer::arm(us)                      64-bit: the one next timer interrupt
 //! power::{shutdown, reset, panic_exit}
 //! init_cpu()                          vectors / descriptor tables / interrupt controller
 //! init_task_stack(top, arg) -> sp     (unsafe) first frame of a new task

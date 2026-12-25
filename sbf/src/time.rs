@@ -1,11 +1,21 @@
-//! Clocks and the periodic tick. The cycle counter is whatever the arch
-//! provides (TSC, CNTVCT, RISC-V time, SysTick-extended).
+//! Clocks and the timer. The cycle counter is whatever the arch provides
+//! (TSC, CNTVCT, RISC-V time, SysTick-extended).
+//!
+//! 64-bit systems program the timer for the next thing due (the end of
+//! the time slice or the earliest sleeper), so a sleep ends when it should
+//! and not at the next tick. Microcontrollers keep a periodic 1 ms tick.
 
 use crate::sync::SpinLock;
 use crate::{arch, bootchart, task};
 use crate::atomic::{AtomicU32, Ordering};
+#[cfg(target_pointer_width = "64")]
+use core::sync::atomic::AtomicU64;
 
-pub const TICK_HZ: u64 = 100;
+/// 64-bit systems: time slices per second. Microcontrollers: timer
+/// interrupts per second.
+pub const TICK_HZ: u64 = if cfg!(target_pointer_width = "64") { 100 } else { 1000 };
+/// A task computes for at most this long before others get a turn.
+const SLICE_US: u64 = 10_000;
 
 // No 64-bit atomics on Cortex-M / RV32: u32 ticks wrap after 497 days.
 static TICKS: AtomicU32 = AtomicU32::new(0);
@@ -52,7 +62,53 @@ impl Instant {
     }
 }
 
-pub(crate) fn on_tick() {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
-    task::on_tick(now);
+/// The uptime the timer is programmed for, and when the slice ends.
+#[cfg(target_pointer_width = "64")]
+static ARMED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_pointer_width = "64")]
+static SLICE_END: AtomicU64 = AtomicU64::new(0);
+
+/// The timer interrupt: wakes the sleepers whose time has come and
+/// programs the timer for what is due next. True if the scheduler should
+/// decide again.
+#[cfg(target_pointer_width = "64")]
+pub(crate) fn on_tick() -> bool {
+    let now = uptime_us();
+    let (woke, next) = task::expire(now);
+    let mut end = SLICE_END.load(Ordering::Relaxed);
+    let slice_over = now >= end;
+    if slice_over {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        end = now + SLICE_US;
+        SLICE_END.store(end, Ordering::Relaxed);
+        crate::trap::slice_over();
+    }
+    let due = end.min(next);
+    ARMED.store(due, Ordering::Relaxed);
+    arch::timer::arm(due.saturating_sub(uptime_us()).max(1));
+    woke || slice_over
+}
+
+/// The periodic timer interrupt of a microcontroller.
+#[cfg(target_pointer_width = "32")]
+pub(crate) fn on_tick() -> bool {
+    let n = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let (woke, _) = task::expire(uptime_us());
+    let over = n as u64 % (SLICE_US * TICK_HZ / 1_000_000) == 0;
+    if over {
+        crate::trap::slice_over();
+    }
+    woke || over
+}
+
+/// A task will sleep until `at`: the timer must fire by then. Called with
+/// interrupts disabled.
+pub(crate) fn wake_by(at: u64) {
+    #[cfg(target_pointer_width = "64")]
+    if at < ARMED.load(Ordering::Relaxed) {
+        ARMED.store(at, Ordering::Relaxed);
+        arch::timer::arm(at.saturating_sub(uptime_us()).max(1));
+    }
+    #[cfg(target_pointer_width = "32")]
+    let _ = at;
 }

@@ -28,8 +28,7 @@ const FUTEX_CLOCK_REALTIME: usize = 256;
 
 struct Waiter {
     id: u64,
-    space: usize,
-    addr: usize,
+    key: (usize, usize),
     bitset: u32,
     woken: bool,
     q: Arc<WaitQueue>,
@@ -38,8 +37,14 @@ struct Waiter {
 static WAITERS: SpinLock<Vec<Waiter>> = SpinLock::new(Vec::new());
 static NEXT_ID: SpinLock<u64> = SpinLock::new(1);
 
-fn key(space: &SharedSpace) -> usize {
-    Arc::as_ptr(space) as usize
+/// What a futex word is known by: its address space and address, or, in
+/// memory processes share, the page itself and the offset in it.
+fn key(space: &SharedSpace, addr: usize) -> (usize, usize) {
+    #[cfg(target_pointer_width = "64")]
+    if let Some(page) = space.lock().shared_id(addr) {
+        return (0, page + addr % sbf::vm::PAGE_SIZE);
+    }
+    (Arc::as_ptr(space) as usize, addr)
 }
 
 /// Wakes every futex waiter so it re-checks for signals and group exit.
@@ -52,13 +57,13 @@ pub fn interrupt() {
 
 /// Wakes up to `n` waiters on `addr` whose bitset intersects `bitset`.
 pub fn wake(space: &SharedSpace, addr: usize, n: usize, bitset: u32) -> usize {
-    let k = key(space);
+    let k = key(space, addr);
     let mut qs = Vec::new();
     for w in WAITERS.lock().iter_mut() {
         if qs.len() == n {
             break;
         }
-        if !w.woken && w.space == k && w.addr == addr && w.bitset & bitset != 0 {
+        if !w.woken && w.key == k && w.bitset & bitset != 0 {
             w.woken = true;
             qs.push(w.q.clone());
         }
@@ -86,7 +91,7 @@ fn wait(t: &mut Thread, addr: usize, val: u32, deadline: Option<u64>, bitset: u3
         *n += 1;
         *n
     };
-    let k = key(&t.space);
+    let k = key(&t.space, addr);
     let q = Arc::new(WaitQueue::new());
     {
         let mut ws = WAITERS.lock();
@@ -95,7 +100,7 @@ fn wait(t: &mut Thread, addr: usize, val: u32, deadline: Option<u64>, bitset: u3
         if u32::from_le_bytes(b) != val {
             return Err(EAGAIN);
         }
-        ws.push(Waiter { id, space: k, addr, bitset, woken: false, q: q.clone() });
+        ws.push(Waiter { id, key: k, bitset, woken: false, q: q.clone() });
     }
     let woken = || WAITERS.lock().iter().any(|w| w.id == id && w.woken);
     let info = t.info.clone();
@@ -123,14 +128,15 @@ fn wait(t: &mut Thread, addr: usize, val: u32, deadline: Option<u64>, bitset: u3
 /// to `addr2`. Returns the number woken (plus moved, for CMP_REQUEUE).
 fn requeue(t: &Thread, addr: usize, n_wake: usize, n_move: usize, addr2: usize, count_moved: bool) -> usize {
     let woken = wake(&t.space, addr, n_wake, u32::MAX);
-    let k = key(&t.space);
+    let k = key(&t.space, addr);
+    let to = key(&t.space, addr2);
     let mut moved = 0;
     for w in WAITERS.lock().iter_mut() {
         if moved == n_move {
             break;
         }
-        if !w.woken && w.space == k && w.addr == addr {
-            w.addr = addr2;
+        if !w.woken && w.key == k {
+            w.key = to;
             moved += 1;
         }
     }
@@ -152,7 +158,6 @@ pub fn sys_futex(t: &mut Thread, addr: usize, op: usize, val: usize, timeout: us
     if addr % 4 != 0 {
         return Err(EINVAL);
     }
-    let _realtime = op & FUTEX_CLOCK_REALTIME != 0; // every clock is uptime here
     match op & FUTEX_CMD_MASK {
         FUTEX_WAIT => {
             let deadline = match timeout {
@@ -164,7 +169,9 @@ pub fn sys_futex(t: &mut Thread, addr: usize, op: usize, val: usize, timeout: us
         FUTEX_WAIT_BITSET => {
             let deadline = match timeout {
                 0 => None,
-                p => Some(read_timespec_us(t, p)?), // absolute
+                // absolute, on the wall clock or the monotonic one
+                p if op & FUTEX_CLOCK_REALTIME != 0 => Some(crate::syscall::uptime_of(read_timespec_us(t, p)?)),
+                p => Some(read_timespec_us(t, p)?),
             };
             wait(t, addr, val as u32, deadline, val3 as u32)
         }

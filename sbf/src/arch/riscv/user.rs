@@ -39,6 +39,7 @@ const FPU_BYTES: usize = 0;
 
 pub(crate) const REASON_SYSCALL: usize = 1;
 pub(crate) const REASON_EXCEPTION: usize = 2;
+pub(crate) const REASON_INTERRUPTED: usize = 3;
 
 const SP: usize = 2;
 const TP: usize = 4;
@@ -266,6 +267,9 @@ extern "C" fn sbf_rv_user_trap_rust(r: &mut UserRegs) -> usize {
     if interrupt {
         super::chip::interrupt(code);
         crate::trap::exit();
+        if crate::trap::leave_user() {
+            return REASON_INTERRUPTED;
+        }
         preempt_from_user();
         return 0;
     }

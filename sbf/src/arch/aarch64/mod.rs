@@ -103,8 +103,7 @@ impl Frame {
 fn handle_irqs() {
     while let Some(intid) = gic::ack() {
         if intid == TIMER_INTID {
-            timer::rearm();
-            trap::tick();
+            trap::tick(); // programs the next deadline, which lowers the line
         } else {
             trap::irq(intid);
         }
@@ -129,6 +128,9 @@ extern "C" fn sbf_a64_trap(kind: u64, f: &mut Frame) {
             // IRQ from EL0
             handle_irqs();
             trap::exit();
+            if trap::leave_user() {
+                user::exit_to_kernel(&f.words(), 0, 0, user::REASON_INTERRUPTED);
+            }
             user::preempt_from_user();
             return;
         }
@@ -371,21 +373,23 @@ pub(crate) mod intc {
 pub(crate) mod timer {
     use super::*;
 
-    static INTERVAL: AtomicU64 = AtomicU64::new(0);
+    static HZ: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn init(tick_hz: u64) -> u64 {
         let hz = super::cpu::counter_hz();
-        INTERVAL.store(hz / tick_hz, Ordering::Relaxed);
-        rearm();
+        HZ.store(hz, Ordering::Relaxed);
+        arm(1_000_000 / tick_hz);
         // SAFETY: enables the EL1 virtual timer; its PPI has a handler.
         unsafe { asm!("msr cntv_ctl_el0, {}", in(reg) 1u64) };
         gic::enable(TIMER_INTID, true);
         hz
     }
 
-    pub(crate) fn rearm() {
+    /// The next timer interrupt, `us` from now (at most a time slice).
+    pub(crate) fn arm(us: u64) {
+        let n = (us * HZ.load(Ordering::Relaxed)).div_ceil(1_000_000);
         // SAFETY: programs the next timer deadline; SBF owns the timer.
-        unsafe { asm!("msr cntv_tval_el0, {}", in(reg) INTERVAL.load(Ordering::Relaxed)) };
+        unsafe { asm!("msr cntv_tval_el0, {}", "isb", in(reg) n) };
     }
 }
 

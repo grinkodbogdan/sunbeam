@@ -107,8 +107,16 @@ impl Drop for Screen {
 /// Shows what the owner drew (command-mode panels need a transfer).
 #[cfg(target_arch = "aarch64")]
 pub fn present_frame() {
-    #[cfg(target_arch = "aarch64")]
-    crate::arch::msm8996::refresh();
+    crate::arch::msm8996::present();
+}
+
+/// Shows another buffer, at physical address `phys` in the memory set
+/// aside for the display (page flipping: draw one while the other is
+/// shown). False if the display cannot, or is stuck: draw into the
+/// framebuffer and `present_frame` then.
+#[cfg(target_arch = "aarch64")]
+pub fn flip(phys: u64, stride: u32) -> bool {
+    present() && crate::arch::msm8996::flip(phys, stride, HEIGHT.load(Ordering::Relaxed) as u32)
 }
 
 #[cfg(target_arch = "aarch64")]

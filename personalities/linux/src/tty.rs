@@ -59,6 +59,8 @@ fn default_termios() -> [u8; TERMIOS_SIZE] {
 
 static TTY: SpinLock<Option<Tty>> = SpinLock::new(None);
 static READY: WaitQueue = WaitQueue::new();
+/// Bytes received so far.
+static ARRIVED: SpinLock<u32> = SpinLock::new(0);
 
 fn with<R>(f: impl FnOnce(&mut Tty) -> R) -> R {
     let mut g = TTY.lock();
@@ -153,7 +155,17 @@ fn input(mut b: u8) {
     if let Some((pg, sig)) = signal_to {
         process::signal_group(pg, sig);
     }
+    {
+        let mut n = ARRIVED.lock();
+        *n = n.wrapping_add(1);
+    }
     READY.wake_all();
+    process::EVENTS.wake_all(); // poll, select, epoll
+}
+
+#[cfg(target_pointer_width = "64")]
+pub fn arrivals() -> u32 {
+    *ARRIVED.lock()
 }
 
 pub fn readable() -> bool {

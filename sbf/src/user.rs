@@ -34,6 +34,9 @@ pub enum Exit {
     Syscall,
     /// Page fault at `addr`.
     PageFault { addr: usize, write: bool, exec: bool, present: bool },
+    /// Its time slice ended (it may have been computing for long): others
+    /// should get a turn, and whatever ends or signals it looked at.
+    Interrupted,
     /// Any other CPU exception.
     Exception { kind: ExceptionKind, pc: usize },
 }
@@ -145,6 +148,9 @@ pub fn run(space: &SharedSpace, ctx: &mut UserContext) -> Exit {
     }
     if reason == au::REASON_SYSCALL {
         return Exit::Syscall;
+    }
+    if reason == au::REASON_INTERRUPTED {
+        return Exit::Interrupted;
     }
     au::decode_exception(r)
 }

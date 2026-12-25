@@ -593,6 +593,51 @@ static int busy(void)
 	return fly.a || lockpos.on || sw.on || dis.on || qs.on || qsw.on;
 }
 
+static void finish_dismiss(void);
+
+/* what follows animations that have ended */
+static void landed(void)
+{
+	if (fly.a && !fly.p.on) {
+		if (fly.show)
+			show_app(fly.a);
+		fly.a = NULL;
+		fly.show = 0;
+		fly.skip = -1;
+		full_redraw = 1;
+	}
+	if (!lockpos.on && mode != M_LOCK && lockpos.v != 0)
+		tw_set(&lockpos, 0);
+	if (!qsw.on && qsw.v >= 1) {
+		tw_set(&qsw, 0);
+		show_app(rec[1]);
+		full_redraw = 1;
+	}
+	if (!dis.on && dis.v >= 1.05f)
+		finish_dismiss();
+	if (!sw.on && mode == M_APP && sw.v != 0 && g != G_NAV)
+		tw_set(&sw, 0);
+	if (!sw.on && mode == M_APP && sw.v == 0 && g != G_NAV)
+		pulling_card = 0;
+	if (!sw.on && mode == M_APP && sw_over_home && sw.v == 0)
+		sw_over_home = 0;
+}
+
+/* A finger does not wait for an animation: it ends at once. */
+static void hurry(void)
+{
+	tw_t *all[] = { &lockpos, &sw, &pos, &drag_x, &qs, &qsw, &dis, &fly.p };
+	for (int round = 0; round < 3 && busy(); round++) {
+		for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++)
+			if (all[i]->on) {
+				all[i]->v = all[i]->b;
+				all[i]->on = 0;
+			}
+		landed();
+	}
+	full_redraw = 1;
+}
+
 static void touch_down(int x, int y)
 {
 	if (getenv("SBUI_DEBUG"))
@@ -603,10 +648,8 @@ static void touch_down(int x, int y)
 	nhist = 0;
 	track(x, y);
 	g_view = NULL;
-	if (busy()) {
-		g = G_NONE;
-		return;
-	}
+	if (busy())
+		hurry();
 	if (mode == M_LOCK) {
 		g = G_LOCK;
 		return;
@@ -923,30 +966,7 @@ int shell_frame(void)
 		anim |= tw_step(&fly.p) | 1;
 	anim |= g == G_LOCK || g == G_QS_PULL || g == G_QS_CLOSE || (g == G_NAV && g_axis) || (g == G_SW && g_axis);
 
-	/* animations that just ended */
-	if (fly.a && !fly.p.on) {
-		if (fly.show)
-			show_app(fly.a);
-		fly.a = NULL;
-		fly.show = 0;
-		fly.skip = -1;
-		full_redraw = 1;
-	}
-	if (!lockpos.on && mode != M_LOCK && lockpos.v != 0)
-		tw_set(&lockpos, 0);
-	if (!qsw.on && qsw.v >= 1) {
-		tw_set(&qsw, 0);
-		show_app(rec[1]);
-		full_redraw = 1;
-	}
-	if (!dis.on && dis.v >= 1.05f)
-		finish_dismiss();
-	if (!sw.on && mode == M_APP && sw.v != 0 && g != G_NAV)
-		tw_set(&sw, 0);
-	if (!sw.on && mode == M_APP && sw.v == 0 && g != G_NAV)
-		pulling_card = 0;
-	if (!sw.on && mode == M_APP && sw_over_home && sw.v == 0)
-		sw_over_home = 0;
+	landed();
 
 	/* the GPU took over drawing (or gave it back): everything again */
 	static int was_gpu;

@@ -14,16 +14,18 @@ pub static POLL_WAKE: WaitQueue = WaitQueue::new();
 
 #[inline]
 fn poll_wake() {
-    #[cfg(target_arch = "aarch64")]
     POLL_WAKE.wake_all();
 }
 
-pub const CAPACITY: usize = 4096;
+/// As much as Linux where there is room (64-bit systems).
+pub const CAPACITY: usize = if cfg!(target_pointer_width = "64") { 65536 } else { 4096 };
 
 struct State {
     data: VecDeque<u8>,
     readers: usize,
     writers: usize,
+    /// Times data arrived, and times it was taken (edge-triggered epoll).
+    edges: (u32, u32),
 }
 
 pub struct Pipe {
@@ -36,7 +38,7 @@ impl Pipe {
     /// A pipe with one reader and one writer reference.
     pub fn new() -> Arc<Pipe> {
         Arc::new(Pipe {
-            state: SpinLock::new(State { data: VecDeque::new(), readers: 1, writers: 1 }),
+            state: SpinLock::new(State { data: VecDeque::new(), readers: 1, writers: 1, edges: (0, 0) }),
             readable: WaitQueue::new(),
             writable: WaitQueue::new(),
         })
@@ -49,12 +51,18 @@ impl Pipe {
         self.state.lock().writers += 1;
     }
     pub fn drop_reader(&self) {
-        self.state.lock().readers -= 1;
+        let mut s = self.state.lock();
+        s.readers -= 1;
+        s.edges.1 += 1;
+        drop(s);
         self.writable.wake_all();
         poll_wake();
     }
     pub fn drop_writer(&self) {
-        self.state.lock().writers -= 1;
+        let mut s = self.state.lock();
+        s.writers -= 1;
+        s.edges.0 += 1;
+        drop(s);
         self.readable.wake_all();
         poll_wake();
     }
@@ -63,6 +71,17 @@ impl Pipe {
     pub fn read_ready(&self) -> bool {
         let s = self.state.lock();
         !s.data.is_empty() || s.writers == 0
+    }
+
+    /// Counts of arrivals and removals, for edge-triggered waiting.
+    pub fn edges(&self) -> (u32, u32) {
+        self.state.lock().edges
+    }
+
+    /// (readers, writers) still open.
+    pub fn ends(&self) -> (usize, usize) {
+        let s = self.state.lock();
+        (s.readers, s.writers)
     }
 
     pub fn write_ready(&self) -> bool {
@@ -80,12 +99,15 @@ impl Pipe {
                 let mut s = self.state.lock();
                 if !s.data.is_empty() {
                     let n = buf.len().min(s.data.len());
-                    for b in buf.iter_mut().take(n) {
-                        *b = s.data.pop_front().unwrap_or(0);
-                    }
+                    let (a, b) = s.data.as_slices();
+                    let k = n.min(a.len());
+                    buf[..k].copy_from_slice(&a[..k]);
+                    buf[k..n].copy_from_slice(&b[..n - k]);
+                    s.data.drain(..n);
+                    s.edges.1 += 1;
                     drop(s);
                     self.writable.wake_all();
-        poll_wake();
+                    poll_wake();
                     return Ok(n);
                 }
                 if s.writers == 0 {
@@ -110,13 +132,13 @@ impl Pipe {
                 if s.readers == 0 {
                     return if done > 0 { Ok(done) } else { Err(EPIPE) };
                 }
-                while done < data.len() && s.data.len() < CAPACITY {
-                    s.data.push_back(data[done]);
-                    done += 1;
-                }
+                let k = (data.len() - done).min(CAPACITY - s.data.len());
+                s.data.extend(&data[done..done + k]);
+                s.edges.0 += 1;
+                done += k;
             }
             self.readable.wake_all();
-        poll_wake();
+            poll_wake();
             if done < data.len() {
                 if nonblock {
                     return if done > 0 { Ok(done) } else { Err(EAGAIN) };

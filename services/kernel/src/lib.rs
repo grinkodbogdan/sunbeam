@@ -12,6 +12,8 @@ pub mod drivers;
 mod sched;
 mod shell;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr")))]
+pub mod map;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", all(target_arch = "riscv32", target_has_atomic = "ptr")))]
 pub mod vfs;
 
 use sbf::{bootchart, kprintln, task};
@@ -20,7 +22,7 @@ use sbf::{bootchart, kprintln, task};
 /// personality's first process; it returns false if there is nothing to
 /// run (then the kernel shell gets the console).
 pub fn main(init: fn() -> bool) -> ! {
-    task::set_policy(&sched::ROUND_ROBIN).expect("scheduler policy");
+    task::set_policy(&sched::POLICY).expect("scheduler policy");
     bootchart::mark("core services");
 
     // Boot-path drivers (BOOT-1: only console, timer and root storage may

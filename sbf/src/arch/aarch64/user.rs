@@ -22,6 +22,7 @@ pub(crate) struct UserRegs {
 
 pub(crate) const REASON_SYSCALL: u64 = 1;
 pub(crate) const REASON_EXCEPTION: u64 = 2;
+pub(crate) const REASON_INTERRUPTED: u64 = 3;
 
 unsafe extern "C" {
     fn sbf_user_enter(regs: *mut UserRegs) -> u64;

@@ -59,6 +59,13 @@ int comp_init(uint8_t *fbp, int w, int h, int bpp, int stride, uint64_t phys)
 	return 0;
 }
 
+static int (*flip)(uint64_t phys, int pitch);
+
+void comp_set_flip(int (*fn)(uint64_t phys, int pitch))
+{
+	flip = fn;
+}
+
 void comp_set_host(int req_fd, int resp_fd)
 {
 	host_req = req_fd, host_resp = resp_fd;
@@ -426,10 +433,8 @@ static int gpu_frame(const layer_t *l, int n)
 	gpu_layers(l, n);
 	if (gpu_draw() < 0)
 		return -1;
-	uint32_t idx = (uint32_t)back;
-	int32_t ok = -1;
-	if (host_call(COMP_FLIP, &idx, sizeof idx, &ok, sizeof ok) < 0 || ok < 0)
-		return -1;
+	if (flip(scan[back].phys, scan[back].pitch) < 0)
+		return -2;
 	back ^= 1;
 	return 0;
 }
@@ -439,9 +444,10 @@ void comp_frame(const layer_t *l, int n, const rect_t *damage)
 	uint64_t t0 = now_us();
 	nframes++;
 	if (gpu) {
-		if (gpu_frame(l, n) == 0)
+		int r = gpu_frame(l, n);
+		if (r == 0)
 			return;
-		comp_use_cpu("the GPU stopped answering");
+		comp_use_cpu(r == -2 ? "the display did not take a frame" : "the GPU stopped answering");
 		damage = NULL;
 	}
 	cpu_frame(l, n, damage);
@@ -612,11 +618,8 @@ int comp_try_gpu(void)
 			return 0;
 		}
 	}
-	struct comp_scanout so = { fb_phys, { scan[0].phys, scan[1].phys }, (uint32_t)W, (uint32_t)H, (uint32_t)pitch, 0 };
-	struct comp_scanout_r sr;
-	memset(&sr, 0, sizeof sr);
-	if (host_call(COMP_SCANOUT, &so, sizeof so, &sr, sizeof sr) < 0 || !sr.ok) {
-		snprintf(desc, sizeof desc, "CPU (display: %s)", sr.why[0] ? sr.why : "no answer");
+	if (!flip) {
+		snprintf(desc, sizeof desc, "CPU (the display cannot flip)");
 		return 0;
 	}
 	gpu = 1;
@@ -628,11 +631,8 @@ int comp_try_gpu(void)
 
 void comp_use_cpu(const char *why)
 {
-	if (gpu) {
-		int32_t ok;
-		host_call(COMP_RESTORE, NULL, 0, &ok, sizeof ok);
-		gpu = 0;
-	}
+	/* (presenting the framebuffer again brings the display back to it) */
+	gpu = 0;
 	snprintf(desc, sizeof desc, "CPU (%s)", why);
 	fprintf(stderr, "sbui: drawing: %s\n", desc);
 }

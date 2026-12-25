@@ -16,6 +16,7 @@ pub const KMSG_MINOR: u16 = 11;
 const FBIOGET_VSCREENINFO: usize = 0x4600;
 const FBIOPUT_VSCREENINFO: usize = 0x4601;
 const FBIOGET_FSCREENINFO: usize = 0x4602;
+const FBIO_SUNBEAM_FLIP: usize = 0x4010_5301; // _IOW('S', 1, 16 bytes)
 const FBIOPAN_DISPLAY: usize = 0x4606;
 const FBIOBLANK: usize = 0x4611;
 const FBIO_WAITFORVSYNC: usize = 0x4004_4620;
@@ -88,6 +89,14 @@ impl Special for Fb {
             FBIOGET_VSCREENINFO => t.write_mem(arg, &self.var()).map(|_| 0),
             FBIOGET_FSCREENINFO => t.write_mem(arg, &self.fix()).map(|_| 0),
             FBIOPUT_VSCREENINFO | FBIOBLANK | FBIO_WAITFORVSYNC => Ok(0),
+            // {u64 physical address, u32 stride, u32 0}: page flipping
+            // between buffers in the display's reserved memory.
+            FBIO_SUNBEAM_FLIP => {
+                let b = t.read_mem(arg, 16)?;
+                let phys = u64::from_le_bytes(b[..8].try_into().map_err(|_| EFAULT)?);
+                let stride = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                if sbf::fbcon::flip(phys, stride) { Ok(0) } else { Err(EIO) }
+            }
             FBIOPAN_DISPLAY => {
                 sbf::fbcon::present_frame();
                 Ok(0)

@@ -10,6 +10,9 @@ use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static DEPTH: AtomicU32 = AtomicU32::new(0);
 static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+/// A time slice ended: a program that only computes goes back to its
+/// personality, which looks for signals and the end of the process.
+static SLICE_OVER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn enter() {
     DEPTH.fetch_add(1, Ordering::Relaxed);
@@ -24,12 +27,23 @@ pub fn in_interrupt() -> bool {
 }
 
 pub(crate) fn tick() {
-    time::on_tick();
-    NEED_RESCHED.store(true, Ordering::Relaxed);
+    if time::on_tick() {
+        NEED_RESCHED.store(true, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn irq(n: u32) {
     irq::dispatch(n);
+}
+
+pub(crate) fn slice_over() {
+    SLICE_OVER.store(true, Ordering::Relaxed);
+}
+
+/// An interrupt came from user mode: should it end `user::run`?
+#[allow(dead_code)] // not on microcontrollers without user mode
+pub(crate) fn leave_user() -> bool {
+    SLICE_OVER.swap(false, Ordering::Relaxed)
 }
 
 /// A task became runnable; reconsider at the next preemption point.

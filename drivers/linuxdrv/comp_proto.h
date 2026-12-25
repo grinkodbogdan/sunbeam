@@ -5,7 +5,8 @@
  * (contiguous memory with a known physical address, from
  * /dev/sunbeam-hw); the driver host maps those into the GPU and runs the
  * blits that put a frame together (scaled cards, sliding apps) with the
- * Adreno's 2D engine, then flips the display to the new frame.
+ * Adreno's 2D engine. sbui then has the kernel flip the display to the
+ * new frame (/dev/fb0).
  *
  * Messages both ways: struct comp_hdr, then `len` bytes. Every request
  * gets exactly one reply with the same op.
@@ -26,14 +27,6 @@ enum {
 	COMP_REG = 2,
 	/* struct comp_draw + ops -> struct comp_draw_r */
 	COMP_DRAW = 3,
-	/* struct comp_scanout -> struct comp_scanout_r: find the display
-	 * pipe the boot loader scans out from (at fb_phys) and get ready to
-	 * flip it between two buffers of our own */
-	COMP_SCANOUT = 4,
-	/* uint32_t buffer index -> int32_t, once the display has taken it */
-	COMP_FLIP = 5,
-	/* (nothing) -> int32_t: the boot loader's buffer and stride again */
-	COMP_RESTORE = 6,
 };
 
 /* pixel formats (the Adreno's 2D engine names) */
@@ -69,19 +62,6 @@ struct comp_draw {
 struct comp_draw_r {
 	int32_t ok;
 	uint32_t us; /* GPU time, submit to fence */
-};
-
-struct comp_scanout {
-	uint64_t fb_phys;   /* what the display shows now */
-	uint64_t buf_phys[2];
-	uint32_t w, h, pitch; /* our buffers' pitch (64-byte aligned) */
-	uint32_t pad;
-};
-
-struct comp_scanout_r {
-	int32_t ok;
-	uint32_t pipe_off, ctl_off, cmd_mode;
-	char why[128];
 };
 
 #endif

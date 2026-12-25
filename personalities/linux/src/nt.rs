@@ -22,7 +22,7 @@
 use crate::fd::OpenFile;
 use crate::mm::{page_down, page_up, Mm, STACK_TOP};
 use crate::process::{Action, Thread, ThreadSpec};
-use alloc::collections::BTreeMap;
+use sunbeam_kernel::map::Map;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -87,7 +87,7 @@ enum Obj {
 pub struct NtProcess {
     handles: SpinLock<Vec<Option<Obj>>>,
     /// VirtualAlloc regions: base -> size (for MEM_RELEASE).
-    regions: SpinLock<BTreeMap<usize, usize>>,
+    regions: SpinLock<Map<usize, usize>>,
     /// ntdll!SbThreadStartup (where new threads begin).
     thread_start: usize,
     peb: usize,
@@ -315,7 +315,7 @@ pub fn load(t: &Thread, path: &str, argv: &[String]) -> Result<Loaded, u32> {
     space.map_zeroed(area, 4 * PAGE_SIZE, Perm::RW).map_err(|_| STATUS_NO_MEMORY)?;
     mm.add(area, area + 4 * PAGE_SIZE, Perm::RW);
     let (peb, params, cmd, startup) = (area, area + 0x400, area + 0x800, area + 2 * PAGE_SIZE);
-    let nt = Arc::new(NtProcess { handles: SpinLock::new(Vec::new()), regions: SpinLock::new(BTreeMap::new()), thread_start, peb });
+    let nt = Arc::new(NtProcess { handles: SpinLock::new(Vec::new()), regions: SpinLock::new(Map::new()), thread_start, peb });
     // Standard handles: the process's descriptors 0, 1, 2.
     let std: Vec<u64> = (0..3).map(|fd| t.fds.get(fd).map(|f| nt.insert(Obj::File(f)) as u64).unwrap_or(0)).collect();
     let cmdline = argv.iter().map(|a| if a.contains(' ') { alloc::format!("\"{}\"", a) } else { a.clone() }).collect::<Vec<_>>().join(" ");

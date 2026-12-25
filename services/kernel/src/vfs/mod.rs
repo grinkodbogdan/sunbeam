@@ -12,7 +12,7 @@ pub mod cpio;
 pub mod errno;
 pub mod pipe;
 
-use alloc::collections::BTreeMap;
+use crate::map::Map;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -25,6 +25,7 @@ pub type Result<T> = core::result::Result<T, Errno>;
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
+pub const S_IFSOCK: u32 = 0o140000;
 pub const S_IFLNK: u32 = 0o120000;
 pub const S_IFCHR: u32 = 0o020000;
 pub const S_IFIFO: u32 = 0o010000;
@@ -53,7 +54,7 @@ pub type Generator = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
 pub type Lister = Arc<dyn Fn() -> Vec<(String, Arc<Inode>)> + Send + Sync>;
 
 enum Body {
-    Dir(BTreeMap<String, Arc<Inode>>),
+    Dir(Map<String, Arc<Inode>>),
     File(FileData),
     Symlink(String),
     Dev(Dev),
@@ -91,11 +92,16 @@ impl Inode {
     }
 
     pub fn new_dir(perm: u32) -> Arc<Inode> {
-        Inode::new(S_IFDIR | (perm & 0o7777), Body::Dir(BTreeMap::new()))
+        Inode::new(S_IFDIR | (perm & 0o7777), Body::Dir(Map::new()))
     }
 
     pub fn new_file(perm: u32, data: FileData) -> Arc<Inode> {
         Inode::new(S_IFREG | (perm & 0o7777), Body::File(data))
+    }
+
+    /// The name of a bound Unix socket.
+    pub fn new_socket(perm: u32) -> Arc<Inode> {
+        Inode::new(S_IFSOCK | (perm & 0o7777), Body::File(FileData::Ram(Vec::new())))
     }
 
     pub fn new_symlink(target: &str) -> Arc<Inode> {

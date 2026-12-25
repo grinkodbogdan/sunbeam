@@ -99,10 +99,12 @@ pub(crate) mod intc {
 }
 
 pub(crate) mod timer {
-    /// Calibrates the TSC against the PIT, then starts the PIT tick.
+    pub(crate) use super::pit::arm;
+
+    /// Calibrates the TSC against the PIT, then starts the timer.
     pub(crate) fn init(tick_hz: u64) -> u64 {
         let hz = super::pit::calibrate_tsc();
-        super::pit::start_periodic(tick_hz);
+        arm(1_000_000 / tick_hz);
         hz
     }
 }

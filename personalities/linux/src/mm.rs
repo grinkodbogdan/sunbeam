@@ -84,7 +84,8 @@ impl Mm {
         }
         let page = page_down(addr);
         if space.perm_at(page).is_some() {
-            return false; // present: a protection violation
+            // present: a copy-on-write page, or a protection violation
+            return write && space.own(page, false) == Ok(true);
         }
         space.map_zeroed(page, PAGE_SIZE, v.perm).is_ok()
     }

@@ -35,6 +35,9 @@ pub mod acpi;
 pub mod bootchart;
 pub mod console;
 pub mod debug;
+/// Device windows and DMA memory for driver hosts (reference-counted: not
+/// on cores without atomics).
+#[cfg(target_has_atomic = "ptr")]
 pub mod hw;
 pub mod io;
 pub mod irq;

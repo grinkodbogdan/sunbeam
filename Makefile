@@ -30,6 +30,10 @@ TARGET_riscv32  := riscv32imac-unknown-none-elf
 TARGET_esp32c3  := riscv32imc-unknown-none-elf
 FEATURES_esp32c3 := --features sbf/esp32c3
 TARGET_esp32s3  := xtensa-esp32s3-none-elf
+# The kernel has a memory budget (512 KiB on 64-bit systems): the services
+# and personalities (system call glue, little of it hot) are built for
+# size; the framework itself is not.
+SMALL := $(foreach p,sunbeam-linux sunbeam-kernel sunbeam-nt alloc core,--config 'profile.release.package.$(p).opt-level="z"')
 TARGET := $(TARGET_$(ARCH))
 ifeq ($(TARGET),)
 $(error unknown ARCH '$(ARCH)')
@@ -91,7 +95,7 @@ check:
 	python3 tools/check_tcb.py
 
 kernel:
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) $(FEATURES_LINUX) $(FEATURES_BOARD) --target-dir $(KDIR)
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(KFLAGS) $(KFLAGS_$(ARCH))" cargo build --release --target $(TARGET) $(BUILD_STD) -p sunbeam-boot $(FEATURES_$(ARCH)) $(FEATURES_LINUX) $(FEATURES_BOARD) $(SMALL) --target-dir $(KDIR)
 	mkdir -p $(OUT)
 	cp $(KERNEL) $(OUT)/$(KNAME)
 ifeq ($(ARCH),x86_64)

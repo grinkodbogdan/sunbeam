@@ -83,6 +83,10 @@ pub fn setup_frame(t: &mut Thread, sig: u32, act: &SigAction, handler: usize, sa
         .u64(SC + 23 * 8, base as u64)
         .u64(UC + 296, saved_mask)
         .u32(INFO, sig);
+    if matches!(sig, 4 | 5 | 7 | 8 | 11) {
+        // si_code (SEGV_MAPERR and the like), si_addr
+        o.u32(INFO + 8, 1).u64(INFO + 16, *t.info.fault_addr.lock() as u64);
+    }
     t.write_mem(base, &o.0)?;
     t.write_u64(sp, act.restorer as u64)?;
     let r = t.ctx.gprs_mut();

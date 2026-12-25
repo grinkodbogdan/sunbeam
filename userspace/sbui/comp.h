@@ -42,6 +42,8 @@ typedef struct rect {
 
 /* the screen: the boot loader's framebuffer */
 int comp_init(uint8_t *fb, int w, int h, int bpp, int stride, uint64_t fb_phys);
+/* shows a buffer at a physical address (0), or -1 */
+void comp_set_flip(int (*fn)(uint64_t phys, int pitch));
 /* channel to the driver host (the GPU), once it is running */
 void comp_set_host(int req_fd, int resp_fd);
 /* Tries the GPU path (tests it first); returns 1 when frames go through it. */

@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 /*
  * The compositor's GPU side (see comp_proto.h): sbui's surfaces mapped
- * into the Adreno, its frames drawn by the 2D engine, and the display
- * flipped between two buffers.
- *
- * The display: the boot loader leaves the panel scanning out of its
- * splash buffer through one of the display controller's (MDP5) source
- * pipes. That pipe is found by its address register, and from then on a
- * flip is: the new buffer's address into the pipe, the pipe's bit into
- * its control path's flush register, and a wait for the hardware to take
- * it (the bit clears at the next frame). Nothing else of the display is
- * touched, and the boot loader's settings come back on RESTORE.
+ * into the Adreno, and its frames drawn by the 2D engine. The display
+ * stays the kernel's (sbui flips it through /dev/fb0): touching its
+ * registers here would make the kernel give it up.
  */
 #include <errno.h>
 #include <pthread.h>
@@ -31,113 +24,6 @@ static struct {
 	uint32_t fmt, w, h, pitch;
 	int valid;
 } surf[NSURF];
-
-/* ---- the display controller ---- */
-
-#define MDSS_BASE 0x900000ull
-#define MDSS_LEN 0x91000
-
-static volatile uint32_t *mdss;
-static uint32_t pipe_off, ctl_off, flush_bit, cmd_mode;
-static uint32_t orig_addr, orig_stride, new_stride;
-static uint64_t bufs[2];
-static int scan_ok;
-
-static uint32_t rd32(uint32_t off)
-{
-	return mdss[off / 4];
-}
-
-static void wr32(uint32_t off, uint32_t v)
-{
-	__sync_synchronize();
-	mdss[off / 4] = v;
-	__sync_synchronize();
-}
-
-static int find_pipe(uint64_t fb, char *why, size_t wn)
-{
-	if (!mdss)
-		mdss = dthost_map(MDSS_BASE, MDSS_LEN);
-	if (!mdss) {
-		snprintf(why, wn, "the display controller's registers are not available");
-		return -1;
-	}
-	/* the block offsets of MDP 1.7 (Snapdragon 820), from the MDP's own
-	 * base (0x1000 into MDSS) */
-	static const struct { uint32_t off, flush; } pipes[] = {
-		{ 0x04000, 0 }, { 0x06000, 1 }, { 0x08000, 2 }, { 0x0a000, 18 },  /* VIG0..3 */
-		{ 0x14000, 3 }, { 0x16000, 4 }, { 0x18000, 5 }, { 0x1a000, 19 },  /* RGB0..3 */
-		{ 0x24000, 11 }, { 0x26000, 12 },                                  /* DMA0..1 */
-	};
-	static const uint32_t ctls[] = { 0x01000, 0x01200, 0x01400, 0x01600, 0x01800 };
-	for (int base = 0x1000; base >= 0; base -= 0x1000) {
-		for (size_t i = 0; i < sizeof pipes / sizeof pipes[0]; i++) {
-			uint32_t o = (uint32_t)base + pipes[i].off;
-			if (rd32(o + 0x14) != (uint32_t)fb && rd32(o + 0xa4) != (uint32_t)fb)
-				continue;
-			pipe_off = o;
-			flush_bit = 1u << pipes[i].flush;
-			/* the control path the pipe is staged on */
-			ctl_off = 0;
-			for (size_t c = 0; c < sizeof ctls / sizeof ctls[0]; c++) {
-				uint32_t co = (uint32_t)base + ctls[c];
-				uint32_t any = 0;
-				for (int l = 0; l < 5; l++)
-					any |= rd32(co + (uint32_t)l * 4);
-				any |= rd32(co + 0x24);
-				if (any && (rd32(co + 0x14) & 0x70)) {
-					ctl_off = co;
-					break;
-				}
-			}
-			if (!ctl_off) {
-				snprintf(why, wn, "found the pipe at %#x but no active control path", o);
-				return -1;
-			}
-			cmd_mode = (rd32(ctl_off + 0x14) >> 17) & 1;
-			orig_addr = rd32(o + 0x14);
-			orig_stride = rd32(o + 0x24);
-			uint32_t fmt = rd32(o + 0x30);
-			printf("linuxdrv: display: pipe %#x (address %#x, fetching %#x, format %#x, stride %u), control %#x "
-			       "(flush %#x)%s\n", o, orig_addr, rd32(o + 0xa4), fmt, orig_stride & 0xffff, ctl_off,
-			       rd32(ctl_off + 0x18), cmd_mode ? ", command mode" : "");
-			if (((fmt >> 9) & 3) != 2) {
-				snprintf(why, wn, "the display shows %u bytes a pixel, not 3", ((fmt >> 9) & 3) + 1);
-				return -1;
-			}
-			return 0;
-		}
-	}
-	snprintf(why, wn, "no display pipe scans out of %#llx", (unsigned long long)fb);
-	return -1;
-}
-
-/* 0 once the display fetches from addr; -1 if it did not within ~80 ms
- * (then the boot loader's buffer is put back: the CPU draws again).
- * No CTL_START, ever: the screen refreshes by itself (the boot loader's
- * panel setup keeps it doing so: the CPU path relies on that too), and a
- * manual kick-off would fight that refresh. */
-static int flip_to(uint64_t addr, uint32_t stride)
-{
-	wr32(pipe_off + 0x14, (uint32_t)addr);
-	wr32(pipe_off + 0x24, (orig_stride & 0xffff0000u) | (stride & 0xffff));
-	wr32(ctl_off + 0x18, flush_bit);
-	for (int i = 0; i < 80; i++) {
-		/* the address the pipe fetches from now */
-		if (!(rd32(ctl_off + 0x18) & flush_bit) && rd32(pipe_off + 0xa4) == (uint32_t)addr)
-			return 0;
-		usleep(1000);
-	}
-	return -1;
-}
-
-static void put_back(void)
-{
-	wr32(pipe_off + 0x14, orig_addr);
-	wr32(pipe_off + 0x24, orig_stride);
-	wr32(ctl_off + 0x18, flush_bit);
-}
 
 /* ---- requests ---- */
 
@@ -258,49 +144,6 @@ static void *comp_thread(void *u)
 			if (h.len >= sizeof *d && h.len >= sizeof *d + d->n * sizeof(struct comp_op))
 				r.ok = do_draw(d, (const struct comp_op *)(d + 1), &r.us);
 			reply(h.op, &r, sizeof r);
-			break;
-		}
-		case COMP_SCANOUT: {
-			struct comp_scanout *s = (void *)buf;
-			struct comp_scanout_r r;
-			memset(&r, 0, sizeof r);
-			if (h.len >= sizeof *s && find_pipe(s->fb_phys, r.why, sizeof r.why) == 0) {
-				bufs[0] = s->buf_phys[0], bufs[1] = s->buf_phys[1];
-				new_stride = s->pitch;
-				scan_ok = 1;
-				r.ok = 1;
-				r.pipe_off = pipe_off, r.ctl_off = ctl_off, r.cmd_mode = cmd_mode;
-			}
-			if (!r.ok)
-				printf("linuxdrv: display: %s\n", r.why);
-			reply(h.op, &r, sizeof r);
-			break;
-		}
-		case COMP_FLIP: {
-			int32_t ok = -EINVAL;
-			uint32_t i = h.len >= 4 ? *(uint32_t *)buf : 9;
-			if (scan_ok && i < 2) {
-				if (flip_to(bufs[i], new_stride) == 0) {
-					ok = 0;
-				} else {
-					printf("linuxdrv: display: the flip to %#llx was not taken (fetching %#x, flush %#x): "
-					       "back to the boot loader's buffer\n", (unsigned long long)bufs[i],
-					       rd32(pipe_off + 0xa4), rd32(ctl_off + 0x18));
-					put_back();
-					scan_ok = 0;
-					ok = -ETIMEDOUT;
-				}
-			}
-			reply(h.op, &ok, sizeof ok);
-			break;
-		}
-		case COMP_RESTORE: {
-			int32_t ok = -EINVAL;
-			if (pipe_off && ctl_off) {
-				put_back();
-				ok = 0;
-			}
-			reply(h.op, &ok, sizeof ok);
 			break;
 		}
 		default: {

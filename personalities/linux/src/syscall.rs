@@ -52,7 +52,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
             }
         }
         127 => {
-            let p = *t.info.pending.lock();
+            let p = t.info.waiting() & t.info.blocked();
             t.write_u64(a[0], p).map(|_| 0)
         }
         130 => sys_sigsuspend(t, a[0]),
@@ -67,12 +67,14 @@ pub fn dispatch(t: &mut Thread) -> Action {
             task::yield_now();
             Ok(0)
         }
+        #[cfg(target_pointer_width = "32")]
         25 => Err(ENOMEM), // mremap: callers fall back to mmap + copy
         28 | 74 | 75 | 162 | 273 => Ok(0), // madvise, fsync, fdatasync, sync, set_robust_list
         32 => sys_dup(t, a[0]),
         33 => sys_dup3(t, a[0], a[1] as u32 as usize, 0, true),
         34 => sys_pause(t),
         35 => sys_nanosleep(t, a[0], a[1]),
+        #[cfg(target_pointer_width = "32")]
         37 => Ok(0), // alarm
         39 => Ok(t.info.pid as isize),
         186 => Ok(t.tid as isize),
@@ -97,7 +99,8 @@ pub fn dispatch(t: &mut Thread) -> Action {
         83 => sys_mkdir(t, AT_FDCWD, a[0], a[1]),
         84 => sys_unlink(t, AT_FDCWD, a[0], AT_REMOVEDIR),
         85 => sys_openat(t, AT_FDCWD, a[0], (O_CREAT | O_WRONLY | O_TRUNC) as usize, a[1]),
-        86 | 265 => Err(EPERM), // hard links
+        86 => sys_link(t, AT_FDCWD, a[0], AT_FDCWD, a[1], 0),
+        265 => sys_link(t, a[0] as i32 as isize, a[1], a[2] as i32 as isize, a[3], a[4]),
         87 => sys_unlink(t, AT_FDCWD, a[0], 0),
         88 => sys_symlink(t, a[0], AT_FDCWD, a[1]),
         89 => sys_readlink(t, AT_FDCWD, a[0], a[1], a[2]),
@@ -137,8 +140,8 @@ pub fn dispatch(t: &mut Thread) -> Action {
         160 => Ok(0), // setrlimit
         201 => sys_time(t, a[0]),
         202 => crate::futex::sys_futex(t, a[0], a[1], a[2], a[3], a[4], a[5]),
-        23 => sys_select(t, a[0], a[1], a[2], a[3], a[4], false),
-        270 => sys_select(t, a[0], a[1], a[2], a[3], a[4], true),
+        23 => sys_select(t, a[0], a[1], a[2], a[3], a[4], 0, false),
+        270 => sys_select(t, a[0], a[1], a[2], a[3], a[4], a[5], true),
         284 => sys_eventfd(t, a[0], 0),
         290 => sys_eventfd(t, a[0], a[1]),
         204 => {
@@ -149,11 +152,13 @@ pub fn dispatch(t: &mut Thread) -> Action {
             t.clear_child_tid = a[0];
             Ok(t.tid as isize)
         }
-        228 => sys_clock_gettime(t, a[1]),
+        228 => sys_clock_gettime(t, a[0], a[1]),
+        227 => set_wall_clock(t, a[1], 1000),
+        164 => set_wall_clock(t, a[0], 1),
         229 => {
             if a[1] != 0 { write_timespec(t, a[1], 0, 1).map(|_| 0) } else { Ok(0) }
         }
-        230 => sys_clock_nanosleep(t, a[1], a[2], a[3]),
+        230 => sys_clock_nanosleep(t, a[0], a[1], a[2], a[3]),
         257 => sys_openat(t, a[0] as i32 as isize, a[1], a[2], a[3]),
         258 => sys_mkdir(t, a[0] as i32 as isize, a[1], a[2]),
         262 => sys_stat(t, a[0] as i32 as isize, a[1], a[2], a[3]),
@@ -163,7 +168,7 @@ pub fn dispatch(t: &mut Thread) -> Action {
         267 => sys_readlink(t, a[0] as i32 as isize, a[1], a[2], a[3]),
         268 => sys_chmod(t, a[0] as i32 as isize, a[1], a[2]),
         269 | 439 => sys_access(t, a[0] as i32 as isize, a[1]),
-        271 => sys_ppoll(t, a[0], a[1], a[2]),
+        271 => sys_ppoll(t, a[0], a[1], a[2], a[3]),
         292 => sys_dup3(t, a[0], a[1] as u32 as usize, a[2], false),
         293 => sys_pipe(t, a[0], a[1]),
         302 => sys_prlimit(t, a[1], a[2], a[3]),
@@ -175,8 +180,14 @@ pub fn dispatch(t: &mut Thread) -> Action {
         // Internal numbers above 1000: calls only 32-bit ABIs have.
         1001 => sys_llseek(t, a[0], ((a[1] as u64) << 32 | a[2] as u64) as i64, a[3], a[4]),
         _ => {
-            unimplemented(nr);
-            Err(ENOSYS)
+            #[cfg(target_pointer_width = "64")]
+            let known = crate::more::dispatch(t, nr, a);
+            #[cfg(target_pointer_width = "32")]
+            let known = None;
+            known.unwrap_or_else(|| {
+                unimplemented(nr);
+                Err(ENOSYS)
+            })
         }
     };
     Action::Return(match r {
@@ -312,7 +323,11 @@ pub fn file_write(t: &Thread, f: &OpenFile, data: &[u8], pos: Option<u64>) -> Re
         Kind::PipeRead(_) => Err(EBADF),
         Kind::Special(s) => match pos {
             Some(off) => s.pwrite(data, off),
-            None => s.write(t, data),
+            None => s.send(t, data, f.nonblock()).inspect_err(|&e| {
+                if e == EPIPE {
+                    process::signal(&t.info, SIGPIPE);
+                }
+            }),
         },
         Kind::Node(node) => match node.dev() {
             Some(Dev::Console) => Ok(tty::write(data)),
@@ -359,7 +374,7 @@ fn sys_pwrite(t: &mut Thread, fd: usize, buf: usize, len: usize, off: u64) -> R 
     file_write(t, &f, &data, Some(off)).map(|n| n as isize)
 }
 
-fn iovecs(t: &mut Thread, iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, Errno> {
+pub fn iovecs(t: &mut Thread, iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, Errno> {
     if cnt > 1024 {
         return Err(EINVAL);
     }
@@ -444,6 +459,10 @@ fn fd_stat(t: &Thread, fd: usize) -> Result<vfs::Stat, Errno> {
     let f = t.fds.get(fd)?;
     Ok(match &f.kind {
         Kind::Node(n) => n.stat(),
+        #[cfg(target_pointer_width = "64")]
+        Kind::Special(_) if matches!(f.obj(), Obj::Socket(_)) => {
+            vfs::Stat { ino: 0, mode: vfs::S_IFSOCK | 0o777, size: 0, nlink: 1, rdev: 0 }
+        }
         _ => vfs::Stat { ino: 0, mode: S_IFIFO | 0o600, size: 0, nlink: 1, rdev: 0 },
     })
 }
@@ -602,6 +621,18 @@ fn sys_rename(t: &mut Thread, ofd: isize, oldp: usize, nfd: isize, newp: usize) 
     ndir.link(&nname, node).map(|_| 0)
 }
 
+/// A second name for a file (link counts are not kept).
+fn sys_link(t: &mut Thread, ofd: isize, oldp: usize, nfd: isize, newp: usize, flags: usize) -> R {
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    let (old, new) = (path_at(t, ofd, oldp)?, path_at(t, nfd, newp)?);
+    let node = vfs::lookup(&old, flags & AT_SYMLINK_FOLLOW != 0)?;
+    if node.is_dir() {
+        return Err(EPERM);
+    }
+    let (dir, name) = vfs::lookup_parent(&new)?;
+    dir.link(&name, node).map(|_| 0)
+}
+
 fn sys_symlink(t: &mut Thread, targetp: usize, dirfd: isize, linkp: usize) -> R {
     let target = t.read_cstr(targetp, 4096)?;
     let path = path_at(t, dirfd, linkp)?;
@@ -718,16 +749,16 @@ fn is_console(f: &OpenFile) -> bool {
 
 fn sys_ioctl(t: &mut Thread, fd: usize, req: usize, arg: usize) -> R {
     let f = t.fds.get(fd)?;
-    if let Kind::Special(s) = &f.kind {
-        let s = s.clone();
-        return s.ioctl(t, req, arg);
-    }
     if req == 0x5421 {
         // FIONBIO
         let on = t.read_mem(arg, 4)?.iter().any(|&b| b != 0);
         let mut fl = f.flags.lock();
         *fl = if on { *fl | O_NONBLOCK } else { *fl & !O_NONBLOCK };
         return Ok(0);
+    }
+    if let Kind::Special(s) = &f.kind {
+        let s = s.clone();
+        return s.ioctl(t, req, arg);
     }
     if !is_console(&f) {
         return Err(ENOTTY);
@@ -760,87 +791,71 @@ fn sys_ioctl(t: &mut Thread, fd: usize, req: usize, arg: usize) -> R {
     }
 }
 
-fn ready(f: &OpenFile, events: i16) -> i16 {
-    let (pollin, pollout, pollhup) = (1i16, 4i16, 0x10i16);
-    let mut r = 0;
-    match &f.kind {
-        Kind::PipeRead(p) => {
-            if p.read_ready() {
-                r |= pollin;
-            }
-        }
-        Kind::PipeWrite(p) => {
-            if p.write_ready() {
-                r |= pollout;
-            }
-        }
-        Kind::Special(s) => r |= s.ready(),
-        Kind::Node(n) => {
-            if n.dev() == Some(Dev::Console) {
-                if tty::readable() {
-                    r |= pollin;
-                }
-                r |= pollout;
-            } else {
-                r |= pollin | pollout;
-            }
-        }
-    }
-    let _ = pollhup;
-    r & (events | 0x18)
+/// Uptime `ms` from now; negative: never.
+pub fn deadline(ms: i64) -> u64 {
+    if ms < 0 { u64::MAX } else { sbf::time::uptime_us().saturating_add(ms as u64 * 1000) }
 }
 
-fn do_poll(t: &mut Thread, fds_ptr: usize, n: usize, timeout_ms: i64) -> R {
-    if n > 256 {
+/// Runs a waiting call with the signal mask at `maskp` (0: unchanged), as
+/// ppoll, pselect and epoll_pwait do: a signal it lets in is handled, then
+/// the old mask is back.
+pub fn with_mask<T>(t: &mut Thread, maskp: usize, f: impl FnOnce(&mut Thread) -> Result<T, Errno>) -> Result<T, Errno> {
+    if maskp == 0 {
+        return f(t);
+    }
+    let mask = t.read_u64(maskp)? & !((1 << 8) | (1 << 18));
+    let old = t.info.set_blocked(mask);
+    let r = f(t);
+    if crate::signal::deliverable(&t.info) != 0 {
+        t.restore_mask = Some(old);
+    } else {
+        t.info.set_blocked(old);
+    }
+    r
+}
+
+/// Waits until one of `files` (with the events asked for) is ready, and
+/// returns what each is ready for. Whatever makes a file ready wakes
+/// EVENTS, so nothing is polled.
+fn wait_ready(t: &Thread, files: &[(Option<alloc::sync::Arc<OpenFile>>, i16)], deadline: u64) -> Result<Vec<i16>, Errno> {
+    const ALWAYS: i16 = 0x18; // POLLERR, POLLHUP
+    let mut out = vec![0i16; files.len()];
+    let mut any = false;
+    process::EVENTS.wait_until_deadline(
+        || {
+            for (r, (f, events)) in out.iter_mut().zip(files) {
+                *r = f.as_ref().map_or(0, |f| f.ready() & (events | ALWAYS));
+                any |= *r != 0;
+            }
+            any || t.info.killed()
+        },
+        deadline,
+    );
+    if !any && t.info.killed() { Err(EINTR) } else { Ok(out) }
+}
+
+fn do_poll(t: &mut Thread, fds_ptr: usize, n: usize, deadline: u64) -> R {
+    if n > MAX_FDS {
         return Err(EINVAL);
     }
-    let raw = t.read_mem(fds_ptr, n * 8)?;
-    let mut waited = 0i64;
-    loop {
-        let mut out = raw.clone();
-        let mut count = 0;
-        for (i, c) in raw.chunks(8).enumerate() {
-            let fd = i32::from_le_bytes(c[0..4].try_into().unwrap_or([0; 4]));
-            let events = i16::from_le_bytes([c[4], c[5]]);
-            let rev = if fd < 0 {
-                0
-            } else {
-                match t.fds.get(fd as usize) {
-                    Ok(f) => ready(&f, events),
-                    Err(_) => 0x20, // POLLNVAL
-                }
-            };
-            out[i * 8 + 6..i * 8 + 8].copy_from_slice(&rev.to_le_bytes());
-            if rev != 0 {
-                count += 1;
-            }
-        }
-        if count > 0 || timeout_ms == 0 || (timeout_ms > 0 && waited >= timeout_ms) {
-            t.write_mem(fds_ptr, &out)?;
-            return Ok(count);
-        }
-        if t.info.killed() {
-            return Err(EINTR);
-        }
-        // until something that can make an fd ready happens (pipes,
-        // eventfds, sockets... wake EVENTS) or 10 ms pass (sources that do
-        // not), instead of always sleeping 10 ms
-        #[cfg(target_arch = "aarch64")]
-        {
-            let t0 = sbf::time::uptime_us();
-            let mut step = 10_000u64;
-            if timeout_ms > 0 {
-                step = step.min(((timeout_ms - waited).max(1) as u64) * 1000);
-            }
-            process::EVENTS.wait_once_deadline(t0 + step);
-            waited += ((sbf::time::uptime_us() - t0) / 1000).max(1) as i64;
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            task::sleep_ms(10);
-            waited += 10;
-        }
+    let mut raw = t.read_mem(fds_ptr, n * 8)?;
+    let mut files = Vec::with_capacity(n);
+    let mut bad = false;
+    for c in raw.chunks(8) {
+        let fd = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let f = t.fds.get(fd as usize).ok();
+        bad |= fd >= 0 && f.is_none();
+        files.push((if fd < 0 { None } else { f }, i16::from_le_bytes([c[4], c[5]])));
     }
+    let revents = wait_ready(t, &files, if bad { 0 } else { deadline })?;
+    let mut count = 0;
+    for ((c, (f, _)), r) in raw.chunks_mut(8).zip(&files).zip(revents) {
+        let r = if f.is_none() && c[3] & 0x80 == 0 { 0x20 } else { r }; // POLLNVAL
+        c[6..8].copy_from_slice(&r.to_le_bytes());
+        count += (r != 0) as isize;
+    }
+    t.write_mem(fds_ptr, &raw)?;
+    Ok(count)
 }
 
 fn sys_eventfd(t: &mut Thread, init: usize, flags: usize) -> R {
@@ -851,7 +866,8 @@ fn sys_eventfd(t: &mut Thread, init: usize, flags: usize) -> R {
 }
 
 /// select / pselect6 over fd_set bitmaps (`pselect`: timespec, else timeval).
-fn sys_select(t: &mut Thread, nfds: usize, rp: usize, wp: usize, ep: usize, tp: usize, pselect: bool) -> R {
+#[allow(clippy::too_many_arguments)]
+fn sys_select(t: &mut Thread, nfds: usize, rp: usize, wp: usize, ep: usize, tp: usize, maskp: usize, pselect: bool) -> R {
     if nfds > 1024 {
         return Err(EINVAL);
     }
@@ -861,72 +877,58 @@ fn sys_select(t: &mut Thread, nfds: usize, rp: usize, wp: usize, ep: usize, tp: 
     if ep != 0 {
         t.write_mem(ep, &vec![0u8; bytes])?; // no exceptional conditions
     }
-    let timeout_ms: i64 = if tp == 0 {
-        -1
+    let deadline = if tp == 0 {
+        u64::MAX
     } else {
-        let s = t.read_u64(tp)? as i64;
-        let frac = t.read_u64(tp + 8)? as i64;
-        s * 1000 + if pselect { frac / 1_000_000 } else { frac / 1000 }
+        let (s, frac) = (t.read_u64(tp)?, t.read_u64(tp + 8)?);
+        sbf::time::uptime_us().saturating_add(s.saturating_mul(1_000_000)).saturating_add(if pselect { frac.div_ceil(1000) } else { frac })
     };
-    let deadline = sbf::time::uptime_us() as i64 + timeout_ms * 1000;
-    loop {
-        let (mut rout, mut wout) = (vec![0u8; bytes], vec![0u8; bytes]);
-        let mut n = 0;
-        for fd in 0..nfds {
-            let (rw, ww) = (rin[fd / 8] >> (fd % 8) & 1 != 0, win[fd / 8] >> (fd % 8) & 1 != 0);
-            if !rw && !ww {
-                continue;
-            }
-            let f = t.fds.get(fd)?;
-            let r = ready(&f, POLLIN | POLLOUT);
-            if rw && r & POLLIN != 0 {
-                rout[fd / 8] |= 1 << (fd % 8);
-                n += 1;
-            }
-            if ww && r & POLLOUT != 0 {
-                wout[fd / 8] |= 1 << (fd % 8);
-                n += 1;
-            }
-        }
-        let now = sbf::time::uptime_us() as i64;
-        if n > 0 || timeout_ms == 0 || (timeout_ms > 0 && now >= deadline) {
-            if rp != 0 {
-                t.write_mem(rp, &rout)?;
-            }
-            if wp != 0 {
-                t.write_mem(wp, &wout)?;
-            }
-            return Ok(n);
-        }
-        if t.info.killed() {
-            return Err(EINTR);
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            let wait_us = if timeout_ms < 0 { 10_000 } else { ((deadline - now) as u64).clamp(1000, 10_000) };
-            process::EVENTS.wait_once_deadline(sbf::time::uptime_us() + wait_us);
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let wait = if timeout_ms < 0 { 10 } else { ((deadline - now) / 1000).clamp(1, 10) as u64 };
-            task::sleep_ms(wait);
+    let (mut nums, mut files) = (Vec::new(), Vec::new());
+    for fd in 0..nfds {
+        let bit = |v: &[u8]| v[fd / 8] >> (fd % 8) & 1 != 0;
+        let events = if bit(&rin) { POLLIN } else { 0 } | if bit(&win) { POLLOUT } else { 0 };
+        if events != 0 {
+            nums.push(fd);
+            files.push((Some(t.fds.get(fd)?), events));
         }
     }
+    // (pselect6's last argument points at the mask and its size)
+    let mask = if pselect && maskp != 0 { t.read_ptr(maskp)? } else { 0 };
+    let r = with_mask(t, mask, |t| wait_ready(t, &files, deadline))?;
+    let (mut rout, mut wout) = (vec![0u8; bytes], vec![0u8; bytes]);
+    let mut n = 0;
+    for ((fd, (_, events)), r) in nums.into_iter().zip(&files).zip(r) {
+        // an error or hang-up makes a read (or write) return at once
+        if events & POLLIN != 0 && r & (POLLIN | 0x18) != 0 {
+            rout[fd / 8] |= 1 << (fd % 8);
+            n += 1;
+        }
+        if events & POLLOUT != 0 && r & (POLLOUT | 8) != 0 {
+            wout[fd / 8] |= 1 << (fd % 8);
+            n += 1;
+        }
+    }
+    if rp != 0 {
+        t.write_mem(rp, &rout)?;
+    }
+    if wp != 0 {
+        t.write_mem(wp, &wout)?;
+    }
+    Ok(n)
 }
 
 fn sys_poll(t: &mut Thread, fds: usize, n: usize, timeout: i64) -> R {
-    do_poll(t, fds, n, timeout)
+    do_poll(t, fds, n, deadline(timeout))
 }
 
-fn sys_ppoll(t: &mut Thread, fds: usize, n: usize, tsp: usize) -> R {
-    let timeout = if tsp == 0 {
-        -1
+fn sys_ppoll(t: &mut Thread, fds: usize, n: usize, tsp: usize, maskp: usize) -> R {
+    let d = if tsp == 0 {
+        u64::MAX
     } else {
-        let s = t.read_u64(tsp)? as i64;
-        let ns = t.read_u64(tsp + 8)? as i64;
-        s * 1000 + ns / 1_000_000
+        let (s, ns) = (t.read_u64(tsp)?, t.read_u64(tsp + 8)?);
+        sbf::time::uptime_us().saturating_add(s.saturating_mul(1_000_000)).saturating_add(ns.div_ceil(1000))
     };
-    do_poll(t, fds, n, timeout)
+    with_mask(t, maskp, |t| do_poll(t, fds, n, d))
 }
 
 // ---------------------------------------------------------------- memory
@@ -1059,6 +1061,8 @@ fn sys_mmap(t: &mut Thread, addr: usize, len: usize, prot: usize, flags: usize, 
         mm.remove(at, at + len);
     }
     match backing {
+        // MAP_SHARED | MAP_ANONYMOUS: the same pages in every child
+        None if flags & 0x3 == 1 => vm.map_zeroed_shared(at, len, perm).map_err(|_| ENOMEM)?,
         None => {}
         Some(Ok(frames)) => {
             let first = off / PAGE_SIZE;
@@ -1211,7 +1215,7 @@ fn sys_tkill(tid: i64, sig: u32) -> R {
         return Err(EINVAL);
     }
     let target = process::lookup_tid(tid as u32).ok_or(ESRCH)?;
-    process::signal(&target, sig);
+    crate::signal::post(&target, sig, Some(tid as u32));
     Ok(0)
 }
 
@@ -1286,7 +1290,9 @@ fn sys_sigaction(t: &mut Thread, sig: usize, act: usize, oact: usize) -> R {
             usize::from_le_bytes(x)
         };
         let mask = u64::from_le_bytes(b[mask_at..mask_at + 8].try_into().unwrap_or([0; 8]));
-        let restorer = if abi::SIGACTION_HAS_RESTORER { w(2 * PTR) } else { 0 };
+        // the field means something only with SA_RESTORER (glibc on AArch64
+        // leaves it uninitialized)
+        let restorer = if abi::SIGACTION_HAS_RESTORER && w(PTR) & 0x0400_0000 != 0 { w(2 * PTR) } else { 0 };
         let new = SigAction { handler: w(0), flags: w(PTR) as u64, restorer, mask };
         t.info.actions.lock()[sig] = new;
         if new.handler == 1 || (new.handler == 0 && crate::signal::default_ignored(sig as u32)) {
@@ -1297,7 +1303,7 @@ fn sys_sigaction(t: &mut Thread, sig: usize, act: usize, oact: usize) -> R {
 }
 
 fn sys_sigprocmask(t: &mut Thread, how: usize, set: usize, oset: usize) -> R {
-    let old = *t.info.blocked.lock();
+    let old = t.info.blocked();
     if oset != 0 {
         t.write_u64(oset, old)?;
     }
@@ -1309,59 +1315,87 @@ fn sys_sigprocmask(t: &mut Thread, how: usize, set: usize, oset: usize) -> R {
             2 => v,
             _ => return Err(EINVAL),
         };
-        *t.info.blocked.lock() = new & !((1 << 8) | (1 << 18)); // never KILL/STOP
+        t.info.set_blocked(new & !((1 << 8) | (1 << 18))); // never KILL/STOP
     }
     Ok(0)
 }
 
 fn sys_sigsuspend(t: &mut Thread, maskp: usize) -> R {
     let mask = t.read_u64(maskp)?;
-    let old = core::mem::replace(&mut *t.info.blocked.lock(), mask & !((1 << 8) | (1 << 18)));
+    let old = t.info.set_blocked(mask & !((1 << 8) | (1 << 18)));
     t.restore_mask = Some(old);
     let info = t.info.clone();
-    process::EVENTS.wait_until(|| info.killed());
+    info.interrupted.wait_until(|| info.killed());
     Err(EINTR)
 }
 
 fn sys_pause(t: &mut Thread) -> R {
     let info = t.info.clone();
-    process::EVENTS.wait_until(|| info.killed());
+    info.interrupted.wait_until(|| info.killed());
     Err(EINTR)
 }
 
-/// Sleeps at least `ms` (task sleeps count whole ticks from a tick that
-/// has partly passed, so the deadline is checked on the microsecond
-/// clock), waking every 20 ms to notice signals.
-fn sleep_interruptible(t: &Thread, ms: u64) -> bool {
-    let deadline = sbf::time::uptime_us() + ms * 1000;
-    loop {
-        let now = sbf::time::uptime_us();
-        if now >= deadline {
-            return true;
-        }
-        if t.info.killed() {
-            return false;
-        }
-        task::sleep_ms((deadline - now).div_ceil(1000).min(20));
+/// Sleeps until uptime `at`, or a signal.
+fn sleep_until(t: &mut Thread, at: u64, rem: usize) -> R {
+    let info = t.info.clone();
+    if !info.interrupted.wait_until_deadline(|| info.killed(), at) {
+        return Ok(0);
     }
+    if rem != 0 {
+        let left = at.saturating_sub(sbf::time::uptime_us());
+        write_timespec(t, rem, left / 1_000_000, left % 1_000_000 * 1000)?;
+    }
+    Err(EINTR)
 }
 
-fn sys_nanosleep(t: &mut Thread, req: usize, _rem: usize) -> R {
-    let s = t.read_u64(req)?;
-    let ns = t.read_u64(req + 8)?;
-    let ms = s * 1000 + ns.div_ceil(1_000_000);
-    if sleep_interruptible(t, ms) { Ok(0) } else { Err(EINTR) }
+/// A struct timespec in microseconds, rounded up.
+fn read_timespec(t: &mut Thread, p: usize) -> Result<u64, Errno> {
+    let (s, ns) = (t.read_u64(p)?, t.read_u64(p + 8)?);
+    if s > i64::MAX as u64 || ns >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    Ok(s.saturating_mul(1_000_000).saturating_add(ns.div_ceil(1000)))
 }
 
-fn sys_clock_nanosleep(t: &mut Thread, flags: usize, req: usize, rem: usize) -> R {
-    let s = t.read_u64(req)?;
-    let ns = t.read_u64(req + 8)?;
-    let mut ms = s * 1000 + ns.div_ceil(1_000_000);
+fn sys_nanosleep(t: &mut Thread, req: usize, rem: usize) -> R {
+    let us = read_timespec(t, req)?;
+    sleep_until(t, sbf::time::uptime_us().saturating_add(us), rem)
+}
+
+fn sys_clock_nanosleep(t: &mut Thread, clock: usize, flags: usize, req: usize, rem: usize) -> R {
+    let us = read_timespec(t, req)?;
     if flags & 1 != 0 {
-        ms = ms.saturating_sub(sbf::time::uptime_us() / 1000);
+        // TIMER_ABSTIME
+        return sleep_until(t, if is_wall_clock(clock) { uptime_of(us) } else { us }, 0);
     }
-    let _ = rem;
-    if sleep_interruptible(t, ms) { Ok(0) } else { Err(EINTR) }
+    sleep_until(t, sbf::time::uptime_us().saturating_add(us), rem)
+}
+
+/// The wall clock minus the uptime, in microseconds (0 until someone sets
+/// the time).
+static WALL: SpinLock<u64> = SpinLock::new(0);
+
+fn is_wall_clock(clock: usize) -> bool {
+    matches!(clock, 0 | 5 | 8 | 11) // REALTIME, its COARSE and ALARM kinds, TAI
+}
+
+fn wall_us() -> u64 {
+    sbf::time::uptime_us() + *WALL.lock()
+}
+
+/// The uptime at which the wall clock reads `us`.
+pub fn uptime_of(us: u64) -> u64 {
+    us.saturating_sub(*WALL.lock())
+}
+
+/// clock_settime, settimeofday (`per_us`: units of the fraction).
+fn set_wall_clock(t: &mut Thread, p: usize, per_us: u64) -> R {
+    if p != 0 {
+        let (s, frac) = (t.read_u64(p)?, t.read_u64(p + 8)?);
+        let us = s.checked_mul(1_000_000).and_then(|v| v.checked_add(frac / per_us)).ok_or(EINVAL)?;
+        *WALL.lock() = us.saturating_sub(sbf::time::uptime_us());
+    }
+    Ok(0)
 }
 
 // ---------------------------------------------------------------- system info
@@ -1381,21 +1415,21 @@ fn write_timespec(t: &mut Thread, at: usize, sec: u64, nsec: u64) -> Result<(), 
     t.write_mem(at, &b)
 }
 
-fn sys_clock_gettime(t: &mut Thread, ts: usize) -> R {
-    let us = sbf::time::uptime_us();
+fn sys_clock_gettime(t: &mut Thread, clock: usize, ts: usize) -> R {
+    let us = if is_wall_clock(clock) { wall_us() } else { sbf::time::uptime_us() };
     write_timespec(t, ts, us / 1_000_000, (us % 1_000_000) * 1000).map(|_| 0)
 }
 
 fn sys_gettimeofday(t: &mut Thread, tv: usize) -> R {
     if tv != 0 {
-        let us = sbf::time::uptime_us();
+        let us = wall_us();
         write_timespec(t, tv, us / 1_000_000, us % 1_000_000)?;
     }
     Ok(0)
 }
 
 fn sys_time(t: &mut Thread, at: usize) -> R {
-    let s = sbf::time::uptime_us() / 1_000_000;
+    let s = wall_us() / 1_000_000;
     if at != 0 {
         t.write_ptr(at, s as usize)?;
     }
@@ -1406,7 +1440,7 @@ fn sys_times(t: &mut Thread, buf: usize) -> R {
     if buf != 0 {
         t.write_mem(buf, &[0u8; 4 * PTR])?; // struct tms: four clock_t (long)
     }
-    Ok(sbf::time::ticks() as isize)
+    Ok((sbf::time::uptime_us() / 10_000) as isize) // clock ticks: 100 a second
 }
 
 fn sys_sysinfo(t: &mut Thread, buf: usize) -> R {
@@ -1468,5 +1502,5 @@ fn sys_getrandom(t: &mut Thread, buf: usize, len: usize) -> R {
 
 /// System calls that may restart after a SA_RESTART handler.
 pub fn restartable(nr: usize) -> bool {
-    matches!(nr, 0 | 1 | 17 | 18 | 19 | 20 | 61 | 40)
+    matches!(nr, 0 | 1 | 17 | 18 | 19 | 20 | 40 | 43..=47 | 61 | 73 | 288)
 }

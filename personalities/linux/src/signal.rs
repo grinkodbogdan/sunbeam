@@ -48,6 +48,11 @@ fn default_stops(sig: u32) -> bool {
 
 /// Queues `sig` for `target` unless it would be ignored anyway.
 pub fn send(target: &ProcInfo, sig: u32) {
+    post(target, sig, None);
+}
+
+/// As `send`, for one thread only if `tid` says so.
+pub fn post(target: &ProcInfo, sig: u32, tid: Option<u32>) {
     if sig == 0 || sig as usize >= NSIG || target.status.lock().is_some() {
         return;
     }
@@ -61,8 +66,12 @@ pub fn send(target: &ProcInfo, sig: u32) {
     if sig != SIGKILL && (act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig))) {
         return;
     }
-    *target.pending.lock() |= bit(sig);
+    let directed = target.sigs.lock().iter_mut().find(|s| Some(s.tid) == tid).map(|s| s.pending |= bit(sig));
+    if directed.is_none() {
+        *target.pending.lock() |= bit(sig);
+    }
     EVENTS.wake_all();
+    target.interrupted.wake_all();
     crate::futex::interrupt();
     crate::eventfd::interrupt();
     #[cfg(target_pointer_width = "64")]
@@ -72,7 +81,8 @@ pub fn send(target: &ProcInfo, sig: u32) {
 
 /// Signals that are pending and not blocked.
 pub fn deliverable(info: &ProcInfo) -> u64 {
-    *info.pending.lock() & (!*info.blocked.lock() | UNBLOCKABLE)
+    let p = info.waiting();
+    if p == 0 { 0 } else { p & (!info.blocked() | UNBLOCKABLE) }
 }
 
 /// Should an interrupted system call restart after the handler runs?
@@ -95,7 +105,7 @@ pub fn deliver(t: &mut Thread) -> Option<i32> {
             return None;
         }
         let sig = d.trailing_zeros() + 1;
-        *t.info.pending.lock() &= !bit(sig);
+        t.info.take_signal(bit(sig));
         let act = t.info.actions.lock()[sig as usize];
         match act.handler {
             SIG_IGN if sig != SIGKILL => continue,
@@ -117,12 +127,11 @@ pub fn deliver(t: &mut Thread) -> Option<i32> {
                 if act.flags & SA_RESETHAND != 0 {
                     t.info.actions.lock()[sig as usize] = SigAction::default();
                 }
-                let mut b = t.info.blocked.lock();
-                *b |= act.mask;
+                let mut b = t.info.blocked() | act.mask;
                 if act.flags & SA_NODEFER == 0 {
-                    *b |= bit(sig);
+                    b |= bit(sig);
                 }
-                *b &= !UNBLOCKABLE;
+                t.info.set_blocked(b & !UNBLOCKABLE);
                 return None; // one handler at a time
             }
         }
@@ -138,13 +147,13 @@ fn stop(info: &ProcInfo) {
 }
 
 fn setup_frame(t: &mut Thread, sig: u32, act: &SigAction, handler: usize) -> Result<(), Errno> {
-    let saved_mask = t.restore_mask.take().unwrap_or(*t.info.blocked.lock());
+    let saved_mask = t.restore_mask.take().unwrap_or_else(|| t.info.blocked());
     crate::abi::setup_frame(t, sig, act, handler, saved_mask)
 }
 
 /// rt_sigreturn: restore the context saved by `setup_frame`.
 pub fn sigreturn(t: &mut Thread) -> Result<(), Errno> {
     let mask = crate::abi::sigreturn(t)?;
-    *t.info.blocked.lock() = mask & !UNBLOCKABLE;
+    t.info.set_blocked(mask & !UNBLOCKABLE);
     Ok(())
 }
